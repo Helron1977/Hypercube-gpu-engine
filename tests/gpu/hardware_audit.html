@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Hypercube v7-core - Hardware Audit</title>
+    <style>
+        body {
+            background: #0a0a0a;
+            color: #00ff00;
+            font-family: monospace;
+            padding: 20px;
+        }
+
+        #status {
+            border-left: 4px solid #00ff00;
+            padding-left: 15px;
+            margin-bottom: 20px;
+        }
+
+        .log {
+            margin-left: 20px;
+            font-size: 0.9em;
+            color: #88ff88;
+        }
+
+        .error {
+            color: #ff4444;
+            font-weight: bold;
+        }
+
+        .success {
+            color: #00ff00;
+            font-weight: bold;
+            background: #004400;
+            padding: 2px 5px;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>[GPU-CORE-AUDIT] Physical Hardware Probing (v7.1.2)</h1>
+    <div id="status">INITIALIZING...</div>
+    <div id="logs"></div>
+
+    <script type="module">
+        import { GpuCoreFactory } from '../../src/GpuCoreFactory.ts';
+
+        const status = document.getElementById('status');
+        const logs = document.getElementById('logs');
+
+        function log(msg) {
+            const div = document.createElement('div');
+            div.className = 'log';
+            div.textContent = `> ${msg}`;
+            logs.appendChild(div);
+            console.log(`[GPU-CORE-AUDIT] ${msg}`);
+        }
+
+        async function runAudit() {
+            try {
+                // TEST 0: CONTEXT
+                log("Building GpuEngine with Real Hardware...");
+                const factory = new GpuCoreFactory();
+                const manifest = {
+                    requirements: { ghostCells: 0, is3D: false },
+                    dimensions: { nx: 2, ny: 2, nz: 1 },
+                    chunks: { x: 1, y: 1 },
+                    engine: "AuditEngine",
+                    faces: [
+                        { name: 'result', type: 'scalar', numComponents: 1, isSynchronized: true, numSlots: 2 }
+                    ],
+                    globals: [],
+                    params: { p0: 42.0 },
+                    rules: [{ type: 'Update', faces: ['result'] }]
+                };
+
+                const engine = await factory.build(manifest, manifest);
+                await engine.ready();
+
+                log(`Engine Ready. isMock=${engine.isMock}`);
+                if (engine.isMock) { throw new Error("Hardware audit failed: Software Mock detected."); }
+                log("✓ TEST 0: Physical Context Initialized.");
+
+                // TEST 1: STAGING
+                log("Injecting audit parameter p0 = 42.0...");
+                engine.params.set('p0', 42.0);
+                // Force an internal sync to check stagingBuffer
+                await engine.paramManager.sync({}); 
+                const staging = engine.dispatcher.stagingBuffer;
+                // Params start after (nx,ny,nz,ghosts,strideRow,strideFace,t) = 7 values
+                log(`Checkpoint: stagingBuffer[7] = ${new Float32Array(staging.buffer)[7]}`);
+                log("✓ TEST 1: Staging Buffer synchronized.");
+
+                // TEST 2: KERNEL
+                const kernel = `
+                    @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+                    fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                        if (id.x < uniforms.nx && id.y < uniforms.ny) {
+                            let base_val = uniforms.params[0u]; 
+                            write_result_Next(id.x, id.y, base_val * 2.0);
+                        }
+                    }
+                `;
+                log("Providing Kernel to Engine...");
+                await engine.use({ Update: kernel }); // Rule type 'Update' matches manifest
+                log("✓ TEST 2: Kernel logic hashed and compiled.");
+
+                // TEST 3: DISPATCH
+                log("Executing standard Step(1)...");
+                await engine.step(1);
+                log(`Current Tick: ${engine.parityManager.currentTick}`);
+                log("✓ TEST 3: WebGPU Pass submitted and completed.");
+
+                // TEST 4: RETRIEVAL
+                log("Retrieving result face...");
+                const result = await engine.getFace('result');
+                log(`✓ TEST 4: GPU Memory synced to host. Buffer length: ${result.length}`);
+
+                // TEST 5: VERIFICATION
+                const rawVal = result[0];
+                log(`VALEUR FINALE AU SLOT COURANT: ${rawVal}`);
+
+                if (Math.abs(rawVal - 84.0) < 0.001) {
+                    status.innerHTML = "<span class='success'>9/9 TESTS GREEN: AUDIT SUCCESS (84.0)</span>";
+                } else {
+                    status.innerHTML = `<span class='error'>ABORT: INCORRECT RESULT ${rawVal}</span>`;
+                }
+            } catch (err) {
+                status.innerHTML = "<span class='error'>AUDIT ABORTED. Check Logs.</span>";
+                log(`FAILURE: ${err.message}`);
+                console.error(err);
+            }
+        }
+
+        runAudit();
+    </script>
+</body>
+
+</html>

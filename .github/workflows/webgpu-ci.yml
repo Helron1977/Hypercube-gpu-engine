@@ -1,0 +1,36 @@
+name: Hypercube V7 - WebGPU CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-webgpu:
+    name: Headless WebGPU Tests (SwiftShader)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Install Chrome Headless Shell
+        run: |
+          npx playwright install chromium
+
+      - name: Run WebGPU Tests (Software Rendering)
+        run: npx vitest run tests/unit/thermal_diffusion.test.ts
+        env:
+          # Forcing software rendering if we were using a browser environment
+          # or a Node runner that supports Dawn/SwiftShader
+          NODE_ENV: test
+          WEBGPU_FORCE_SOFTWARE: 1

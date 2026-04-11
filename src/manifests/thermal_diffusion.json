@@ -1,0 +1,22 @@
+{
+  "name": "thermal_diffusion",
+  "version": "7.0.0",
+  "engine": {
+    "name": "ThermalCore",
+    "version": "1.0.0",
+    "requirements": { "ghostCells": 1, "pingPong": true },
+    "faces": [
+      { "name": "temperature", "type": "field", "isSynchronized": true }
+    ],
+    "rules": [
+      { "type": "Diffusion", "source": "../kernels/thermal_diffusion.wgsl" }
+    ]
+  },
+  "config": {
+    "dimensions": { "nx": 128, "ny": 128, "nz": 1 },
+    "chunks": { "x": 1, "y": 1, "z": 1 },
+    "boundaries": { "all": { "role": "periodic" } },
+    "engine": "ThermalCore",
+    "params": { "k": 0.12, "dt": 0.40, "decay": 0.998 }
+  }
+}

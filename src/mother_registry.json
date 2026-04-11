@@ -1,0 +1,41 @@
+{
+  "models": {
+    "TensorCore": {
+      "requirements": { "ghostCells": 0, "pingPong": false },
+      "faces": [
+        { "name": "a", "type": "scalar", "isSynchronized": false },
+        { "name": "b", "type": "scalar", "isSynchronized": false },
+        { "name": "out", "type": "scalar", "isSynchronized": false }
+      ],
+      "params": ["alpha", "beta"]
+    },
+    "FieldCore": {
+      "requirements": { "ghostCells": 1, "pingPong": true },
+      "faces": [
+        { "name": "phi", "type": "field", "isSynchronized": true }
+      ],
+      "params": ["kappa", "dt"]
+    },
+    "FunctionCore": {
+      "requirements": { "ghostCells": 0, "pingPong": false },
+      "faces": [
+        { "name": "out", "type": "scalar", "isSynchronized": false }
+      ],
+      "params": ["radius", "cx", "cy", "cz", "scale"]
+    },
+    "MandelbulbCore": {
+      "requirements": { "ghostCells": 0, "pingPong": false },
+      "faces": [
+        { "name": "fractal", "type": "scalar", "isSynchronized": false }
+      ],
+      "params": ["nz", "maxIter", "power"]
+    },
+    "ThermalCore": {
+      "requirements": { "ghostCells": 1, "pingPong": true },
+      "faces": [
+        { "name": "temperature", "type": "field", "isSynchronized": true }
+      ],
+      "params": ["k", "dt", "decay"]
+    }
+  }
+}

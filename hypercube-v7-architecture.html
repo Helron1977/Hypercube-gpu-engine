@@ -1,0 +1,995 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hypercube GPU Core v7 — Architecture</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap');
+
+  :root {
+    --bg: #0d0f14;
+    --bg2: #131620;
+    --bg3: #1a1e2a;
+    --border: #252b3a;
+    --border2: #2e3750;
+    --text: #c8d0e0;
+    --text2: #7a8aaa;
+    --text3: #4a5570;
+    --accent: #4a9eff;
+    --accent2: #2d6abf;
+    --teal: #2dcca0;
+    --teal2: #1a8a6a;
+    --coral: #ff6b6b;
+    --amber: #f0b429;
+    --purple: #a78bfa;
+    --green: #4ade80;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'IBM Plex Sans', sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    padding: 40px 0;
+  }
+
+  .page { max-width: 960px; margin: 0 auto; padding: 0 32px; }
+
+  /* HEADER */
+  .header {
+    border-bottom: 1px solid var(--border2);
+    padding-bottom: 32px;
+    margin-bottom: 48px;
+  }
+  .header-tag {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    color: var(--teal);
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    margin-bottom: 12px;
+  }
+  .header h1 {
+    font-size: 32px;
+    font-weight: 600;
+    color: #e8eef8;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }
+  .header h1 span { color: var(--accent); }
+  .header-sub {
+    font-size: 14px;
+    color: var(--text2);
+    margin-top: 10px;
+  }
+  .header-meta {
+    display: flex;
+    gap: 24px;
+    margin-top: 20px;
+  }
+  .meta-pill {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    border: 1px solid var(--border2);
+    color: var(--text2);
+  }
+  .meta-pill.ok { border-color: var(--teal2); color: var(--teal); }
+  .meta-pill.warn { border-color: #7a4a0a; color: var(--amber); }
+
+  /* SECTIONS */
+  .section { margin-bottom: 56px; }
+  .section-label {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--text3);
+    margin-bottom: 16px;
+  }
+  .section-title {
+    font-size: 20px;
+    font-weight: 600;
+    color: #d8e2f4;
+    margin-bottom: 20px;
+    letter-spacing: -0.01em;
+  }
+  .section-title .num {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12px;
+    color: var(--accent);
+    margin-right: 10px;
+    font-weight: 400;
+  }
+
+  /* ARCHITECTURE DIAGRAM */
+  .arch-diagram {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 28px;
+    margin-bottom: 24px;
+  }
+
+  .layer {
+    margin-bottom: 6px;
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .layer-header {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    padding: 6px 14px;
+    font-weight: 600;
+  }
+
+  .layer-body {
+    display: grid;
+    gap: 6px;
+    padding: 10px;
+  }
+
+  .layer-body.cols-1 { grid-template-columns: 1fr; }
+  .layer-body.cols-2 { grid-template-columns: 1fr 1fr; }
+  .layer-body.cols-3 { grid-template-columns: 1fr 1fr 1fr; }
+  .layer-body.cols-4 { grid-template-columns: 1fr 1fr 1fr 1fr; }
+
+  /* Layer colour themes */
+  .layer-api .layer-header { background: rgba(74,158,255,0.12); color: var(--accent); }
+  .layer-api .layer-body { background: rgba(74,158,255,0.04); }
+  .layer-dispatch .layer-header { background: rgba(45,204,160,0.12); color: var(--teal); }
+  .layer-dispatch .layer-body { background: rgba(45,204,160,0.04); }
+  .layer-memory .layer-header { background: rgba(167,139,250,0.12); color: var(--purple); }
+  .layer-memory .layer-body { background: rgba(167,139,250,0.04); }
+  .layer-topo .layer-header { background: rgba(240,180,41,0.12); color: var(--amber); }
+  .layer-topo .layer-body { background: rgba(240,180,41,0.04); }
+  .layer-infra .layer-header { background: rgba(74,74,100,0.3); color: var(--text3); }
+  .layer-infra .layer-body { background: rgba(74,74,100,0.1); }
+
+  .node {
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 14px;
+  }
+  .node-name {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12px;
+    font-weight: 600;
+    color: #d8e2f4;
+    margin-bottom: 3px;
+  }
+  .node-desc {
+    font-size: 11px;
+    color: var(--text2);
+    line-height: 1.4;
+  }
+  .node.accent { border-color: var(--accent2); }
+  .node.teal { border-color: var(--teal2); }
+  .node.purple { border-color: #6040c0; }
+  .node.amber { border-color: #7a5a00; }
+
+  .arrow-down {
+    text-align: center;
+    color: var(--text3);
+    font-size: 16px;
+    padding: 4px 0;
+  }
+
+  /* PIPE TABLE */
+  .pipe-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    margin-bottom: 20px;
+  }
+  .pipe-table th {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text3);
+    border-bottom: 1px solid var(--border2);
+    padding: 8px 14px;
+    text-align: left;
+    background: var(--bg2);
+  }
+  .pipe-table td {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+    vertical-align: top;
+  }
+  .pipe-table tr:last-child td { border-bottom: none; }
+  .pipe-table tbody tr:hover td { background: rgba(255,255,255,0.02); }
+  code {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12px;
+    background: rgba(74,158,255,0.08);
+    border: 1px solid rgba(74,158,255,0.15);
+    border-radius: 3px;
+    padding: 1px 5px;
+    color: #9cc5ff;
+  }
+  .badge {
+    display: inline-block;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 3px;
+    font-weight: 600;
+  }
+  .badge-main { background: rgba(74,158,255,0.15); color: var(--accent); }
+  .badge-sync { background: rgba(255,107,107,0.15); color: var(--coral); }
+  .badge-exchange { background: rgba(240,180,41,0.15); color: var(--amber); }
+  .badge-control { background: rgba(45,204,160,0.15); color: var(--teal); }
+  .badge-uniform { background: rgba(167,139,250,0.15); color: var(--purple); }
+
+  /* DATA FLOW */
+  .flow-step {
+    display: flex;
+    gap: 0;
+    margin-bottom: 6px;
+    align-items: stretch;
+  }
+  .flow-num {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    color: var(--accent);
+    min-width: 28px;
+    padding-top: 10px;
+    flex-shrink: 0;
+  }
+  .flow-card {
+    flex: 1;
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 14px;
+  }
+  .flow-title {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12px;
+    font-weight: 600;
+    color: #d8e2f4;
+    margin-bottom: 4px;
+  }
+  .flow-detail {
+    font-size: 12px;
+    color: var(--text2);
+  }
+  .flow-arrow {
+    color: var(--text3);
+    padding: 6px 0 0 14px;
+    font-size: 12px;
+  }
+
+  /* FIXES CHECKLIST */
+  .fix-item {
+    display: flex;
+    gap: 14px;
+    padding: 14px;
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin-bottom: 6px;
+    align-items: flex-start;
+  }
+  .fix-icon {
+    font-size: 14px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .fix-ok .fix-icon::before { content: '✓'; color: var(--teal); }
+  .fix-partial .fix-icon::before { content: '△'; color: var(--amber); }
+  .fix-open .fix-icon::before { content: '○'; color: var(--text3); }
+  .fix-body { flex: 1; }
+  .fix-title {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12px;
+    font-weight: 600;
+    color: #d8e2f4;
+    margin-bottom: 4px;
+  }
+  .fix-ok .fix-title { color: var(--teal); }
+  .fix-partial .fix-title { color: var(--amber); }
+  .fix-desc { font-size: 12px; color: var(--text2); line-height: 1.5; }
+  .fix-code {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    color: #9cc5ff;
+    background: rgba(74,158,255,0.07);
+    border-radius: 4px;
+    padding: 6px 10px;
+    margin-top: 6px;
+    display: block;
+    line-height: 1.6;
+  }
+
+  /* GLOSSARY */
+  .glossary-item {
+    padding: 14px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .glossary-item:last-child { border-bottom: none; }
+  .glossary-term {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+    margin-bottom: 5px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .glossary-cat {
+    font-size: 10px;
+    font-weight: 400;
+    padding: 2px 6px;
+    border-radius: 3px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .cat-memory { background: rgba(167,139,250,0.15); color: var(--purple); }
+  .cat-gpu { background: rgba(74,158,255,0.15); color: var(--accent); }
+  .cat-topo { background: rgba(240,180,41,0.15); color: var(--amber); }
+  .cat-shader { background: rgba(45,204,160,0.15); color: var(--teal); }
+  .cat-api { background: rgba(74,222,128,0.15); color: var(--green); }
+  .glossary-def {
+    font-size: 13px;
+    color: var(--text);
+    line-height: 1.6;
+  }
+  .glossary-def em {
+    color: var(--text2);
+    font-style: normal;
+    font-size: 12px;
+    display: block;
+    margin-top: 4px;
+  }
+
+  /* VERDICT */
+  .verdict-box {
+    border: 1px solid var(--border2);
+    border-radius: 10px;
+    padding: 24px;
+    background: var(--bg2);
+  }
+  .verdict-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: #d8e2f4;
+    margin-bottom: 16px;
+  }
+  .verdict-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .verdict-row:last-child { border-bottom: none; }
+  .verdict-bar {
+    flex-shrink: 0;
+    width: 3px;
+    height: 100%;
+    min-height: 40px;
+    border-radius: 2px;
+  }
+  .bar-done { background: var(--teal); }
+  .bar-partial { background: var(--amber); }
+  .bar-todo { background: var(--text3); }
+  .verdict-label {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+  .label-done { color: var(--teal); }
+  .label-partial { color: var(--amber); }
+  .label-todo { color: var(--text3); }
+  .verdict-text {
+    font-size: 13px;
+    color: var(--text);
+  }
+  .verdict-text em { color: var(--text2); font-style: normal; }
+  .verdict-final {
+    margin-top: 24px;
+    padding: 18px;
+    background: rgba(74,158,255,0.05);
+    border: 1px solid rgba(74,158,255,0.2);
+    border-radius: 8px;
+    font-size: 14px;
+    line-height: 1.7;
+    color: var(--text);
+  }
+  .verdict-final strong { color: #d8e2f4; }
+
+  /* MEMORY LAYOUT VISUAL */
+  .mem-layout {
+    display: flex;
+    gap: 3px;
+    margin: 16px 0;
+    height: 36px;
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .mem-seg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    flex-shrink: 0;
+  }
+  .seg-b0 { background: rgba(74,158,255,0.25); color: var(--accent); flex: 4; }
+  .seg-b1 { background: rgba(255,107,107,0.25); color: var(--coral); flex: 2; }
+  .seg-b2 { background: rgba(240,180,41,0.25); color: var(--amber); flex: 1; }
+  .seg-b3 { background: rgba(45,204,160,0.25); color: var(--teal); flex: 1.5; }
+  .seg-b4 { background: rgba(167,139,250,0.25); color: var(--purple); flex: 1; }
+  .mem-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .mem-legend-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    color: var(--text2);
+  }
+  .legend-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+
+  hr.divider {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 40px 0;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- HEADER -->
+  <div class="header">
+    <div class="header-tag">Document technique · Revue finale</div>
+    <h1>Hypercube GPU Core <span>v7.0.0-core</span></h1>
+    <div class="header-sub">Plan d'architecture · Vérification des corrections · Glossaire des notions</div>
+    <div class="header-meta">
+      <span class="meta-pill">TypeScript + WebGPU</span>
+      <span class="meta-pill">MIT License</span>
+      <span class="meta-pill ok">62 tests unitaires</span>
+      <span class="meta-pill warn">3 points ouverts</span>
+    </div>
+  </div>
+
+  <!-- SECTION 1 : ARCHITECTURE -->
+  <div class="section">
+    <div class="section-label">Section 01</div>
+    <div class="section-title"><span class="num">01</span>Plan d'architecture</div>
+
+    <div class="arch-diagram">
+
+      <!-- LAYER 0 : Entry points -->
+      <div class="layer layer-api">
+        <div class="layer-header">Couche API — Points d'entrée publics</div>
+        <div class="layer-body cols-3">
+          <div class="node accent">
+            <div class="node-name">createSimulation()</div>
+            <div class="node-desc">Initialise un moteur depuis un manifeste. Valide, construit, retourne un <code>GpuEngine</code>.</div>
+          </div>
+          <div class="node accent">
+            <div class="node-name">linkSimulation()</div>
+            <div class="node-desc">Idem mais partage la VRAM avec un <code>SharedMasterBuffer</code> existant.</div>
+          </div>
+          <div class="node accent">
+            <div class="node-name">SimulationBuilder</div>
+            <div class="node-desc">API fluente (builder pattern) pour construire un manifeste de façon déclarative.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow-down">↓</div>
+
+      <!-- LAYER 1 : Orchestration -->
+      <div class="layer layer-api">
+        <div class="layer-header">Couche Orchestration — GpuEngine &lt;TParams, TFaces&gt;</div>
+        <div class="layer-body cols-4">
+          <div class="node accent">
+            <div class="node-name">step(n)</div>
+            <div class="node-desc">Avance la simulation de n ticks. Gère la compilation différée.</div>
+          </div>
+          <div class="node accent">
+            <div class="node-name">getFace(name)</div>
+            <div class="node-desc">Sync D2H + extraction sans ghost cells.</div>
+          </div>
+          <div class="node accent">
+            <div class="node-name">injectData()</div>
+            <div class="node-desc">Injection mid-simulation dans le slot actif.</div>
+          </div>
+          <div class="node accent">
+            <div class="node-name">executeTransient()</div>
+            <div class="node-desc">Dispatch one-shot sans avancer le tick.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow-down">↓</div>
+
+      <!-- LAYER 2 : Dispatch -->
+      <div class="layer layer-dispatch">
+        <div class="layer-header">Couche Dispatch — Encodage GPU</div>
+        <div class="layer-body cols-3">
+          <div class="node teal">
+            <div class="node-name">GpuDispatcher</div>
+            <div class="node-desc">Orchestre un cycle complet : staging uniforms → clear globals → kernels → halo exchange.</div>
+          </div>
+          <div class="node teal">
+            <div class="node-name">UniformStagingManager</div>
+            <div class="node-desc">Sérialise les uniforms (dims, parité, params, objets) vers le GPU. Layout dynamique ABI.</div>
+          </div>
+          <div class="node teal">
+            <div class="node-name">WgslHeaderGenerator</div>
+            <div class="node-desc">Génère les accesseurs WGSL (<code>read_u_Now</code>, <code>write_u_Next</code>) depuis le manifeste.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow-down">↓</div>
+
+      <!-- LAYER 2b : Passes -->
+      <div class="layer layer-dispatch">
+        <div class="layer-header">Passes spécialisées</div>
+        <div class="layer-body cols-3">
+          <div class="node">
+            <div class="node-name">HaloExchangePass</div>
+            <div class="node-desc">Synchronise les ghost cells entre chunks adjacents. Supporte vec4 (4 composants).</div>
+          </div>
+          <div class="node">
+            <div class="node-name">ReductionPass</div>
+            <div class="node-desc">Réduction atomique d'un champ scalaire (sum/max). Utilisé pour <code>reduceField()</code>.</div>
+          </div>
+          <div class="node">
+            <div class="node-name">PipelineCache</div>
+            <div class="node-desc">Cache de pipelines de calcul compilés. Invalidation sur changement de source WGSL.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow-down">↓</div>
+
+      <!-- LAYER 3 : Memory -->
+      <div class="layer layer-memory">
+        <div class="layer-header">Couche Mémoire — V7.2 refactored</div>
+        <div class="layer-body cols-4">
+          <div class="node purple">
+            <div class="node-name">MasterBuffer</div>
+            <div class="node-desc">Coordinateur. Délègue à GpuStorage, LogicalPartitionMapper, MemoryTransferEngine.</div>
+          </div>
+          <div class="node purple">
+            <div class="node-name">GpuStorage</div>
+            <div class="node-desc">Propriétaire exclusif des <code>GPUBuffer</code> par pipe. Alloue ou hérite des buffers partagés.</div>
+          </div>
+          <div class="node purple">
+            <div class="node-name">LogicalPartitionMapper</div>
+            <div class="node-desc">Crée les vues <code>Float32Array</code> typées sur le <code>rawBuffer</code> host.</div>
+          </div>
+          <div class="node purple">
+            <div class="node-name">MemoryTransferEngine</div>
+            <div class="node-desc">Transport CPU↔GPU. Masque les <code>CommandEncoder</code> et le mapAsync.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow-down">↓</div>
+
+      <!-- LAYER 4 : Layout + Parity -->
+      <div class="layer layer-memory">
+        <div class="layer-header">Calcul de layout et gestion temporelle</div>
+        <div class="layer-body cols-3">
+          <div class="node">
+            <div class="node-name">MemoryLayout</div>
+            <div class="node-desc">Source de vérité pour tous les offsets. Strides, alignement 256 bytes, séparation pipes.</div>
+          </div>
+          <div class="node">
+            <div class="node-name">ParityManager</div>
+            <div class="node-desc">Rotation temporelle des slots (Now / Next / Old). Cache par face, historique 100 ticks.</div>
+          </div>
+          <div class="node">
+            <div class="node-name">SharedMasterBuffer</div>
+            <div class="node-desc">Alloue des tranches 256-byte-aligned depuis un buffer GPU global. Multi-moteurs.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow-down">↓</div>
+
+      <!-- LAYER 5 : Topology -->
+      <div class="layer layer-topo">
+        <div class="layer-header">Couche Topologie</div>
+        <div class="layer-body cols-3">
+          <div class="node amber">
+            <div class="node-name">VirtualGrid</div>
+            <div class="node-desc">Grille logique. Contient les <code>VirtualChunk</code> et le <code>DataContract</code>.</div>
+          </div>
+          <div class="node amber">
+            <div class="node-name">DataContract</div>
+            <div class="node-desc">Calcule les <code>FaceMapping</code> et <code>GlobalMapping</code> depuis l'<code>EngineDescriptor</code>.</div>
+          </div>
+          <div class="node amber">
+            <div class="node-name">TopologyResolver</div>
+            <div class="node-desc">Résout les rôles de frontières (wall, periodic, inflow…) pour chaque chunk.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow-down">↓</div>
+
+      <!-- LAYER 6 : Infra -->
+      <div class="layer layer-infra">
+        <div class="layer-header">Infrastructure WGSL &amp; GPU Context</div>
+        <div class="layer-body cols-4">
+          <div class="node">
+            <div class="node-name">WgslComposer</div>
+            <div class="node-desc">Assemble les blocs de code WGSL dédupliqués.</div>
+          </div>
+          <div class="node">
+            <div class="node-name">WgslBlocks</div>
+            <div class="node-desc">Blocs typés : Resources, Accessors, Globals, Atomics, Constants.</div>
+          </div>
+          <div class="node">
+            <div class="node-name">HypercubeGPUContext</div>
+            <div class="node-desc">Wrapper WebGPU. Init adapter/device, mock support, debug mode.</div>
+          </div>
+          <div class="node">
+            <div class="node-name">ManifestValidator</div>
+            <div class="node-desc">Audit statique du manifeste (topologie, lexique, params, limites HW).</div>
+          </div>
+        </div>
+      </div>
+
+    </div><!-- end arch-diagram -->
+
+    <!-- 4-PIPE BINDINGS -->
+    <p style="color:var(--text2); font-size:13px; margin-bottom:14px;">Le standard <strong style="color:#d8e2f4">4-Pipe Semantic (V7.1)</strong> définit le contrat de binding de tous les kernels :</p>
+    <div class="mem-layout">
+      <div class="mem-seg seg-b0">Binding 0 — main_pipe</div>
+      <div class="mem-seg seg-b1">Binding 1 — sync_pipe</div>
+      <div class="mem-seg seg-b2">B2 — topology</div>
+      <div class="mem-seg seg-b3">Binding 3 — control_pipe</div>
+      <div class="mem-seg seg-b4">B4 — uniforms</div>
+    </div>
+
+    <table class="pipe-table">
+      <thead>
+        <tr>
+          <th>Binding</th><th>Nom WGSL</th><th>Pipe</th><th>Type</th><th>Contenu</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>0</code></td>
+          <td><code>main_pipe</code></td>
+          <td><span class="badge badge-main">Main</span></td>
+          <td><code>array&lt;f32&gt;</code></td>
+          <td>Tous les champs scalaires et vectoriels standards (ping-pong via offsets uniforms)</td>
+        </tr>
+        <tr>
+          <td><code>1</code></td>
+          <td><code>sync_pipe</code></td>
+          <td><span class="badge badge-sync">Sync</span></td>
+          <td><code>array&lt;atomic&lt;i32&gt;&gt;</code></td>
+          <td>Champs atomiques. Isolés pour éviter les conflits avec les accès f32 standard</td>
+        </tr>
+        <tr>
+          <td><code>2</code></td>
+          <td><code>topology_pipe</code></td>
+          <td><span class="badge badge-exchange">Exchange</span></td>
+          <td><code>array&lt;u32&gt;</code></td>
+          <td>Métadonnées de transfert halo (offsets, strides, axes). Read-only côté kernel</td>
+        </tr>
+        <tr>
+          <td><code>3</code></td>
+          <td><code>control_pipe</code></td>
+          <td><span class="badge badge-control">Control</span></td>
+          <td><code>array&lt;f32&gt;</code></td>
+          <td>Variables globales de simulation (forces, énergie, compteurs). Binding 3 = Manifest V7</td>
+        </tr>
+        <tr>
+          <td><code>4</code></td>
+          <td><code>uniforms</code></td>
+          <td><span class="badge badge-uniform">Uniforms</span></td>
+          <td><code>struct Uniforms</code></td>
+          <td>Dimensions, tick, strides, params[n], faces[n], rôles de frontières, objets[n]</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <!-- DATA FLOW -->
+    <p style="color:var(--text2); font-size:13px; margin: 20px 0 14px;">Flux d'un <strong style="color:#d8e2f4">cycle de dispatch</strong> complet :</p>
+    <div class="flow-step"><div class="flow-num">01</div><div class="flow-card"><div class="flow-title">Préparation uniforms</div><div class="flow-detail"><code>UniformStagingManager.updateStaging()</code> — sérialise dims, parity indices, params et objets dans le staging CPU</div></div></div>
+    <div class="flow-step"><div class="flow-num">02</div><div class="flow-card"><div class="flow-title">Upload GPU</div><div class="flow-detail"><code>device.queue.writeBuffer()</code> — transfert staging → <code>dispatch_uniform_buffer</code></div></div></div>
+    <div class="flow-step"><div class="flow-num">03</div><div class="flow-card"><div class="flow-title">Clear globals (si atomique)</div><div class="flow-detail">Remise à zéro du <code>control_pipe</code> avant chaque step si le kernel utilise des accumulateurs globaux</div></div></div>
+    <div class="flow-step"><div class="flow-num">04</div><div class="flow-card"><div class="flow-title">Dispatch kernels</div><div class="flow-detail">Pour chaque règle × chunk : création du bind group, dispatch du pipeline de calcul avec workgroup size (8,8,1) ou (8,8,4) en 3D</div></div></div>
+    <div class="flow-step"><div class="flow-num">05</div><div class="flow-card"><div class="flow-title">Halo Exchange</div><div class="flow-detail"><code>HaloExchangePass.execute()</code> — synchronise les ghost cells entre chunks adjacents</div></div></div>
+    <div class="flow-step"><div class="flow-num">06</div><div class="flow-card"><div class="flow-title">Rotation de parité</div><div class="flow-detail"><code>ParityManager.increment()</code> — Now/Next/Old tournent. Les accesseurs WGSL pointent automatiquement vers les bons slots au prochain tick</div></div></div>
+  </div>
+
+  <hr class="divider">
+
+  <!-- SECTION 2 : CORRECTIONS -->
+  <div class="section">
+    <div class="section-label">Section 02</div>
+    <div class="section-title"><span class="num">02</span>Vérification des corrections suggérées</div>
+
+    <div class="fix-item fix-ok">
+      <div class="fix-icon"></div>
+      <div class="fix-body">
+        <div class="fix-title">WgslHeaderGenerator — guards Array.isArray</div>
+        <div class="fix-desc">Le bug <code>globals.some is not a function</code> est corrigé. Les deux guards sont en place. Le paramètre <code>layout</code> est désormais requis via la signature TypeScript — un appel sans layout échoue à la compilation.</div>
+        <code class="fix-code">const safeFaces = Array.isArray(faces) ? faces : [];<br>const safeGlobals = Array.isArray(globals) ? globals : [];</code>
+      </div>
+    </div>
+
+    <div class="fix-item fix-ok">
+      <div class="fix-icon"></div>
+      <div class="fix-body">
+        <div class="fix-title">GpuEngine.getInnerFaceData — chunks obligatoires</div>
+        <div class="fix-desc">Le fallback silencieux sur <code>vGrid.dimensions</code> est remplacé par un <code>throw</code> explicite si <code>chunks</code> est vide. Le contrat est maintenant énoncé clairement. La méthode <code>setInnerFaceData</code> bénéficie du même traitement.</div>
+        <code class="fix-code">if (chunks.length === 0) {<br>  throw new Error("vGrid.chunks is strictly mandatory and cannot be empty");<br>}</code>
+      </div>
+    </div>
+
+    <div class="fix-item fix-ok">
+      <div class="fix-icon"></div>
+      <div class="fix-body">
+        <div class="fix-title">UniformStagingManager — hardwareAlignment fixé à 256</div>
+        <div class="fix-desc">La dépendance à <code>context.alignToUniform()</code> (méthode optionnelle) est supprimée. L'alignement est maintenant hardcodé à <code>256</code>, ce qui est la valeur correcte pour WebGPU (<code>minUniformBufferOffsetAlignment</code>). Le contexte n'est plus requis.</div>
+        <code class="fix-code">const hardwareAlignment = 256; // WebGPU spec minimum</code>
+      </div>
+    </div>
+
+    <div class="fix-item fix-ok">
+      <div class="fix-icon"></div>
+      <div class="fix-body">
+        <div class="fix-title">GpuEngine.getGlobal — comportement honnête</div>
+        <div class="fix-desc">La méthode ne retourne plus silencieusement le buffer entier quel que soit le nom. Elle throw pour tout nom non reconnu, ce qui expose le travail restant clairement plutôt que de le masquer.</div>
+        <code class="fix-code">if (name && name !== 'forces' && name !== 'raw') {<br>  throw new Error(`getGlobal mapping not implemented for: ${name}`);<br>}</code>
+      </div>
+    </div>
+
+    <div class="fix-item fix-ok">
+      <div class="fix-icon"></div>
+      <div class="fix-body">
+        <div class="fix-title">HaloExchangePass — support vec4 (multi-composants)</div>
+        <div class="fix-desc">Le calcul de <code>numSlots</code> dans <code>resolveTopology()</code> intègre maintenant <code>numComponents</code> dans la réduction. Le test <code>halo_vec4_sync.test.ts</code> vérifie qu'une face <code>numComponents: 4</code> produit bien 8 slots physiques (4 × 2 ping-pong). La correction est propre.</div>
+        <code class="fix-code">const numSlots = mappings<br>  .filter(f => !(f.type || 'scalar').startsWith('atomic'))<br>  .reduce((acc, f) => acc + (f.numSlots * (f.numComponents || 1)), 0);</code>
+      </div>
+    </div>
+
+    <div class="fix-item fix-partial">
+      <div class="fix-icon"></div>
+      <div class="fix-body">
+        <div class="fix-title">getGlobal — mapping par nom non implémenté</div>
+        <div class="fix-desc">Le throw est la bonne approche, mais la résolution réelle par nom (via <code>MemoryLayout.getGlobalOffset</code> + <code>MemoryTransferEngine.readGlobalData</code>) n'est pas encore branchée dans <code>GpuEngine</code>. <code>MemoryTransferEngine.readGlobalData(name)</code> existe et est complet — il manque juste le câblage dans <code>getGlobal()</code>. C'est une ligne de code.</div>
+        <code class="fix-code">// À câbler dans GpuEngine.getGlobal() :<br>return await this.buffer.transferEngine.readGlobalData(name);</code>
+      </div>
+    </div>
+
+    <div class="fix-item fix-partial">
+      <div class="fix-icon"></div>
+      <div class="fix-body">
+        <div class="fix-title">halo_vec4_sync.test.ts — dépendance externe</div>
+        <div class="fix-desc">Le test importe depuis <code>'../../../v7/src/WGSLKernels'</code> — un chemin hors du repo <code>v7-core</code>. Si ce fichier n'est pas présent à l'exécution, le test échouera. La constante <code>HALO_EXCHANGE_KERNEL</code> importée n'est d'ailleurs pas utilisée dans le test. L'import doit être supprimé ou le kernel inliné.</div>
+        <code class="fix-code">// Supprimer : import { HALO_EXCHANGE_KERNEL } from '../../../v7/src/WGSLKernels';<br>// Le test fonctionne sans — le kernel est défini inline.</code>
+      </div>
+    </div>
+
+    <div class="fix-item fix-open">
+      <div class="fix-icon"></div>
+      <div class="fix-body">
+        <div class="fix-title">CHANGELOG — ordre de version</div>
+        <div class="fix-desc">L'anomalie 5.0.2 → 5.0.4 → 5.0.1 dans le CHANGELOG est toujours présente. Cosmétique, mais peut semer la confusion pour les consommateurs de la lib npm. À corriger dans la prochaine passe de documentation.</div>
+      </div>
+    </div>
+
+  </div>
+
+  <hr class="divider">
+
+  <!-- SECTION 3 : GLOSSAIRE -->
+  <div class="section">
+    <div class="section-label">Section 03</div>
+    <div class="section-title"><span class="num">03</span>Glossaire des notions</div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Manifest / HypercubeManifest <span class="glossary-cat cat-api">API</span></div>
+      <div class="glossary-def">Document JSON/TypeScript déclaratif décrivant une simulation complète. Contient la <strong>config</strong> (dimensions, chunks, boundaries, params) et le <strong>descriptor</strong> (faces, globals, rules, requirements). C'est le point d'entrée unique — tout le reste en est dérivé.
+      <em>Exemple : { name: "ocean", engine: { faces: [{name:"u", type:"scalar", ...}], rules: [...] }, config: { dimensions: {nx:256,...} } }</em></div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Face <span class="glossary-cat cat-memory">Mémoire</span></div>
+      <div class="glossary-def">Un champ physique simulé, nommé et typé. Une face occupe un ou plusieurs <strong>slots</strong> en mémoire GPU (ping-pong). Elle a un type scalaire, vectoriel, atomique ou tensoriel. Les accesseurs WGSL sont générés automatiquement depuis son nom.
+      <em>Types disponibles : scalar, vector, tensor, tensor3D, atomic_f32, atomic_u32</em></div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Ping-Pong / Parité <span class="glossary-cat cat-memory">Mémoire</span></div>
+      <div class="glossary-def">Technique de double (ou triple) buffering pour les champs temporels. À chaque tick, les rôles <strong>Now</strong> (lecture), <strong>Next</strong> (écriture) et <strong>Old</strong> (état précédent) tournent via le <code>ParityManager</code>. Les kernels lisent toujours Now et écrivent toujours Next — sans jamais lire ce qu'ils viennent d'écrire.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Ghost Cells / Halo <span class="glossary-cat cat-topo">Topologie</span></div>
+      <div class="glossary-def">Cellules fantômes entourant chaque chunk. Elles contiennent une copie des valeurs du chunk voisin, permettant au kernel de lire des cellules "hors-bord" sans branchement conditionnel. Le <code>HaloExchangePass</code> les synchronise entre voisins après chaque step.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Pipe (0,1,2,3,4) <span class="glossary-cat cat-gpu">GPU</span></div>
+      <div class="glossary-def">Un des 5 canaux de binding GPU du standard 4-Pipe Semantic V7.1. Chaque pipe a un type de données et un rôle strict : Main (données f32), Sync (atomiques), Exchange (topologie), Control (globals), Uniforms (paramètres). Tous les kernels conformes V7.1 doivent respecter ce contrat.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Chunk / VirtualChunk <span class="glossary-cat cat-topo">Topologie</span></div>
+      <div class="glossary-def">Subdivision logique du domaine de simulation. Une grille 256×256 peut être découpée en 4 chunks 128×128. Chaque chunk est traité indépendamment par le GPU, avec ses propres uniforms. Les joints entre chunks sont déclarés comme <code>JointDescriptor</code>.
+      <em>Identifié par : chunk_0_0_0 (x=0, y=0, z=0)</em></div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">DataContract <span class="glossary-cat cat-memory">Mémoire</span></div>
+      <div class="glossary-def">Calcule et expose les <code>FaceMapping</code> (offsets physiques, numSlots, numComponents) et <code>GlobalMapping</code> depuis l'<code>EngineDescriptor</code>. C'est la traduction du manifeste déclaratif en adresses numériques. Immuable après construction.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">MemoryLayout <span class="glossary-cat cat-memory">Mémoire</span></div>
+      <div class="glossary-def">Source de vérité unique pour tous les calculs d'offset GPU. Détermine <code>strideRow</code> (alignement 16 floats), <code>strideFace</code> (alignement 4 floats), <code>strideChunk</code> (alignement 256 bytes). Tous les composants qui écrivent ou lisent la VRAM doivent passer par <code>MemoryLayout.getFaceOffset()</code>.
+      <em>Invariant : getFaceOffset() == getLogicalFaceOffset() + basePhysicalOffset*strideFace</em></div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Aliasing / basePhysicalOffset <span class="glossary-cat cat-memory">Mémoire</span></div>
+      <div class="glossary-def">Mécanisme permettant à un sous-moteur (esclave) de partager le buffer GPU d'un moteur principal, en commençant à un offset donné. Utilisé par <code>linkSimulation()</code> pour le multi-physique dans la même VRAM. L'offset est injecté dans <code>MemoryLayout</code> et propagé automatiquement dans tous les calculs d'offset.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">WGSL Header / Macro Accessors <span class="glossary-cat cat-shader">Shader</span></div>
+      <div class="glossary-def">Code WGSL généré automatiquement par <code>WgslHeaderGenerator</code> et préfixé à chaque kernel. Contient les structs de binding, les constantes de workgroup, et les accesseurs nommés (<code>read_u_Now(x,y)</code>, <code>write_u_Next(x,y,val)</code>). Le kernel utilisateur n'écrit jamais d'accès direct aux buffers.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Global / control_pipe <span class="glossary-cat cat-shader">Shader</span></div>
+      <div class="glossary-def">Variable de simulation partagée par tous les threads GPU d'un même step. Déclarée dans <code>globals</code> du manifeste. Accessible via les macros générées (<code>atomicAdd_global_forces(d, val)</code>). Stockée dans le Binding 3 (control_pipe). Remise à zéro avant chaque dispatch si atomique.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Workgroup Size / HYPERCUBE_WG_X/Y/Z <span class="glossary-cat cat-gpu">GPU</span></div>
+      <div class="glossary-def">Dimensions du workgroup de calcul GPU. Overridables via les constantes WGSL <code>HYPERCUBE_WG_X</code>, <code>HYPERCUBE_WG_Y</code>, <code>HYPERCUBE_WG_Z</code>. Le <code>GpuDispatcher</code> calcule le nombre de workgroups en fonction des dimensions du chunk. En 3D : (8,8,4) par défaut.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">executeTransient / One-shot dispatch <span class="glossary-cat cat-api">API</span></div>
+      <div class="glossary-def">Exécute un kernel unique sans avancer le tick de simulation. Utile pour les initialisations, les post-traitements, ou les injections de conditions aux limites en cours de run. Ne modifie pas l'état de parité.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">NumericalScheme / Rule <span class="glossary-cat cat-api">API</span></div>
+      <div class="glossary-def">Une règle de calcul dans le manifeste. Associe un type (<code>"LBM_D2Q9"</code>, <code>"NavierStokes"</code>…) à un kernel WGSL source et des paramètres. Plusieurs règles peuvent être chaînées dans un même step, elles partagent le même buffer GPU mais utilisent des passes d'encodage distinctes.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Staging Buffer <span class="glossary-cat cat-gpu">GPU</span></div>
+      <div class="glossary-def">Buffer GPU intermédiaire avec flag <code>MAP_READ</code>, utilisé pour rapatrier les données depuis la VRAM vers le CPU. Les buffers de calcul (<code>STORAGE</code>) ne sont pas directement lisibles. Le flux est : <code>gpuBuffer → stagingBuffer</code> via <code>copyBufferToBuffer</code>, puis <code>mapAsync(READ)</code>.</div>
+    </div>
+
+    <div class="glossary-item">
+      <div class="glossary-term">Dynamic ABI / Layout Manifest-Driven <span class="glossary-cat cat-shader">Shader</span></div>
+      <div class="glossary-def">Le struct WGSL <code>Uniforms</code> n'est pas hardcodé — il est généré à la construction depuis le manifeste via <code>createUniformLayout(paramsCount, facesCount, objectsCount)</code>. Cela garantit que le struct C correspond exactement au struct WGSL, éliminant les bugs d'alignement entre les deux.</div>
+    </div>
+
+  </div>
+
+  <hr class="divider">
+
+  <!-- SECTION 4 : VERDICT -->
+  <div class="section">
+    <div class="section-label">Section 04</div>
+    <div class="section-title"><span class="num">04</span>Est-ce que c'est fini ?</div>
+
+    <div class="verdict-box">
+      <div class="verdict-title">État par domaine</div>
+
+      <div class="verdict-row">
+        <div class="verdict-bar bar-done"></div>
+        <div>
+          <div class="verdict-label label-done">✓ Architecture mémoire V7.2</div>
+          <div class="verdict-text">MasterBuffer → GpuStorage + MemoryTransferEngine + LogicalPartitionMapper est entièrement implémenté et cohérent. La séparation des responsabilités est propre. <em>Aucun travail restant.</em></div>
+        </div>
+      </div>
+
+      <div class="verdict-row">
+        <div class="verdict-bar bar-done"></div>
+        <div>
+          <div class="verdict-label label-done">✓ Génération WGSL (Header + Accessors)</div>
+          <div class="verdict-text">Le pipeline <code>DataContract → WgslHeaderGenerator → WgslBlocks → kernel WGSL</code> est complet. Dynamic ABI, support atomique, 2D/3D, multi-composants. <em>Aucun travail restant.</em></div>
+        </div>
+      </div>
+
+      <div class="verdict-row">
+        <div class="verdict-bar bar-done"></div>
+        <div>
+          <div class="verdict-label label-done">✓ 4-Pipe Semantic</div>
+          <div class="verdict-text">Le standard binding est implémenté dans <code>WgslResourceBlock</code> et respecté dans <code>HaloExchangePass</code>, <code>ReductionPass</code> et <code>GpuDispatcher</code>. <em>Aucun travail restant.</em></div>
+        </div>
+      </div>
+
+      <div class="verdict-row">
+        <div class="verdict-bar bar-done"></div>
+        <div>
+          <div class="verdict-label label-done">✓ Multi-moteurs / Aliasing</div>
+          <div class="verdict-text"><code>SharedMasterBuffer</code> + <code>linkSimulation()</code> + <code>basePhysicalOffset</code> forment une chaîne complète et testée. <em>Aucun travail restant.</em></div>
+        </div>
+      </div>
+
+      <div class="verdict-row">
+        <div class="verdict-bar bar-partial"></div>
+        <div>
+          <div class="verdict-label label-partial">△ getGlobal() par nom</div>
+          <div class="verdict-text"><code>MemoryTransferEngine.readGlobalData(name)</code> est implémenté. Le câblage dans <code>GpuEngine.getGlobal()</code> reste à faire. <em>Travail estimé : 5 lignes.</em></div>
+        </div>
+      </div>
+
+      <div class="verdict-row">
+        <div class="verdict-bar bar-partial"></div>
+        <div>
+          <div class="verdict-label label-partial">△ Import externe dans halo_vec4_sync.test.ts</div>
+          <div class="verdict-text">L'import <code>HALO_EXCHANGE_KERNEL</code> pointe hors du repo. Le test fonctionne sans, mais l'import doit être supprimé pour que la suite CI soit propre. <em>Travail estimé : 1 ligne.</em></div>
+        </div>
+      </div>
+
+      <div class="verdict-row">
+        <div class="verdict-bar bar-todo"></div>
+        <div>
+          <div class="verdict-label label-todo">○ Tests de la QA MISSION (stress/aliasing)</div>
+          <div class="verdict-text">Les 3 scénarios de <code>QA_MISSION_STABILIZATION.md</code> (slot complexe, collision de types, multi-composants halo) ont un test partiel (<code>halo_vec4_sync</code>) mais les deux autres cas ne sont pas couverts par des tests dédiés. <em>Non bloquant pour une release npm.</em></div>
+        </div>
+      </div>
+
+      <div class="verdict-row">
+        <div class="verdict-bar bar-todo"></div>
+        <div>
+          <div class="verdict-label label-todo">○ Ordre CHANGELOG 5.0.x</div>
+          <div class="verdict-text">Anomalie cosmétique dans le CHANGELOG. <em>Non bloquant.</em></div>
+        </div>
+      </div>
+
+    </div>
+
+    <div class="verdict-final">
+      <strong>Verdict :</strong> Le core est <strong>fonctionnellement complet</strong> pour sa mission définie — un moteur WebGPU compute-first, physics-agnostic, multi-engine. Toutes les régressions critiques identifiées lors de la revue précédente ont été corrigées. Les deux points ouverts (câblage <code>getGlobal</code> et import fantôme) sont mineurs et ne bloquent aucune fonctionnalité existante.<br><br>
+      Il est <strong>publiable en l'état comme package npm</strong> <code>hypercube-gpu-core@7.0.0-core</code>. Si tu veux être rigoureux avant le tag : 30 minutes pour câbler <code>getGlobal</code> + nettoyer l'import, puis un <code>npm run test</code> propre, et c'est terminé.
+    </div>
+
+  </div>
+
+</div>
+</body>
+</html>

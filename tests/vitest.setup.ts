@@ -1,0 +1,93 @@
+import { vi } from 'vitest';
+
+/**
+ * Global WebGPU Mocks for Headless Testing (v7-core)
+ * Provides a robust, spec-compliant mock of the WebGPU API.
+ */
+(globalThis as any).GPUBufferUsage = {
+    MAP_READ: 0x01, MAP_WRITE: 0x02, COPY_SRC: 0x04, COPY_DST: 0x08,
+    INDEX: 0x10, VERTEX: 0x20, UNIFORM: 0x40, STORAGE: 0x80,
+    INDIRECT: 0x100, QUERY_RESOLVE: 0x200
+};
+(globalThis as any).GPUMapMode = { READ: 0x01, WRITE: 0x02 };
+(globalThis as any).GPUShaderStage = { VERTEX: 0x01, FRAGMENT: 0x02, COMPUTE: 0x04 };
+
+// Reinforce visibility for Node context
+(global as any).GPUBufferUsage = (globalThis as any).GPUBufferUsage;
+(global as any).GPUMapMode = (globalThis as any).GPUMapMode;
+(global as any).GPUShaderStage = (globalThis as any).GPUShaderStage;
+
+const bufferStore = new Map<any, Uint8Array>();
+
+const mockDevice = {
+    createShaderModule: (desc: any) => ({ label: desc.label || 'mock-shader' }),
+    createComputePipeline: (desc: any) => ({ 
+        getBindGroupLayout: () => ({}), 
+        label: desc.label || 'mock-pipeline' 
+    }), 
+    createComputePipelineAsync: async (desc: any) => ({ 
+        getBindGroupLayout: () => ({}), 
+        label: desc.label || 'mock-pipeline' 
+    }),
+    createBuffer: (desc: { size: number, usage: number, label?: string }) => {
+        const buf = { 
+            destroy: () => {}, 
+            size: desc.size, 
+            usage: desc.usage,
+            label: desc.label,
+            getMappedRange: () => bufferStore.get(buf)!.buffer, 
+            unmap: () => {}, 
+            mapAsync: () => Promise.resolve() 
+        };
+        bufferStore.set(buf, new Uint8Array(desc.size));
+        return buf;
+    },
+    createBindGroup: (desc: any) => ({ label: desc.label || 'mock-bind-group' }),
+    queue: { 
+        writeBuffer: (buffer: any, offset: number, data: any) => {
+            const storage = bufferStore.get(buffer);
+            if (storage) {
+                const input = (data instanceof Uint8Array || data instanceof ArrayBuffer) ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+                storage.set(input, offset);
+            }
+        },
+        submit: vi.fn(),
+        onSubmittedWorkDone: async () => Promise.resolve() 
+    },
+    limits: { 
+        minUniformBufferOffsetAlignment: 256,
+        maxStorageBufferBindingSize: 1073741824,
+        maxBufferSize: 1073741824
+    },
+    createCommandEncoder: () => ({
+        beginComputePass: () => ({ 
+            setPipeline: () => {}, 
+            setBindGroup: () => {}, 
+            setWorkgroupCount: () => {}, 
+            dispatchWorkgroups: () => {}, 
+            end: () => {} 
+        }),
+        copyBufferToBuffer: (src: any, srcOff: number, dst: any, dstOff: number, size: number) => {
+            const s = bufferStore.get(src);
+            const d = bufferStore.get(dst);
+            if (s && d) {
+                d.set(s.subarray(srcOff, srcOff + size), dstOff);
+            }
+        },
+        finish: () => ({ label: 'mock-command-buffer' })
+    }),
+    pushErrorScope: vi.fn(),
+    popErrorScope: vi.fn().mockResolvedValue(null),
+    destroy: () => {}
+} as unknown as GPUDevice;
+
+
+vi.stubGlobal('navigator', {
+    gpu: {
+        requestAdapter: async () => ({
+            name: 'Mock WebGPU Adapter',
+            isMock: true,
+            requestDevice: async () => mockDevice
+        })
+    }
+});

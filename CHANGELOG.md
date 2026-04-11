@@ -1,0 +1,133 @@
+# Changelog
+
+## [7.0.0-core] - 2026-04-03
+### Architectural Refactor
+Physics-agnostic GPU compute core. Pruned legacy physics implementations and audit suites.
+
+### Changed
+- Version alignment: v7.0.0-core.
+- Documentation: Updated directory structure and API index.
+- Verification: Unit test suite narrowed to 40 core files.
+- Standards: Added governance files (CONTRIBUTING, SECURITY).
+
+### Removed
+- Legacy WGSL kernels (physics solvers).
+- Browser-based render tests.
+- Physical audit metrics.
+- Obsolete roadmaps.
+
+## [6.0.7] - 2026-04-01
+### Added
+- Extended WGSL error reporting in `HypercubeGPUContext`.
+- Multi-engine support for shared VRAM allocation.
+
+### Fixed
+- Ghost cell topological mapping in `HaloExchangePass`.
+- Node.js environment check in `getCompilationInfo`.
+
+## [6.0.6] - 2026-04-01
+### Changed
+- Refactored `PhysicalParams` to `SimulationParams`.
+- Parameter mapping: Replaced global `let` with `get_params()` struct method.
+
+### Added
+- Regression test for v6 features.
+
+## [6.0.5] - 2026-03-31
+### Added
+- `GpuEngine.executeTransient()` for one-shot dispatch.
+- `GpuEngine.injectData()` for active parity slot injection.
+- Automated parameter aliasing in WGSL header generator.
+- Support for custom compute entry points.
+
+### Fixed
+- GpuEngine constructor guards.
+
+## [6.0.4] - 2026-03-31
+### Fixed
+- Uniform binding: Migrated to `storage, read` for alignment compatibility.
+- Test runner timeout and IP binding.
+- Atomic/Global buffer size alignment (16-byte minimum).
+
+## [6.0.3] - 2026-03-31
+### Fixed
+- package.json typings path correction.
+
+## [6.0.2] - 2026-03-31
+### Fixed
+- NPM build sequence for declaration emission.
+
+## [6.0.1] - 2026-03-31
+### Added
+- `SharedMasterBuffer` for memory sub-allocation.
+- `linkSimulation()` for multi-engine memory sharing.
+- Aligned offset support (256-byte) in `GpuDispatcher`.
+
+### Fixed
+- MasterBuffer labeling for backward compatibility.
+
+## [6.0.0] - 2026-03-31
+### Core Release
+Establishment of VRAM shared memory protocols.
+
+### Added
+- Manifest-based global variable readback via Binding 3.
+- Temporal parity enforcement across all engine macros.
+- Technical dashboard with KaTeX support.
+
+### Changed
+- WGSL accessor macro nomenclature standardization.
+- Component-major stride management for multi-component faces.
+
+## [5.0.3] - 2026-03-29
+### Added
+- Proxy support for engine parameters.
+- Automatic lattice dimensionality detection in `DataContract`.
+- Test suite stability fixes.
+
+## [5.0.2] - 2026-03-28
+### Header Refactor
+Systematic update of the WGSL generation engine.
+
+### Changed
+- GpuDispatcher header generator rewrite.
+- Plane-stride support for multi-component faces.
+- 3D Workgroup alignment (8,8,4).
+- Kernel standardization for layout-agnostic execution.
+
+## [5.0.1] - 2026-03-28
+### Fixed
+- Temporal decoupling in static kernels.
+- Row stride alignment for ghost cell configurations.
+- Grid indexing verification suite.
+
+## [5.0.0] - 2026-03-28
+### Standalone Core Migration
+Separation of the GPU Compute Core from the monolithic repository.
+
+### Added
+- Generic typing for Simulation parameters and Faces.
+- WGSL Macro engine for automated face accessors.
+- Native 3D lattice logic and macros.
+- Declarative simulation builder API.
+- JSON Schema for manifest validation.
+- Parity rotation support for modulo 3 (triple buffering).
+- Ghost cell filter helper (`getInnerFaceData`).
+- Engine initialization promise (`ready()`).
+
+### Changed
+- NPM package scoping.
+- Face buffer capacity increased to 64 slots.
+- Memory layout shift (roles at offset 80).
+
+### Fixed
+- Uniform slot collision guards.
+- Core macro standardization.
+- Uniforms struct unification.
+- Component count byte-alignment.
+- D3Q27 lattice stability.
+
+## [4.7.0] - 2026-03-20
+- Baseline LBM D2Q9 execution.
+- Verified Taylor-Green Vortex (TGV) verification.
+- Initial MasterBuffer implementation.
