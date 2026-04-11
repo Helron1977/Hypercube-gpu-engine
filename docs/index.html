@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hypercube GPU Core: Technical Specification</title>
+  <style>
+    :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+      --background: #ffffff;
+      --border: #e1e4e8;
+      --text-primary: #24292e;
+      --text-secondary: #586069;
+      --accent: #0366d6;
+      --accent-soft: #f1f8ff;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--background);
+      color: var(--text-primary);
+      line-height: 1.5;
+      padding: 40px;
+    }
+
+    .container {
+      max-width: 900px;
+      width: 100%;
+      margin: 0 auto;
+      overflow-x: hidden;
+    }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 20px;
+      margin-bottom: 40px;
+    }
+
+    h1 { font-size: 24px; font-weight: 600; }
+    h2 { font-size: 20px; font-weight: 600; margin-top: 40px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    h3 { font-size: 16px; font-weight: 600; margin-top: 24px; color: var(--text-primary); }
+
+    p { margin-bottom: 16px; }
+
+    pre {
+      background: #f6f8fa;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 16px;
+      font-size: 13px;
+      font-family: var(--font-mono);
+      overflow-x: auto;
+      max-width: 100%;
+      margin-bottom: 24px;
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 85%;
+      background: rgba(27,31,35,0.05);
+      padding: 0.2em 0.4em;
+      border-radius: 3px;
+      word-break: break-all;
+    }
+
+    .nav {
+      display: flex;
+      gap: 16px;
+      margin-bottom: 40px;
+    }
+
+    .nav a {
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 14px;
+    }
+
+    .sec { margin-bottom: 60px; }
+
+    table { 
+      width: 100%; 
+      border-collapse: collapse; 
+      margin: 16px 0; 
+      table-layout: fixed; 
+      word-wrap: break-word; 
+    }
+    
+    th { text-align: left; background: #f6f8fa; }
+    th, td { padding: 8px 12px; border: 1px solid var(--border); font-size: 14px; overflow: hidden; }
+  </style>
+</head>
+
+<body>
+  <div class="container">
+    <header>
+      <h1>Hypercube GPU Core Specification</h1>
+      <p>Technical reference for v7.0.0-core framework and V7.2 abstraction.</p>
+    </header>
+
+    <div class="nav">
+      <a href="#architecture">Architecture (4-Pipe / V7.2)</a>
+      <a href="#memory">Memory Management</a>
+      <a href="#macros">WGSL Bindings</a>
+    </div>
+
+    <section id="architecture" class="sec">
+      <h2>Architecture: 4-Pipe & V7.2 Refactoring</h2>
+      <p>The system enforces a rigid 4-Pipe pipeline abstraction to eliminate race conditions and memory collisions in WebGPU compute passes:</p>
+      <ul>
+        <li><strong>main_pipe</strong>: Main state data array (bindings 0) - Stores physical variables (scalars, tensors).</li>
+        <li><strong>sync_pipe</strong>: Topology transfers & halo buffers (binding 2) - Manages ghost cells.</li>
+        <li><strong>topology_pipe</strong>: Grid indices (binding 1 uniforms) - Holds <code>nx</code>, <code>ny</code>, <code>nz</code> constraints.</li>
+        <li><strong>control_pipe</strong>: Atomic and globals (bindings 3 and 4) - Used for reductions and cross-pipeline signaling.</li>
+      </ul>
+      <h3>Towards V7.2 Abstraction</h3>
+      <p>The monolithic <code>MasterBuffer</code> is deprecated progressively in favor of a domain-driven decoupling:</p>
+      <ul>
+        <li><strong>GpuStorage</strong>: Pure VRAM lifecycle ownership. Handles WebGPU buffer creation and destruction.</li>
+        <li><strong>MemoryTransferEngine</strong>: Strict async I/O mapping for Host-to-Device and Device-to-Host transfers.</li>
+        <li><strong>LogicalPartitionMapper</strong>: Host-side mathematical indices resolution (TDD compatible without WebGPU context).</li>
+      </ul>
+    </section>
+
+    <section id="lifecycle" class="sec">
+      <h2>Framework Usage & Lifecycle</h2>
+      <p>The standard simulation lifecycle requires strict initialization and declarative manifests.</p>
+      <pre><code>import { GpuCoreFactory, HypercubeGPUContext } from 'hypercube-v7-core';
+
+// 1. Initialize Context
+const context = new HypercubeGPUContext();
+await context.initialize(); // Supports WebGPU or mock node adapter
+
+// 2. Define Architecture via Manifest
+const descriptor = {
+    name: "FluidDynamics",
+    faces: [
+        { name: "rho", type: "scalar", isPingPong: true, isSynchronized: true },
+        { name: "flux", type: "atomic_f32", numSlots: 1 }
+    ],
+    rules: [
+        { type: "Advect", faces: ["rho"], usesGlobals: false },
+        { type: "Resolve", faces: ["flux"], usesAtomics: true }
+    ],
+    requirements: { ghostCells: 1, is3D: true }
+};
+
+// 3. Build Engine
+const factory = new GpuCoreFactory();
+const engine = await factory.build(config, descriptor, context);
+
+// 4. Inject Shaders
+await engine.use({
+    "Advect": wgslSourceAdvect,
+    "Resolve": wgslSourceResolve
+});
+
+// 5. Execute Pipeline
+await engine.step(1);
+
+// 6. Extract Data
+const density = await engine.io.readFace("rho"); // Returns Float32Array
+</code></pre>
+    </section>
+
+    <section id="memory" class="sec">
+      <h2>Memory Alignment Constraints</h2>
+      <p>To adhere to WebGPU standards and architectural limits of multi-chunking:</p>
+      <ul>
+        <li><strong>Uniform Alignment</strong>: Hard-coded strict 256 bytes per chunk allocation for offset mapping limits (`minUniformBufferOffsetAlignment`).</li>
+        <li><strong>Row Strides</strong>: 16-float stride length minimum.</li>
+        <li><strong>3D Bounds</strong>: Grid dimensions <code>chunks</code> are strictly mandatory for initialization to prevent silent z-masking.</li>
+        <li><strong>Padding</strong>: VRAM is padded automatically by <code>MemoryLayout</code>. Host-extraction requires <code>LogicalPartitionMapper</code> filtering.</li>
+      </ul>
+    </section>
+
+    <section id="macros" class="sec">
+      <h2>WGSL Resource Bindings & Macros (V7.1 Standards)</h2>
+      <p>The WGSL header generator automatically maps memory according to the Engine Descriptor. Hand-written shaders must rely on auto-injected bindings:</p>
+      <pre><code>// --- INJECTED BY CORE ---
+@group(0) @binding(0) var&lt;storage, read_write&gt; main_pipe: array&lt;f32&gt;;
+@group(0) @binding(1) var&lt;uniform&gt; uniforms: Uniforms;
+@group(0) @binding(2) var&lt;storage, read&gt; _hypercube_reserved: array&lt;u32&gt;; // Halo Topology
+@group(0) @binding(3) var&lt;storage, read_write&gt; sync_pipe: array&lt;atomic&lt;i32&gt;&gt;;
+@group(0) @binding(4) var&lt;storage, read_write&gt; control_pipe: array&lt;f32&gt;;
+// ------------------------</code></pre>
+      
+      <h3>Available Accessor Macros</h3>
+      <table border="1">
+        <thead>
+          <tr><th>Macro</th><th>Description</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>read_X_Now(x,y,z)</code></td><td>Reads current buffer value of face X.</td></tr>
+          <tr><td><code>write_X_Next(x,y,z, val)</code></td><td>Writes to next buffer value of face X (ping-pong).</td></tr>
+          <tr><td><code>atomicAdd_X_Now(x,y,z, val)</code></td><td>Cross-OS Float32 CAS emulation for atomics.</td></tr>
+          <tr><td><code>getPhysicalNx()</code></td><td>Grid size including ghost cells.</td></tr>
+          <tr><td><code>getIndex3D(x,y,z)</code></td><td>Linear memory index resolution.</td></tr>
+          <tr><td><code>get_params().VAR</code></td><td>Read dynamic simulation parameters.</td></tr>
+          <tr><td><code>@workgroup_size(HYPERCUBE_WG_X, ...)</code></td><td>Mandatory dynamic workgroup dimensions.</td></tr>
+        </tbody>
+      </table>
+      
+      <h3>Dynamic Workgroup Sizing</h3>
+      <p>Hypercube Kernels are generated as <strong>Workgroup Templates</strong>. To allow the framework to optimize grid occupancy and handle varying device limits, you must not use integer litterals for the workgroup size.</p>
+      <pre><code>// MANDATORY SYNTAX
+@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+fn main(...) { ... }
+
+// SHARED MEMORY (SRAM) - Thread-group aware
+var&lt;workgroup&gt; cache: array&lt;f32, HYPERCUBE_WG_X * HYPERCUBE_WG_Y&gt;;</code></pre>
+    </section>
+    </section>
+
+  </div>
+</body>
+
+</html>

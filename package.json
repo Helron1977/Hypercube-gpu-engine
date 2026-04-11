@@ -1,0 +1,63 @@
+{
+  "name": "hypercube-gpu-core",
+  "version": "7.0.0-core",
+  "description": "Deterministic WebGPU compute core framework (v7-core clean).",
+  "type": "module",
+  "main": "./dist/hypercube-gpu-core.js",
+  "types": "./dist/src/index.d.ts",
+  "files": [
+    "dist",
+    "agents",
+    "docs",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/hypercube-gpu-core.js"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Helron1977/Hypercube-gpu.git"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && tsc",
+    "test": "npm run test:unit",
+    "test:unit": "vitest run tests/unit",
+    "clean": "powershell ./scripts/clean_debug.ps1",
+    "mcp": "tsx src/mcp/mcp_server.ts",
+    "build:mcp": "esbuild src/mcp/mcp_server.ts --bundle --platform=node --format=esm --outfile=dist/mcp_bundle.min.js --external:@webgpu/types --external:webgpu --define:process.env.NODE_ENV=\\\"production\\\" --minify-whitespace --minify-syntax",
+    "start:mcp": "node dist/mcp_bundle.min.js"
+  },
+  "keywords": [
+    "webgpu",
+    "wgsl",
+    "compute-shader",
+    "lbm",
+    "zero-copy",
+    "gpu-compute",
+    "cfd",
+    "physics",
+    "hpc"
+  ],
+  "author": "Helron/Hypercube",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "@webgpu/types": "^0.1.69",
+    "esbuild": "^0.21.5",
+    "tsx": "^4.21.0",
+    "typescript": "^5.3.3",
+    "vite": "^5.1.4",
+    "vitest": "^1.3.1",
+    "wgsl_reflect": "^1.2.3"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "webgpu": "^0.4.0"
+  }
+}

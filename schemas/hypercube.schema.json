@@ -1,0 +1,62 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Hypercube Manifest (v7.5)",
+  "description": "Validation schema for Hypercube GPU Core configuration.",
+  "type": "object",
+  "required": ["engine", "dimensions", "faces", "rules"],
+  "properties": {
+    "engine": { 
+      "type": "string", 
+      "description": "Identifier name of the simulation engine." 
+    },
+    "dimensions": {
+      "type": "object",
+      "required": ["nx", "ny", "nz"],
+      "properties": {
+        "nx": { "type": "integer", "minimum": 1 },
+        "ny": { "type": "integer", "minimum": 1 },
+        "nz": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "faces": {
+      "type": "array",
+      "maxItems": 16,
+      "description": "Physical faces mapping (Hardware limit: 16).",
+      "items": {
+        "type": "object",
+        "required": ["name", "type"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$" },
+          "type": { "enum": ["scalar", "vector", "tensor", "tensor3D", "atomic", "atomic_f32"] },
+          "numSlots": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+          "isPingPong": { "type": "boolean", "default": true }
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "description": "Calculation graph passes.",
+      "items": {
+        "type": "object",
+        "required": ["type", "faces"],
+        "properties": {
+          "type": { "type": "string" },
+          "faces": { "type": "array", "items": { "type": "string" } },
+          "params": { "type": "object" }
+        }
+      }
+    },
+    "globals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "type", "count"],
+        "properties": {
+          "name": { "type": "string" },
+          "type": { "enum": ["scalar", "vector"] },
+          "count": { "type": "integer", "minimum": 1 }
+        }
+      }
+    }
+  }
+}
