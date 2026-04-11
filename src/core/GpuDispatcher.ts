@@ -245,6 +245,7 @@ export class GpuDispatcher {
      * Normalizes WGSL code for stable hashing (ignoring whitespace and comments).
      */
     private normalizeWgsl(code: string): string {
+        if (typeof code !== 'string') return '';
         return code
             .replace(/\/\/.*$/gm, '')           // Line comments
             .replace(/\/\*[\s\S]*?\*\//g, '')    // Block comments

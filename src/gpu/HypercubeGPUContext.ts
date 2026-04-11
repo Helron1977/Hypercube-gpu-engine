@@ -1,5 +1,4 @@
 import { IGpuContext } from './IGpuContext';
-import { createRequire } from 'node:module';
 
 /**
  * Management of WebGPU device and adapter lifecycle.
@@ -114,8 +113,10 @@ export class HypercubeGPUContext implements IGpuContext {
     }
 
     private async initNativeNode() {
-        // Use createRequire to load CommonJS 'webgpu' package in ESM context
+        // Use dynamic import to prevent Vite from crashing in browser environments
+        const { createRequire } = await import('node:module');
         const require = createRequire(import.meta.url);
+
         let webgpu: any;
         try {
             webgpu = require('webgpu');

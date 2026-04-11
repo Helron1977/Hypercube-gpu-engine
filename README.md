@@ -1,42 +1,42 @@
-# hypercube-gpu-core (v7.0.0-core)
+# Hypercube GPU Core (v7.2)
 
-WebGPU Compute Core for field-based numerical methods. Implements shared memory layout and automated shader header generation.
+Deterministic WebGPU compute framework for field-based numerical methods.
 
-## Technical Specifications
-- **MasterBuffer**: Host-mirrored VRAM partitioning for state synchronization.
-- **Batched Orchestration**: Unified command encoding for multi-rule compute passes.
-- **Shared Memory Model**: Asynchronous uniform updates and multiple binding layouts.
-- **Global Manifest (v7)**: Direct access to global simulation parameters via Binding 3.
-- **WGSL Macro System**: Automated generation of temporal accessors (`Now`, `Next`, `Old`).
-- **Transient Dispatch**: One-shot compute execution (`executeTransient`).
-- **Dynamic Injection**: Mid-simulation data manipulation via state buffer.
+## Architecture
+- **Manifest-Driven**: Simulation defined via JSON descriptor (dimensions, chunks, topology, contracts).
+- **4-Pipe Standard**: Rigid binding protocol (Main, Sync, Topology, Control).
+- **MasterBuffer**: Segmented VRAM (Standard f32 / Atomic i32 / Global f32) with footprint optimization.
+- **GpuDispatcher**: Automated WGSL header generation and CAS-loop atomic emulation.
+- **WGSL Validation**: Systematic syntax and binding audit before pipeline creation.
+- **Kernel Extensibility**: Support for custom kernel injection or registry-based usage.
+- **LogicalPartitionMapper**: Host-side spatial indexing for multi-chunk buffers.
 
-## Verification
-1. Install: `npm install`
-2. Test Suite: `npm run test`
-3. DX Hub: `npm run dev` (Local documentation server)
-
-## Multi-Engine Configuration
+## Core API
 
 ```typescript
-import { createSimulation, linkSimulation, SharedMasterBuffer } from 'hypercube-gpu-core';
+import { GpuCoreFactory, HypercubeGPUContext } from 'hypercube-gpu-core';
 
-// Shared physical memory allocation (1GB)
-const shared = new SharedMasterBuffer(1024 * 1024 * 1024);
+const context = new HypercubeGPUContext();
+await context.initialize();
 
-// Engine linking to shared buffer
-const engineA = await linkSimulation(manifestA, shared);
-const engineB = await linkSimulation(manifestB, shared);
+const factory = new GpuCoreFactory();
+const engine = await factory.build(config, descriptor, context);
+
+await engine.use({ "PhysicRule": shaderSource });
+await engine.step(1);
+const data = await engine.io.readFace("field_name");
 ```
 
-## Documentation Registry
-| Module | Reference |
-| :--- | :--- |
-| **Architecture** | [Technical Specifications](./docs/ARCHITECTURE.md) |
-| **Principles** | [Development Protocols](./docs/CORE_PRINCIPLES.md) |
-| **API Guide** | [Documentation Index](./docs/index.html) |
-| **ADR** | [Decision Records](./docs/adr/README.md) |
-| **Guidelines** | [Code Standards](./agents/README.md) |
+## Tooling
+- `npm run test`: Vitest unit suite (174 tests).
+- `npm run build:mcp`: esbuild production bundling for MCP server.
+- `npm run start:mcp`: node dist/mcp_bundle.min.js.
 
-## License
-MIT — Hypercube GPU Core (Helron/Hypercube)
+## Structure
+- `src/core`: Engine orchestration and dispatch logic.
+- `src/gpu`: WebGPU context abstraction and resource management.
+- `src/memory`: MasterBuffer allocation and pointer mapping.
+- `src/compiler`: WGSL generation and pipeline orchestration.
+
+## Documentation
+- [Interactive Technical Specification](./docs/index.html)

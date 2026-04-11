@@ -4,12 +4,9 @@ dist/
 build/
 /debug/
 *.log
+perf_log.txt
 walkthrough.md
 implementation_plan.md
 task.md
 
-# MCP Exclusions (To be removed only on the mcp branch)
-src/mcp/
-mcp_config.json
-launch_mcp.bat
-mcp_error.log
+

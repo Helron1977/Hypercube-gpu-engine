@@ -51,6 +51,10 @@ export class GpuEngine<TParams extends Record<string, number> = any, TFaces = an
         return this.context.isMock;
     }
 
+    public get isNative(): boolean {
+        return this.context.isNative;
+    }
+
     public async use(kernels: Record<string, string>): Promise<void> {
         this.registeredKernels = { ...this.registeredKernels, ...kernels };
         this.dispatcher.invalidateActiveMetadata();
