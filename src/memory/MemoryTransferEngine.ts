@@ -162,12 +162,15 @@ export class MemoryTransferEngine {
 
         try {
             const encoder = this.device.createCommandEncoder();
+            const byteOffset = mapping.byteOffset;
+            const byteSize = mapping.count * 4;
+
             encoder.copyBufferToBuffer(
                 this.storage.gpuGlobalBuffer, 
-                0, 
+                byteOffset, 
                 this.storage.gpuGlobalStagingBuffer, 
-                0, 
-                this.layout.globalByteLength
+                byteOffset, 
+                byteSize
             );
             this.device.queue.submit([encoder.finish()]);
 

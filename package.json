@@ -30,8 +30,8 @@
     "test:unit": "vitest run tests/unit",
     "clean": "powershell ./scripts/clean_debug.ps1",
     "mcp": "tsx src/mcp/mcp_server.ts",
-    "build:mcp": "esbuild src/mcp/mcp_server.ts --bundle --platform=node --format=esm --outfile=dist/mcp_bundle.min.js --external:@webgpu/types --external:webgpu --define:process.env.NODE_ENV=\\\"production\\\" --minify-whitespace --minify-syntax",
-    "start:mcp": "node dist/mcp_bundle.min.js"
+    "build:mcp": "esbuild src/mcp/mcp_server.ts --bundle --platform=node --format=esm --outfile=dist/mcp_server.min.js --external:@webgpu/types --external:webgpu --minify-whitespace --minify-syntax && esbuild src/mcp/mcp_launcher.ts --bundle --platform=node --format=esm --outfile=dist/mcp_launcher.min.js --minify-whitespace --minify-syntax",
+    "start:mcp": "node dist/mcp_launcher.min.js"
   },
   "keywords": [
     "webgpu",

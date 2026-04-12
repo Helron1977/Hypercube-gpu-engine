@@ -75,6 +75,9 @@ export class HypercubeGPUContext implements IGpuContext {
      */
     public async initialize(mockDevice?: any, debug: boolean = false): Promise<void> {
         this._debug = debug;
+
+        this._debug = debug;
+
         if (mockDevice) {
             this._device = mockDevice;
             this._isMock = true;
@@ -87,7 +90,8 @@ export class HypercubeGPUContext implements IGpuContext {
                 try {
                     await this.initNativeNode();
                     return;
-                } catch (e) {
+                } catch (e: any) {
+                    process.stderr.write(`[HypercubeGPUContext] Native bridge failed: ${e.message}\n`);
                     // Fail silently and proceed to AutoMock
                 }
             }
@@ -108,9 +112,9 @@ export class HypercubeGPUContext implements IGpuContext {
         });
         
         this._isMock = (adapter as any).isMock === true;
-        
-        this._isMock = (adapter as any).isMock === true;
     }
+
+    private static _nativeGpu: any = null;
 
     private async initNativeNode() {
         // Use dynamic import to prevent Vite from crashing in browser environments
@@ -124,8 +128,11 @@ export class HypercubeGPUContext implements IGpuContext {
             throw new Error("Package 'webgpu' not found. Please install it to use hardware acceleration in Node.");
         }
 
-        const gpu = webgpu.create([]);
-        if (!gpu) throw new Error("Failed to create native WebGPU interface.");
+        // SINGLETON: Only call webgpu.create once per process
+        if (!HypercubeGPUContext._nativeGpu) {
+            HypercubeGPUContext._nativeGpu = webgpu.create(this._debug ? ['verbose=1'] : []);
+            if (!HypercubeGPUContext._nativeGpu) throw new Error("Failed to create native WebGPU interface.");
+        }
 
         ensureGlobalEnums();
         
@@ -137,7 +144,7 @@ export class HypercubeGPUContext implements IGpuContext {
             }
         }
 
-        const adapter = await gpu.requestAdapter();
+        const adapter = await HypercubeGPUContext._nativeGpu.requestAdapter();
         if (!adapter) throw new Error("No hardware GPU adapter found.");
         this._adapter = adapter;
 
@@ -153,7 +160,18 @@ export class HypercubeGPUContext implements IGpuContext {
             }
         });
 
-        
+        // NATIVE HARDENING: Listen for validation errors and device loss
+        if (this._device) {
+            (this._device as any).addEventListener('uncapturederror', (event: any) => {
+                process.stderr.write(`[GPU-NATIVE-VALIDATION-ERROR] ${event.error.message}\n`);
+            });
+
+            this._device.lost.then((info) => {
+                process.stderr.write(`[GPU-NATIVE-DEVICE-LOST] Reason: ${info.reason}, Message: ${info.message}\n`);
+                this._device = null;
+            });
+        }
+
         this._isMock = false;
         this._isNative = true;
     }

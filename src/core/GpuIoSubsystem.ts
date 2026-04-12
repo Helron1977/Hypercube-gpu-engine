@@ -12,6 +12,7 @@ import { LogicalPartitionMapper } from '../memory/LogicalPartitionMapper';
  */
 export class GpuIoSubsystem {
     private bufferPool: Map<string, Float32Array> = new Map();
+    private pendingFaceReads = new Set<string>();
     private static readonly MAX_SAFE_INT32_REDUCE = 2_000_000_000;
     private static readonly DEFAULT_PRECISION_SCALE = 1_000_000_000;
 
@@ -54,74 +55,92 @@ export class GpuIoSubsystem {
         return chunk;
     }
 
-    /**
-     * Injects packed data into a specific face/chunk's read slot and syncs to GPU.
-     */
     public injectData(faceName: string, data: Float32Array | number[], chunkId: string = ChunkId.FIRST): void {
         this.validateFace(faceName);
-        this.validateChunk(chunkId);
-        const parity = this.parityManager.getFaceIndices(faceName).read;
-        this.buffer.setFaceData(chunkId, faceName, data, false, parity);
+        const vChunk = this.validateChunk(chunkId);
+        const mapping = this.vGrid.dataContract.getFace(faceName)!;
+        const { nx, ny, nz } = vChunk.localDimensions;
+        const realNz = nz || 1;
+        const comps = mapping.numComponents || 1;
+
+        if (data.length !== nx * ny * realNz * comps) {
+            throw new Error(`[GpuIo] injectData: Data length mismatch for '${faceName}'. Expected ${nx * ny * realNz * comps}, got ${data.length}`);
+        }
+
+        const slot = this.parityManager.getFaceIndices(faceName).slotRead;
+        this.buffer.setFaceData(chunkId, faceName, data, false, slot);
         this.buffer.syncToDevice();
     }
 
     /**
      * Low-level setter for raw physical partitions.
      */
-    public writeFaceRaw(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, parity?: number): void {
+    public writeFaceRaw(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, slot?: number): void {
         this.validateFace(faceName);
         this.validateChunk(chunkId);
-        this.buffer.setFaceData(chunkId, faceName, data, fillAllPingPong, parity);
+        this.buffer.setFaceData(chunkId, faceName, data, fillAllPingPong, slot);
     }
 
     /**
      * Low-level getter for raw physical partitions.
      */
-    public readFaceRaw(chunkId: string, faceName: string, parity?: number): Float32Array {
+    public readFaceRaw(chunkId: string, faceName: string, slot?: number): Float32Array {
         this.validateFace(faceName);
         this.validateChunk(chunkId);
-        return this.buffer.getFaceData(chunkId, faceName, parity);
+        return this.buffer.getFaceData(chunkId, faceName, slot);
     }
 
     /**
      * High-level reader: syncs to host and extracts inner data.
+     * @param throttle If true, will return last host-side data if a sync is already in progress.
      */
-    public async readFace(faceName: string, parity?: number): Promise<Float32Array> {
+    public async readFace(faceName: string, slot?: number, throttle: boolean = false): Promise<Float32Array> {
         this.validateFace(faceName);
-        const resolvedParity = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).read;
-        await this.buffer.syncFacesToHost([faceName]);
-        
-        const chunk = this.main;
-        const fullData = this.buffer.getFaceData(chunk.id, faceName, resolvedParity);
-        const { nx, ny } = this.vGrid.dimensions;
+        const resolvedSlot = slot !== undefined ? slot : this.parityManager.getFaceIndices(faceName).slotRead;
 
-        if (fullData.length < nx * ny) {
-            return fullData;
+        if (throttle && this.pendingFaceReads.has(faceName)) {
+            return this.readInnerFace(this.main.id, faceName, resolvedSlot);
         }
 
-        return this.readInnerFace(chunk.id, faceName, resolvedParity);
+        try {
+            this.pendingFaceReads.add(faceName);
+            await this.buffer.syncFacesToHost([faceName]);
+        } finally {
+            this.pendingFaceReads.delete(faceName);
+        }
+        
+        const chunk = this.main;
+        const mapping = this.vGrid.dataContract.getFace(faceName)!;
+        const fullData = this.buffer.getFaceData(chunk.id, faceName, resolvedSlot);
+        const { nx, ny } = this.vGrid.dimensions;
+
+        if (fullData.length < nx * ny * (mapping.numComponents || 1)) {
+            throw new Error(`[GpuIo] readFace: Internal Buffer mismatch. Expected ${nx * ny * (mapping.numComponents || 1)}, got ${fullData.length}`);
+        }
+
+        return this.readInnerFace(chunk.id, faceName, resolvedSlot);
     }
 
     /**
      * Returns logical "inner" data (without ghosts or row strides).
      */
-    public readInnerFace(chunkId: string, faceName: string, parity?: number): Float32Array {
+    public readInnerFace(chunkId: string, faceName: string, slot?: number): Float32Array {
         this.validateFace(faceName);
         const vChunk = this.validateChunk(chunkId);
-        const resolvedParity = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).read;
+        const resolvedSlot = slot !== undefined ? slot : this.parityManager.getFaceIndices(faceName).slotRead;
         const ghosts = this.vGrid.dataContract.requirements.ghosts || 0;
 
-        const fullData = this.buffer.getFaceData(chunkId, faceName, resolvedParity);
+        const fullData = this.buffer.getFaceData(chunkId, faceName, resolvedSlot);
         if (ghosts === 0) return fullData;
 
         const { nx, ny, nz } = vChunk.localDimensions;
         const realNz = nz || 1;
 
-        const poolKey = `${chunkId}:${faceName}:${resolvedParity}:${nx}:${ny}:${realNz}`;
+        const poolKey = `${chunkId}:${faceName}:${resolvedSlot}:${nx}:${ny}:${realNz}`;
         let innerData = this.bufferPool.get(poolKey);
 
         if (!innerData || innerData.length !== nx * ny * realNz) {
-            innerData = new Float32Array(nx * ny * realNz);
+            innerData = new Float32Array(nx * ny * realNz * (this.vGrid.dataContract.getFace(faceName)?.numComponents || 1));
             this.bufferPool.set(poolKey, innerData);
         }
 
@@ -132,17 +151,19 @@ export class GpuIoSubsystem {
     /**
      * Writes logical "inner" data back to the physical physical buffer.
      */
-    public writeInnerFace(chunkId: string, faceName: string, data: Float32Array | number[], parity?: number): void {
+    public writeInnerFace(chunkId: string, faceName: string, data: Float32Array | number[], slot?: number): void {
         this.validateFace(faceName);
-        const resolvedParity = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).write;
+        const resolvedSlot = slot !== undefined ? slot : this.parityManager.getFaceIndices(faceName).slotWrite;
         
-        const fullData = this.buffer.getFaceData(chunkId, faceName, resolvedParity);
+        const fullData = this.buffer.getFaceData(chunkId, faceName, resolvedSlot);
         const vChunk = this.validateChunk(chunkId);
+        const mapping = this.vGrid.dataContract.getFace(faceName)!;
         const { nx, ny, nz } = vChunk.localDimensions;
         const realNz = nz || 1;
+        const comps = mapping.numComponents || 1;
 
-        if (data.length !== nx * ny * realNz) {
-            throw new Error(`[GpuIo] writeInnerFace: Data length mismatch. Expected ${nx * ny * realNz}, got ${data.length}`);
+        if (data.length !== nx * ny * realNz * comps) {
+            throw new Error(`[GpuIo] writeInnerFace: Data length mismatch for '${faceName}'. Expected ${nx * ny * realNz * comps}, got ${data.length}`);
         }
 
         const context = this.buffer.layout.getMappingContext(chunkId);

@@ -1,0 +1,21 @@
+{
+  "engine": {
+    "name": "GrayScott",
+    "version": "1.0.0",
+    "requirements": { "ghostCells": 1, "pingPong": true },
+    "faces": [
+      { "name": "u", "type": "field", "isSynchronized": true },
+      { "name": "v", "type": "field", "isSynchronized": true }
+    ],
+    "rules": [
+      { "type": "GrayScott", "source": "gray_scott.wgsl" }
+    ]
+  },
+  "config": {
+    "dimensions": { "nx": 512, "ny": 512, "nz": 1 },
+    "chunks": { "x": 1, "y": 1, "z": 1 },
+    "boundaries": { "all": { "role": "periodic" } },
+    "engine": "GrayScott",
+    "params": { "Du": 0.2097, "Dv": 0.105, "F": 0.055, "k": 0.062, "dt": 1.0 }
+  }
+}

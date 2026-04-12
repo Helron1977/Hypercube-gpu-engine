@@ -147,28 +147,29 @@ export class MasterBuffer implements IMasterBuffer {
         await this.transferEngine.pullFromStaging(faces);
     }
 
-    public setFaceData(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, parity?: number): void {
+    public setFaceData(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, slot?: number): void {
         const chunk = this.getChunk(chunkId);
         const mapping = this.faceMappingCache.get(faceName);
         if (!mapping) throw new Error(`Face '${faceName}' not found in contract.`);
+        const context = this.layout.getMappingContext(chunkId);
 
         if (fillAllPingPong) {
             for (let s = 0; s < mapping.numSlots; s++) {
-                chunk.physical.faces[mapping.faceIndex + s].set(data);
+                LogicalPartitionMapper.injectInner(data as any, chunk.physical.faces[mapping.faceIndex + s], context);
             }
         } else {
-            const slot = parity !== undefined ? parity : this.parity.getFaceIndices(faceName).slotWrite;
-            chunk.physical.faces[mapping.faceIndex + slot].set(data);
+            const resolvedSlot = slot !== undefined ? slot : this.parity.getFaceIndices(faceName).slotWrite;
+            LogicalPartitionMapper.injectInner(data as any, chunk.physical.faces[mapping.faceIndex + resolvedSlot], context);
         }
     }
 
-    public getFaceData(chunkId: string, faceName: string, parity?: number): Float32Array {
+    public getFaceData(chunkId: string, faceName: string, slot?: number): Float32Array {
         const chunk = this.getChunk(chunkId);
         const mapping = this.faceMappingCache.get(faceName);
         if (!mapping) throw new Error(`Face '${faceName}' not found in contract.`);
 
-        const slot = parity !== undefined ? parity : this.parity.getFaceIndices(faceName).slotRead;
-        return chunk.physical.faces[mapping.faceIndex + slot];
+        const resolvedSlot = slot !== undefined ? slot : this.parity.getFaceIndices(faceName).slotRead;
+        return chunk.physical.faces[mapping.faceIndex + resolvedSlot];
     }
 
     public destroy(): void {

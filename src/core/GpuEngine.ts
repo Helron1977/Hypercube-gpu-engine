@@ -75,7 +75,7 @@ export class GpuEngine<TParams extends Record<string, number> = any, TFaces = an
         await this.executeWithAudit(async () => {
             const activeKernels = kernels || this.registeredKernels;
             if (Object.keys(activeKernels).length === 0) {
-                throw new Error("GpuEngine: No kernels registered.");
+                return; // Safe No-Op
             }
 
             const baseValues = this.paramManager.getValues();

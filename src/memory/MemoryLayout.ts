@@ -104,11 +104,11 @@ export class MemoryLayout {
         this.atomicByteLength = this.vGrid.chunks.length * bytesAtomicAligned;
         this.byteLength = this.standardByteLength + this.atomicByteLength;
 
-        // Indexing: faceIndex corresponds to the cumulative slot count before this face in the chunk.faces array.
+        // Indexing: faceIndex corresponds to the starting slot index before this face in the chunk.faces array.
         let currentFaceIndex = 0;
         for (const m of this.faceMappings) {
             (m as any).faceIndex = currentFaceIndex;
-            currentFaceIndex += (m.numComponents || 1) * (m.numSlots || 1);
+            currentFaceIndex += (m.numSlots || 1);
         }
 
         // Efficiency

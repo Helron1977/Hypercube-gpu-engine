@@ -4,22 +4,25 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { SessionManager } from "./SessionManager.js";
 import { ChunkId } from "../topology/ChunkId.js";
 import { performance } from "node:perf_hooks";
+import { WgslAudit } from "../infrastructure/wgsl/WgslAudit.js";
 
-const noop = () => {};
-console.log = noop;
-console.info = noop;
-console.debug = noop;
-console.warn = noop;
+console.log = console.error;
+console.info = console.error;
+console.debug = console.error;
+console.warn = console.error;
 
-// STDOUT PROTECTION
-const originalStdoutWrite = process.stdout.write;
-(process.stdout as any).write = function (chunk: any, encoding?: any, callback?: any) {
-    const str = typeof chunk === 'string' ? chunk : chunk.toString();
-    if (str.trim().startsWith('{')) {
-        return originalStdoutWrite.call(process.stdout, chunk, encoding, callback);
-    }
-    return process.stderr.write(chunk, encoding, callback);
+process.on('uncaughtException', (e) => process.stderr.write(`[MCP-FATAL] Uncaught: ${e.message}\n${e.stack}\n`));
+process.on('unhandledRejection', (e) => process.stderr.write(`[MCP-FATAL] Unhandled: ${e}\n`));
+
+const shutdown = () => {
+    process.stderr.write("[MCP-SERVER] Shutdown sequence initiated...\n");
+    sessions.destroyAll();
+    process.stderr.write("[MCP-SERVER] All sessions destroyed. Exiting.\n");
+    process.exit(0);
 };
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 const server = new Server(
     { name: "hypercube-v2.2-pro", version: "2.2.0" },
@@ -28,8 +31,8 @@ const server = new Server(
 
 const sessions = new SessionManager();
 
-const SUCCESS = (data: any) => ({ content: [{ type: "text", text: JSON.stringify({ success: true, ...data }, null, 2) }] });
-const FAILURE = (error: string, code: string) => ({ content: [{ type: "text", text: JSON.stringify({ success: false, error, code }, null, 2) }], isError: true });
+const SUCCESS = (data: any) => ({ content: [{ type: "text", text: JSON.stringify({ success: true, ...data }) }] });
+const FAILURE = (error: string, code: string) => ({ content: [{ type: "text", text: JSON.stringify({ success: false, error, code }) }], isError: true });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
@@ -121,7 +124,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                 properties: { 
                     engineId: { type: "string" }, 
                     faceName: { type: "string" },
-                    data: { type: "any", description: "Données selon le mode." },
+                    data: { description: "Données selon le mode (Object pour region/point, String pour mask)." },
                     mode: { type: "string", enum: ["point", "region", "mask"], default: "point" },
                     x: { type: "number" }, y: { type: "number" }, z: { type: "number", default: 0 }
                 },
@@ -168,8 +171,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (toolName === "hypercube_create") {
             const session = await sessions.create(manifest, name);
             if (autoStart) {
-                await session.engine.step(1, session.manifest.config.params);
-                session.tick += 1;
+                try {
+                    await session.engine.step(1, session.manifest.config.params);
+                    session.tick += 1;
+                } catch (e: any) {
+                    process.stderr.write(`[MCP] AutoStart warning: ${e.message}\n`);
+                }
             }
             return SUCCESS({ 
                 engineId: session.id, 
@@ -276,26 +283,39 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
             session.engine.io.writeInnerFace(ChunkId.FIRST, faceName, copy, 0);
             session.engine.io.writeInnerFace(ChunkId.FIRST, faceName, copy, 1);
-            await session.engine.io.syncToDevice();
+            session.engine.io.syncToDevice();
             return SUCCESS({ engineId, mode, face: faceName });
         }
 
         if (toolName === "hypercube_info") {
             const manifest = session.manifest;
-            return SUCCESS({
+            const faces = manifest.engine.faces || [];
+            const globals = manifest.engine.globals || [];
+            
+            const result = {
                 engineId: session.id,
-                label: session.customLabel || manifest.engine.label,
-                tick: session.tick,
+                label: session.customLabel || manifest.engine.label || "Unnamed",
+                tick: Number(session.tick),
                 dimensions: manifest.config.dimensions,
-                availableFaces: manifest.engine.faces.map((f: any) => f.name),
-                availableGlobals: manifest.engine.globals?.map((g: any) => g.name) || [],
-                isNative: session.engine.isNative,
-                createdAt: session.createdAt
-            });
+                availableFaces: faces.map((f: any) => f.name),
+                availableGlobals: globals.map((g: any) => g.name),
+                isNative: !!session.engine.isNative,
+                createdAt: new Date(session.createdAt).toISOString()
+            };
+            
+            return SUCCESS(result);
+        }
+
+        if (toolName === "hypercube_list_kernels") {
+            return SUCCESS({ engineId, kernels: Object.keys(session.kernels) });
         }
 
         if (toolName === "hypercube_register_kernel") {
             const kName = args.name as string;
+            const audit = WgslAudit.audit(wgsl);
+            if (!audit.valid) {
+                return FAILURE(`WGSL Audit failed: ${audit.errors.join(' | ')}`, "INVALID_WGSL_ERROR");
+            }
             const kernels: Record<string, string> = { ...session.kernels, [kName]: wgsl };
             await session.engine.use(kernels);
             session.kernels = kernels;

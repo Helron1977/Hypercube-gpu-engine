@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hypercube Showcase - Gray-Scott Reaction Diffusion</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --primary: #00f3ff;
+            --secondary: #ff00ea;
+            --bg: #050a14;
+            --panel: rgba(10, 20, 40, 0.85);
+            --glass: rgba(255, 255, 255, 0.05);
+        }
+
+        body {
+            margin: 0;
+            padding: 0;
+            background: var(--bg);
+            color: #fff;
+            font-family: 'Inter', sans-serif;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+        }
+
+        #container {
+            position: relative;
+            width: 512px;
+            height: 512px;
+            border: 2px solid var(--primary);
+            box-shadow: 0 0 30px rgba(0, 243, 255, 0.3);
+            border-radius: 4px;
+            overflow: hidden;
+        }
+
+        canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+            image-rendering: pixelated;
+        }
+
+        #ui-panel {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            width: 280px;
+            background: var(--panel);
+            backdrop-filter: blur(10px);
+            border: 1px solid var(--glass);
+            border-radius: 12px;
+            padding: 20px;
+            pointer-events: auto;
+            z-index: 10;
+        }
+
+        h1 {
+            font-family: 'Orbitron', sans-serif;
+            font-size: 1.2rem;
+            margin: 0 0 20px 0;
+            color: var(--primary);
+            text-transform: uppercase;
+            letter-spacing: 2px;
+        }
+
+        .control-group {
+            margin-bottom: 20px;
+        }
+
+        label {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.8rem;
+            margin-bottom: 8px;
+            color: rgba(255, 255, 255, 0.7);
+        }
+
+        input[type="range"] {
+            width: 100%;
+            cursor: pointer;
+            accent-color: var(--primary);
+        }
+
+        .stats-overlay {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            text-align: right;
+            font-family: 'Orbitron', sans-serif;
+            font-size: 0.7rem;
+            color: var(--primary);
+            pointer-events: none;
+            background: var(--panel);
+            padding: 10px;
+            border-radius: 8px;
+        }
+
+        .p-val {
+            font-family: 'Orbitron', sans-serif;
+            color: var(--secondary);
+            font-weight: bold;
+        }
+
+        #error-log {
+            color: #ff4d4d;
+            font-size: 0.8rem;
+            margin-top: 10px;
+            display: none;
+        }
+
+        #reset-btn {
+            background: linear-gradient(45deg, var(--primary), var(--secondary));
+            border: none;
+            color: var(--bg);
+            padding: 10px 20px;
+            width: 100%;
+            border-radius: 6px;
+            font-weight: bold;
+            font-family: 'Orbitron', sans-serif;
+            cursor: pointer;
+            transition: transform 0.2s, box-shadow 0.2s;
+            margin-top: 10px;
+        }
+
+        #reset-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 5px 15px rgba(255, 0, 234, 0.4);
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-panel">
+        <h1>Gray-Scott</h1>
+        
+        <div class="control-group">
+            <label>Feed rate (F) <span id="f-val" class="p-val">0.0550</span></label>
+            <input type="range" id="f-range" min="0.01" max="0.1" step="0.0001" value="0.0550">
+        </div>
+
+        <div class="control-group">
+            <label>Kill rate (k) <span id="k-val" class="p-val">0.0620</span></label>
+            <input type="range" id="k-range" min="0.04" max="0.07" step="0.0001" value="0.0620">
+        </div>
+
+        <div class="control-group">
+            <label>Excecution Speed <span id="speed-val" class="p-val">8</span></label>
+            <input type="range" id="speed-range" min="1" max="128" step="1" value="8">
+        </div>
+
+        <button id="reset-btn">RESET SEED</button>
+        <div id="error-log"></div>
+    </div>
+
+    <div id="container">
+        <canvas id="sim-canvas" width="512" height="512"></canvas>
+    </div>
+
+    <div class="stats-overlay">
+        Tick: <span id="tick">0</span><br>
+        Performance: <span id="mlups">0</span> MLUPS
+    </div>
+
+    <script type="module">
+        // Direct source import for better compatibility with 'npm run dev' (Vite)
+        // This avoids the need to run 'npm run build' during development.
+        import { GpuCoreFactory } from '../../src/index.ts';
+
+        async function init() {
+            const canvas = document.getElementById('sim-canvas');
+            const ctx = canvas.getContext('2d');
+            const imgData = ctx.createImageData(512, 512);
+            
+            const factory = new GpuCoreFactory();
+            
+            // 1. Loading Manifest
+            const manifest = await (await fetch('./manifest.json')).json();
+            const engine = await factory.build(manifest.config, manifest.engine);
+
+            // 2. Loading Kernel
+            const kernel = await (await fetch('./gray_scott.wgsl')).text();
+            await engine.use({ 'GrayScott': kernel });
+
+            // 3. Initial Seeding
+            function seedGrid() {
+                const nx = manifest.config.dimensions.nx;
+                const ny = manifest.config.dimensions.ny;
+                
+                const u = new Float32Array(nx * ny).fill(1.0);
+                const v = new Float32Array(nx * ny).fill(0.0);
+                
+                // Central 20x20 square seed
+                const centerX = Math.floor(nx / 2);
+                const centerY = Math.floor(ny / 2);
+                const radius = 10;
+                
+                for (let y = centerY - radius; y < centerY + radius; y++) {
+                    for (let x = centerX - radius; x < centerX + radius; x++) {
+                        const idx = y * nx + x;
+                        u[idx] = 0.5;
+                        v[idx] = 0.5;
+                    }
+                }
+                
+                engine.io.injectData('u', u);
+                engine.io.injectData('v', v);
+            }
+            
+            seedGrid();
+
+            // 4. UI Bindings
+            const fRange = document.getElementById('f-range');
+            const kRange = document.getElementById('k-range');
+            const fVal = document.getElementById('f-val');
+            const kVal = document.getElementById('k-val');
+            const resetBtn = document.getElementById('reset-btn');
+
+            fRange.addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                engine.params.F = val;
+                fVal.innerText = val.toFixed(4);
+            });
+
+            kRange.addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                engine.params.k = val;
+                kVal.innerText = val.toFixed(4);
+            });
+
+            const speedRange = document.getElementById('speed-range');
+            const speedVal = document.getElementById('speed-val');
+            let stepsPerFrame = 8;
+
+            speedRange.addEventListener('input', (e) => {
+                stepsPerFrame = parseInt(e.target.value);
+                speedVal.innerText = stepsPerFrame;
+            });
+
+            resetBtn.addEventListener('click', seedGrid);
+
+            // 5. Render Loop
+            const tickTag = document.getElementById('tick');
+            const mlupsTag = document.getElementById('mlups');
+            
+            let lastTime = performance.now();
+            let lastTick = 0;
+
+            async function loop() {
+                // Compute
+                await engine.step(stepsPerFrame);
+                
+                // Extract and palette mapping
+                const uData = await engine.io.readFace('u', undefined, true);
+                
+                for (let i = 0; i < uData.length; i++) {
+                    const u = uData[i];
+                    const p = i * 4;
+                    
+                    // Palette lerp from concentration (u)
+                    // High concentration (1.0) -> Dark Blue/Black
+                    // Low concentration (0.0) -> Red/White
+                    
+                    const concentration = 1.0 - u; // Inverse of U for coloring
+                    
+                    if (concentration < 0.2) {
+                        // Blue base
+                        const t = concentration / 0.2;
+                        imgData.data[p + 0] = 10 + t * 40;
+                        imgData.data[p + 1] = 20 + t * 100;
+                        imgData.data[p + 2] = 40 + t * 215;
+                    } else if (concentration < 0.5) {
+                        // Cyan to Yellow
+                        const t = (concentration - 0.2) / 0.3;
+                        imgData.data[p + 0] = 50 + t * 205;
+                        imgData.data[p + 1] = 120 + t * 135;
+                        imgData.data[p + 2] = 255 - t * 255;
+                    } else {
+                        // Yellow to Hot Red
+                        const t = (concentration - 0.5) / 0.5;
+                        imgData.data[p + 0] = 255;
+                        imgData.data[p + 1] = 255 - t * 200;
+                        imgData.data[p + 2] = 0;
+                    }
+                    imgData.data[p + 3] = 255;
+                }
+
+                ctx.putImageData(imgData, 0, 0);
+
+                // Stats
+                const now = performance.now();
+                if (now - lastTime > 500) {
+                    const dt = (now - lastTime) / 1000;
+                    const dTick = (engine.parityManager.currentTick - lastTick);
+                    const mlups = (dTick * 512 * 512) / (dt * 1e6);
+                    
+                    tickTag.innerText = engine.parityManager.currentTick;
+                    mlupsTag.innerText = mlups.toFixed(1);
+                    
+                    lastTime = now;
+                    lastTick = engine.parityManager.currentTick;
+                }
+
+                requestAnimationFrame(loop);
+            }
+
+            loop();
+        }
+
+        init().catch(err => {
+            const log = document.getElementById('error-log');
+            log.style.display = 'block';
+            log.innerText = "Fatal: " + err.message;
+            console.error(err);
+        });
+    </script>
+</body>
+</html>

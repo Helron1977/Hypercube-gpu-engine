@@ -130,4 +130,43 @@ describe('LogicalPartitionMapper: Clean Spatial Mapping', () => {
         expect(physicalBuffer[17 + 7]).toBe(9.0);
         expect(physicalBuffer[16]).toBe(0); // Ghost
     });
+
+    it('should correctly handle 512x512 2D grid with ghosts=1 (Gray-Scott regression)', () => {
+        const nx = 512, ny = 512, nz = 1, ghosts = 1;
+        // pNx = 514 -> strideRow = Math.ceil(514/16)*16 = 528
+        // pNy = 514
+        const context: MappingContext = {
+            nx, ny, nz,
+            ghosts,
+            strideRow: 528,
+            sliceSize: 528 * 514
+        };
+
+        const physicalBuffer = new Float32Array(528 * 514).fill(0);
+        const logicalData = new Float32Array(nx * ny).fill(1.0);
+        
+        // Seed a square at (256, 256) size 20
+        const centerX = 256, centerY = 256, radius = 10;
+        for (let y = centerY - radius; y < centerY + radius; y++) {
+            for (let x = centerX - radius; x < centerX + radius; x++) {
+                logicalData[y * nx + x] = 0.5;
+            }
+        }
+
+        // ACT
+        LogicalPartitionMapper.injectInner(logicalData, physicalBuffer, context);
+
+        // VERIFY: Square in logical should be a square in physical
+        // Logical row y=256 -> x=256
+        // Physical row y=256 -> yOff = 256 + 1 = 257. xOff = 256 + 1 = 257.
+        // Index in physicalBuffer = 257 * 528 + 257 = 135696 + 257 = 135953
+        expect(physicalBuffer[135953]).toBe(0.5);
+        
+        // Check a point that should be 1.0 (same row but outside seed)
+        expect(physicalBuffer[135696 + 501]).toBe(1.0);
+        
+        // Check the row ABOVE the seed (should be all 1.0 or 0 for ghosts)
+        // y=245 logical -> y=246 physical -> 246 * 528 + 257
+        expect(physicalBuffer[246 * 528 + 257]).toBe(1.0);
+    });
 });

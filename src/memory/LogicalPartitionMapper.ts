@@ -48,10 +48,11 @@ export class LogicalPartitionMapper {
 
             faceMappings.forEach((m, faceIdx) => {
                 const numSlots = m.numSlots || 1;
+                const numComponents = m.numComponents || 1;
 
                 for (let s = 0; s < numSlots; s++) {
                     const offset = this.layout.getFaceOffset(chunkIdx, faceIdx, s);
-                    const length = this.layout.strideFace;
+                    const length = this.layout.strideFace * numComponents;
                     const binding = this.layout.getBinding(faceIdx);
                     // Standard = 0, Atomic = 1
                     const source = (binding === 0) ? this.standard : this.atomic;
@@ -128,28 +129,28 @@ export class LogicalPartitionMapper {
         toPhysical: boolean
     ): void {
         const { nx, ny, nz, ghosts, strideRow, sliceSize } = context;
+        const comps = Math.round(physical.length / (sliceSize * (nz > 1 ? nz + 2 * ghosts : 1))); 
+        
         let logIdx = 0;
 
-        for (let z = 0; z < nz; z++) {
-            // 3D Slicing: If 1D/2D, zOff is always 0.
-            const zOff = (nz > 1) ? z + ghosts : 0;
+        for (let c = 0; c < comps; c++) {
+            const compPhysOffset = c * sliceSize;
 
-            for (let y = 0; y < ny; y++) {
-                // Row Mapping: Skip top/bottom ghost rows.
-                const yOff = y + ghosts;
+            for (let z = 0; z < nz; z++) {
+                const zOff = (nz > 1) ? z + ghosts : 0;
 
-                // Address Resolution:
-                const physStart = (zOff * sliceSize) + (yOff * strideRow) + ghosts;
+                for (let y = 0; y < ny; y++) {
+                    const yOff = y + ghosts;
+                    const physStart = compPhysOffset + (zOff * sliceSize) + (yOff * strideRow) + ghosts;
 
-                if (toPhysical) {
-                    // Logic -> Physical (Injection)
-                    physical.set(logical.subarray(logIdx, logIdx + nx), physStart);
-                } else {
-                    // Physical -> Logical (Extraction)
-                    logical.set(physical.subarray(physStart, physStart + nx), logIdx);
+                    if (toPhysical) {
+                        physical.set(logical.subarray(logIdx, logIdx + nx), physStart);
+                    } else {
+                        logical.set(physical.subarray(physStart, physStart + nx), logIdx);
+                    }
+
+                    logIdx += nx;
                 }
-
-                logIdx += nx;
             }
         }
     }

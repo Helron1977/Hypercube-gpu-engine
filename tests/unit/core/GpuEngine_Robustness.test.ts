@@ -106,7 +106,7 @@ describe('GpuEngine: Robustness & Error Handling', () => {
             const engine = new GpuEngine(mockVGrid, mockBuffer, mockDispatcher, mockParity, mockContext);
             const badData = new Float32Array(10); // Should be 16
             expect(() => engine.io.writeInnerFace('valid_chunk', 'valid_face', badData))
-                .toThrow("[GpuIo] writeInnerFace: Data length mismatch. Expected 16");
+                .toThrow("[GpuIo] writeInnerFace: Data length mismatch for 'valid_face'. Expected 16, got 10");
         });
     });
 
