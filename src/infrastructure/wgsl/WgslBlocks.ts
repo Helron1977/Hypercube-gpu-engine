@@ -267,33 +267,107 @@ fn write4_${f.name}(${sig}, val: vec4<f32>) {
     }
 }
 
+export interface TileSpec {
+    face: string;
+    halo: number;
+    pointerOffset: number;
+    numComponents?: number;
+}
+
+export const MAX_WORKGROUP_SRAM_BYTES = 16384;
+
 /**
- * Workgroup SRAM tiling block (var<workgroup>) for 2D stencil kernels.
- * Loads (WG_X + 2*halo) x (WG_Y + 2*halo) into on-chip shared memory cooperatively.
+ * Workgroup SRAM tiling block (var<workgroup>) for 2D and 3D stencil kernels.
+ * Supports scalar (f32), vec2<f32>, and vec4<f32> SoA faces with compile-time SRAM budget check.
  */
 export class WgslTileBlock implements WgslBlock {
     readonly id = 'workgroup_tiles';
     readonly code: string;
 
     constructor(
-        tiles: { face: string; halo: number; pointerOffset: number }[],
+        tiles: TileSpec[],
         wgX: number = 8,
-        wgY: number = 8
+        wgY: number = 8,
+        wgZ: number = 1,
+        is3D: boolean = false
     ) {
         const blocks: string[] = [];
+        let totalSramBytes = 0;
 
         for (const t of tiles) {
             const f = t.face;
             const h = t.halo;
+            const comp = t.numComponents || 1;
+            if (comp !== 1 && comp !== 2 && comp !== 4) continue;
+
+            const elemType = comp === 1 ? 'f32' : comp === 2 ? 'vec2<f32>' : 'vec4<f32>';
+            const elemBytes = comp * 4;
             const tileW = wgX + h * 2;
             const tileH = wgY + h * 2;
-            const totalElems = tileW * tileH;
-            const threadsPerWg = wgX * wgY;
-            blocks.push(
+            const tileD = is3D ? wgZ + h * 2 : 1;
+            const tileSlice = tileW * tileH;
+            const totalElems = tileSlice * tileD;
+            const threadsPerWg = wgX * wgY * (is3D ? wgZ : 1);
+
+            totalSramBytes += totalElems * elemBytes;
+            if (totalSramBytes > MAX_WORKGROUP_SRAM_BYTES) {
+                throw new Error(
+                    `[KernelCompiler] Workgroup SRAM budget exceeded: @tile declarations require ${totalSramBytes} bytes (max WebGPU guarantee: ${MAX_WORKGROUP_SRAM_BYTES} bytes). Reduce workgroup_size or halo.`
+                );
+            }
+
+            const loadExpr = comp === 1
+                ? `main_pipe[baseSlot * sf + cellOff]`
+                : comp === 2
+                    ? `vec2<f32>(main_pipe[baseSlot * sf + cellOff], main_pipe[(baseSlot + 1u) * sf + cellOff])`
+                    : `vec4<f32>(main_pipe[baseSlot * sf + cellOff], main_pipe[(baseSlot + 1u) * sf + cellOff], main_pipe[(baseSlot + 2u) * sf + cellOff], main_pipe[(baseSlot + 3u) * sf + cellOff])`;
+
+            if (is3D) {
+                blocks.push(
 `const HYPERCUBE_TILE_HALO_${f}: u32 = ${h}u;
 const HYPERCUBE_TILE_W_${f}: u32 = ${tileW}u;
 const HYPERCUBE_TILE_H_${f}: u32 = ${tileH}u;
-var<workgroup> _hc_tile_${f}: array<f32, ${totalElems}>;
+const HYPERCUBE_TILE_D_${f}: u32 = ${tileD}u;
+var<workgroup> _hc_tile_${f}: array<${elemType}, ${totalElems}>;
+
+fn load_tile_${f}(lid: vec3<u32>, gid: vec3<u32>) {
+    let wgOriginX = i32(gid.x) - i32(lid.x) - ${h};
+    let wgOriginY = i32(gid.y) - i32(lid.y) - ${h};
+    let wgOriginZ = i32(gid.z) - i32(lid.z) - ${h};
+    let tid = lid.z * ${wgX * wgY}u + lid.y * ${wgX}u + lid.x;
+    let g = i32(uniforms.ghosts);
+    let pNx = i32(uniforms.nx) + 2 * g;
+    let pNy = i32(uniforms.ny) + 2 * g;
+    let pNz = i32(uniforms.nz) + 2 * g;
+    let baseSlot = uniforms.faces[${t.pointerOffset}u];
+    let sf = uniforms.strideFace;
+    for (var idx = tid; idx < ${totalElems}u; idx = idx + ${threadsPerWg}u) {
+        let tz = i32(idx / ${tileSlice}u);
+        let rem = idx % ${tileSlice}u;
+        let ty = i32(rem / ${tileW}u);
+        let tx = i32(rem % ${tileW}u);
+        let px = clamp(wgOriginX + tx + g, 0, pNx - 1);
+        let py = clamp(wgOriginY + ty + g, 0, pNy - 1);
+        let pz = clamp(wgOriginZ + tz + g, 0, pNz - 1);
+        let cellOff = u32(pz) * uniforms.sliceSize + u32(py) * uniforms.strideRow + u32(px);
+        _hc_tile_${f}[idx] = ${loadExpr};
+    }
+    workgroupBarrier();
+}
+
+fn read_tile_${f}(lid: vec3<u32>, dx: i32, dy: i32, dz: i32) -> ${elemType} {
+    let tx = u32(i32(lid.x) + ${h} + dx);
+    let ty = u32(i32(lid.y) + ${h} + dy);
+    let tz = u32(i32(lid.z) + ${h} + dz);
+    return _hc_tile_${f}[tz * ${tileSlice}u + ty * ${tileW}u + tx];
+}`
+                );
+            } else {
+                blocks.push(
+`const HYPERCUBE_TILE_HALO_${f}: u32 = ${h}u;
+const HYPERCUBE_TILE_W_${f}: u32 = ${tileW}u;
+const HYPERCUBE_TILE_H_${f}: u32 = ${tileH}u;
+var<workgroup> _hc_tile_${f}: array<${elemType}, ${totalElems}>;
 
 fn load_tile_${f}(lid: vec2<u32>, gid: vec2<u32>) {
     let wgOriginX = i32(gid.x) - i32(lid.x) - ${h};
@@ -302,23 +376,26 @@ fn load_tile_${f}(lid: vec2<u32>, gid: vec2<u32>) {
     let g = i32(uniforms.ghosts);
     let pNx = i32(uniforms.nx) + 2 * g;
     let pNy = i32(uniforms.ny) + 2 * g;
-    let faceBase = uniforms.faces[${t.pointerOffset}u] * uniforms.strideFace;
+    let baseSlot = uniforms.faces[${t.pointerOffset}u];
+    let sf = uniforms.strideFace;
     for (var idx = tid; idx < ${totalElems}u; idx = idx + ${threadsPerWg}u) {
         let tx = i32(idx % ${tileW}u);
         let ty = i32(idx / ${tileW}u);
         let px = clamp(wgOriginX + tx + g, 0, pNx - 1);
         let py = clamp(wgOriginY + ty + g, 0, pNy - 1);
-        _hc_tile_${f}[idx] = main_pipe[faceBase + u32(py) * uniforms.strideRow + u32(px)];
+        let cellOff = u32(py) * uniforms.strideRow + u32(px);
+        _hc_tile_${f}[idx] = ${loadExpr};
     }
     workgroupBarrier();
 }
 
-fn read_tile_${f}(lid: vec2<u32>, dx: i32, dy: i32) -> f32 {
+fn read_tile_${f}(lid: vec2<u32>, dx: i32, dy: i32) -> ${elemType} {
     let tx = u32(i32(lid.x) + ${h} + dx);
     let ty = u32(i32(lid.y) + ${h} + dy);
     return _hc_tile_${f}[ty * ${tileW}u + tx];
 }`
-            );
+                );
+            }
         }
 
         this.code = blocks.join('\n\n');

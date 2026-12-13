@@ -334,13 +334,13 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
             const batchCall = writeSpy.mock.calls.find(c => c[2] instanceof Uint32Array);
             expect(batchCall).toBeDefined();
             const taskData = batchCall![2] as Uint32Array;
-            expect(taskData.length / 4).toBe(6);
+            expect(taskData.length / 8).toBe(6);
 
             // Offsets must use vel's 3 components (0, 1, 2) * strideFace, NOT atomic pipe
             const strideFace = buffer.layout.strideFace;
             const strideChunk = buffer.layout.strideChunkStandard;
             const dstOffsets = new Set<number>();
-            for (let i = 0; i < taskData.length; i += 4) {
+            for (let i = 0; i < taskData.length; i += 8) {
                 dstOffsets.add(Math.floor((taskData[i + 1] % strideChunk) / strideFace));
             }
             expect(Array.from(dstOffsets).sort()).toEqual([0, 1, 2]);

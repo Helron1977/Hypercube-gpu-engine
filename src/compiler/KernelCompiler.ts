@@ -95,17 +95,18 @@ export class KernelCompiler {
             composer.add(new WgslVec4AccessorBlock(vec4Faces, is3D));
         }
 
-        // P3: Workgroup SRAM tiling block (2D stencils via @tile)
-        if (!is3D && report.directives.tiles.length > 0) {
-            const tileSpecs: { face: string; halo: number; pointerOffset: number }[] = [];
+        // P3: Workgroup SRAM tiling block (2D & 3D stencils, scalar / vec2 / vec4 via @tile)
+        if (report.directives.tiles.length > 0) {
+            const tileSpecs: { face: string; halo: number; pointerOffset: number; numComponents: number }[] = [];
             for (const tile of report.directives.tiles) {
                 const mapping = resourceMappings.find(m => m.name === tile.face);
-                if (mapping && !mapping.type.startsWith('atomic') && (mapping.numComponents || 1) === 1) {
-                    tileSpecs.push({ face: tile.face, halo: tile.halo, pointerOffset: mapping.pointerOffset });
+                const comp = mapping?.numComponents || 1;
+                if (mapping && !mapping.type.startsWith('atomic') && (comp === 1 || comp === 2 || comp === 4)) {
+                    tileSpecs.push({ face: tile.face, halo: tile.halo, pointerOffset: mapping.pointerOffset, numComponents: comp });
                 }
             }
             if (tileSpecs.length > 0) {
-                composer.add(new WgslTileBlock(tileSpecs, workgroupSize.x, workgroupSize.y));
+                composer.add(new WgslTileBlock(tileSpecs, workgroupSize.x, workgroupSize.y, workgroupSize.z, is3D));
             }
         }
 

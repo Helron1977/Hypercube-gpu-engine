@@ -1,4 +1,4 @@
-import { IVirtualGrid, IBoundarySynchronizer } from './GridAbstractions';
+import { IVirtualGrid, IBoundarySynchronizer, JointDescriptor } from './GridAbstractions';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { IGpuContext } from '../gpu/IGpuContext';
@@ -6,14 +6,46 @@ import { IGpuContext } from '../gpu/IGpuContext';
 interface SyncTask {
     srcOffset: number;
     dstOffset: number;
-    count: number;
-    stride: number;
+    countInner: number;
+    strideInner: number;
+    countOuter: number;
+    strideOuter: number;
 }
 
+const MAX_DISPATCH_X = 65535;
+
+const FACE_DIR_MAP: Record<JointDescriptor['face'], [number, number, number]> = {
+    'left': [-1, 0, 0],
+    'right': [1, 0, 0],
+    'top': [0, -1, 0],
+    'bottom': [0, 1, 0],
+    'front': [0, 0, -1],
+    'back': [0, 0, 1],
+    'top-left': [-1, -1, 0],
+    'top-right': [1, -1, 0],
+    'bottom-left': [-1, 1, 0],
+    'bottom-right': [1, 1, 0],
+    'front-left': [-1, 0, -1],
+    'front-right': [1, 0, -1],
+    'front-top': [0, -1, -1],
+    'front-bottom': [0, 1, -1],
+    'back-left': [-1, 0, 1],
+    'back-right': [1, 0, 1],
+    'back-top': [0, -1, 1],
+    'back-bottom': [0, 1, 1],
+    'front-top-left': [-1, -1, -1],
+    'front-top-right': [1, -1, -1],
+    'front-bottom-left': [-1, 1, -1],
+    'front-bottom-right': [1, 1, -1],
+    'back-top-left': [-1, -1, 1],
+    'back-top-right': [1, -1, 1],
+    'back-bottom-left': [-1, 1, 1],
+    'back-bottom-right': [1, 1, 1]
+};
+
 /**
- * Synchronizes boundaries on the GPU using Compute Shaders.
- * Caches per-parity task buffers and bind groups to eliminate per-tick allocations
- * and records directly into a caller-supplied CommandEncoder when available.
+ * Synchronizes 2D and 3D chunk boundaries (and 1-chunk periodic self-wraps) on the GPU
+ * via a single zero-race 2D-strided compute pass with 2D workgroup dispatch (>65535 tasks).
  */
 export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
     private device: GPUDevice;
@@ -42,14 +74,29 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         if (typeof this.device.createComputePipeline !== 'function') return;
 
         const wgsl = `
-            struct SyncParams { srcOffset: u32, dstOffset: u32, count: u32, stride: u32 };
+            struct SyncParams {
+                srcOffset: u32,
+                dstOffset: u32,
+                countInner: u32,
+                strideInner: u32,
+                countOuter: u32,
+                strideOuter: u32,
+                _pad0: u32,
+                _pad1: u32,
+            };
             @group(0) @binding(0) var<storage, read_write> data: array<f32>;
             @group(0) @binding(2) var<storage, read> batch: array<SyncParams>;
             @compute @workgroup_size(64)
             fn main(@builtin(local_invocation_id) local_id: vec3<u32>, @builtin(workgroup_id) wg_id: vec3<u32>) {
-                let p = batch[wg_id.x];
-                for (var i = local_id.x; i < p.count; i = i + 64u) {
-                    data[p.dstOffset + i * p.stride] = data[p.srcOffset + i * p.stride];
+                let taskIdx = wg_id.y * ${MAX_DISPATCH_X}u + wg_id.x;
+                if (taskIdx >= arrayLength(&batch)) { return; }
+                let p = batch[taskIdx];
+                let total = p.countInner * p.countOuter;
+                for (var i = local_id.x; i < total; i = i + 64u) {
+                    let outer = i / p.countInner;
+                    let inner = i % p.countInner;
+                    let delta = outer * p.strideOuter + inner * p.strideInner;
+                    data[p.dstOffset + delta] = data[p.srcOffset + delta];
                 }
             }
         `;
@@ -74,7 +121,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         const gpuBuffer = buffer.gpuBuffer;
         const dataContract = vGrid.dataContract;
         const padding = dataContract.ghostCells;
-        if (padding === 0 || vGrid.chunks.length <= 1) return;
+        if (padding === 0 || vGrid.chunks.length === 0) return;
 
         const layout = buffer.layout || {
             strideRow: Math.floor(Math.sqrt((buffer as any).strideFace || Math.pow(vGrid.dimensions.nx + 2 * padding, 2))),
@@ -100,7 +147,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
 
         if (syncFaceOffsets.length === 0) return;
 
-        const topologyKey = `${vGrid.chunks.length}_${vGrid.dimensions.nx}_${vGrid.dimensions.ny}_${vGrid.dimensions.nz}_${padding}_${layout.strideRow}_${layout.strideFace}_${layout.strideChunkStandard}`;
+        const topologyKey = `${vGrid.chunks.length}_${vGrid.dimensions.nx}_${vGrid.dimensions.ny}_${vGrid.dimensions.nz}_${padding}_${layout.strideRow}_${layout.sliceSize}_${layout.strideFace}_${layout.strideChunkStandard}`;
         if (topologyKey !== this.cachedTopologyKey || gpuBuffer !== this.cachedDataBuffer) {
             this.clearBatchCaches();
             this.cachedTopologyKey = topologyKey;
@@ -118,20 +165,26 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
 
             if (taskCount === 0) return;
 
-            const batchSize = Math.ceil((taskCount * 16) / 256) * 256;
+            const bytesPerTask = 32; // 8 x u32
+            const batchSize = Math.ceil((taskCount * bytesPerTask) / 256) * 256;
             const batchBuf = this.device.createBuffer({
                 size: batchSize,
                 usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
                 label: `halo_batch_${parityKey}`
             });
 
-            const data = new Uint32Array(taskCount * 4);
+            const data = new Uint32Array(taskCount * 8);
             for (let i = 0; i < taskCount; i++) {
                 const t = syncTasks[i];
-                data[i * 4 + 0] = t.srcOffset;
-                data[i * 4 + 1] = t.dstOffset;
-                data[i * 4 + 2] = t.count;
-                data[i * 4 + 3] = t.stride;
+                const base = i * 8;
+                data[base + 0] = t.srcOffset;
+                data[base + 1] = t.dstOffset;
+                data[base + 2] = t.countInner;
+                data[base + 3] = t.strideInner;
+                data[base + 4] = t.countOuter;
+                data[base + 5] = t.strideOuter;
+                data[base + 6] = 0;
+                data[base + 7] = 0;
             }
             this.device.queue.writeBuffer(batchBuf, 0, data);
 
@@ -149,11 +202,14 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
 
         if (taskCount === 0) return;
 
+        const dispatchX = Math.min(MAX_DISPATCH_X, taskCount);
+        const dispatchY = Math.ceil(taskCount / MAX_DISPATCH_X);
+
         const activeEncoder = encoder || this.device.createCommandEncoder({ label: 'halo_sync_encoder' });
         const pass = activeEncoder.beginComputePass({ label: `halo_sync_${parityKey}` });
         pass.setPipeline(this.pipeline);
         pass.setBindGroup(0, bindGroup);
-        pass.dispatchWorkgroups(Math.min(65535, taskCount));
+        pass.dispatchWorkgroups(dispatchX, dispatchY, 1);
         pass.end();
 
         if (!encoder) {
@@ -161,6 +217,10 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         }
     }
 
+    /**
+     * Builds mathematically disjoint 2D-strided sync tasks covering all active joints
+     * (6 primary faces, 12 edges, 8 corners) with interior-only sources and single-writer ghost targets.
+     */
     private buildSyncTasks(
         vGrid: IVirtualGrid,
         layout: { strideRow: number; sliceSize: number; strideFace: number; strideChunkStandard: number },
@@ -170,134 +230,91 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         const syncTasks: SyncTask[] = [];
         const { strideRow, sliceSize, strideFace, strideChunkStandard } = layout;
 
-        const nx = Math.floor(vGrid.dimensions.nx / vGrid.chunkLayout.x);
-        const ny = Math.floor(vGrid.dimensions.ny / vGrid.chunkLayout.y);
-        const nz = vGrid.dimensions.nz > 1 ? Math.floor(vGrid.dimensions.nz / vGrid.chunkLayout.z) : 1;
+        const is3D = vGrid.dimensions.nz > 1;
+        const chunkIndexById = new Map<string, number>();
+        for (let i = 0; i < vGrid.chunks.length; i++) {
+            chunkIndexById.set(vGrid.chunks[i].id, i);
+        }
+
+        const axisRange = (
+            dir: number,
+            myExtent: number,
+            neighborExtent: number,
+            active: boolean
+        ): { src: number; dst: number; len: number } => {
+            if (!active) return { src: 0, dst: 0, len: 1 };
+            if (dir === 0) return { src: padding, dst: padding, len: myExtent };
+            if (dir < 0) return { src: neighborExtent, dst: 0, len: padding };
+            return { src: padding, dst: myExtent + padding, len: padding };
+        };
 
         for (let i = 0; i < vGrid.chunks.length; i++) {
             const chunk = vGrid.chunks[i];
             const myBase = i * strideChunkStandard;
+            const myNx = chunk.localDimensions?.nx ?? Math.floor(vGrid.dimensions.nx / vGrid.chunkLayout.x);
+            const myNy = chunk.localDimensions?.ny ?? Math.floor(vGrid.dimensions.ny / vGrid.chunkLayout.y);
+            const myNz = is3D ? (chunk.localDimensions?.nz ?? Math.floor(vGrid.dimensions.nz / vGrid.chunkLayout.z)) : 1;
+
             for (const joint of chunk.joints) {
                 if (joint.role !== 'joint' || !joint.neighborId) continue;
-                const neighborIdx = vGrid.chunks.findIndex(c => c.id === joint.neighborId);
-                if (neighborIdx === -1) continue;
+                const dir = FACE_DIR_MAP[joint.face];
+                if (!dir) continue;
+                const [dx, dy, dz] = dir;
+                if (!is3D && dz !== 0) continue;
+
+                const neighborIdx = chunkIndexById.get(joint.neighborId);
+                if (neighborIdx === undefined) continue;
+                const neighbor = vGrid.chunks[neighborIdx];
                 const theirBase = neighborIdx * strideChunkStandard;
+
+                const nbNx = neighbor.localDimensions?.nx ?? myNx;
+                const nbNy = neighbor.localDimensions?.ny ?? myNy;
+                const nbNz = is3D ? (neighbor.localDimensions?.nz ?? myNz) : 1;
+
+                const rx = axisRange(dx, myNx, nbNx, true);
+                const ry = axisRange(dy, myNy, nbNy, true);
+                const rz = axisRange(dz, myNz, nbNz, is3D);
 
                 for (const fOS of syncFaceOffsets) {
                     const mF = myBase + fOS * strideFace;
                     const tF = theirBase + fOS * strideFace;
 
-                    switch (joint.face) {
-                        // 1. Primary Faces (6)
-                        case 'left':
-                            for (let z = 0; z < (nz > 1 ? nz + 2 * padding : 1); z++) for (let p = 0; p < padding; p++)
-                                syncTasks.push({ srcOffset: tF + z * sliceSize + (nx + p), dstOffset: mF + z * sliceSize + p, count: (ny + 2 * padding), stride: strideRow });
-                            break;
-                        case 'right':
-                            for (let z = 0; z < (nz > 1 ? nz + 2 * padding : 1); z++) for (let p = 0; p < padding; p++)
-                                syncTasks.push({ srcOffset: tF + z * sliceSize + (padding + p), dstOffset: mF + z * sliceSize + (nx + padding + p), count: (ny + 2 * padding), stride: strideRow });
-                            break;
-                        case 'top':
-                            for (let z = 0; z < (nz > 1 ? nz + 2 * padding : 1); z++) for (let p = 0; p < padding; p++)
-                                syncTasks.push({ srcOffset: tF + z * sliceSize + (ny + p) * strideRow, dstOffset: mF + z * sliceSize + p * strideRow, count: (nx + 2 * padding), stride: 1 });
-                            break;
-                        case 'bottom':
-                            for (let z = 0; z < (nz > 1 ? nz + 2 * padding : 1); z++) for (let p = 0; p < padding; p++)
-                                syncTasks.push({ srcOffset: tF + z * sliceSize + (padding + p) * strideRow, dstOffset: mF + z * sliceSize + (ny + padding + p) * strideRow, count: (nx + 2 * padding), stride: 1 });
-                            break;
-                        case 'front': if (nz > 1) {
-                            for (let p = 0; p < padding; p++)
-                                syncTasks.push({ srcOffset: tF + (nz + p) * sliceSize, dstOffset: mF + p * sliceSize, count: sliceSize, stride: 1 });
-                        } break;
-                        case 'back': if (nz > 1) {
-                            for (let p = 0; p < padding; p++)
-                                syncTasks.push({ srcOffset: tF + (padding + p) * sliceSize, dstOffset: mF + (nz + padding + p) * sliceSize, count: sliceSize, stride: 1 });
-                        } break;
-
-                        // 2. Edges (12)
-                        case 'top-left':
-                            for (let z = 0; z < (nz > 1 ? nz + 2 * padding : 1); z++) for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + z * sliceSize + (ny + p1) * strideRow + (nx + p2), dstOffset: mF + z * sliceSize + p1 * strideRow + p2, count: 1, stride: 0 });
-                            break;
-                        case 'top-right':
-                            for (let z = 0; z < (nz > 1 ? nz + 2 * padding : 1); z++) for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + z * sliceSize + (ny + p1) * strideRow + (padding + p2), dstOffset: mF + z * sliceSize + p1 * strideRow + (nx + padding + p2), count: 1, stride: 0 });
-                            break;
-                        case 'bottom-left':
-                            for (let z = 0; z < (nz > 1 ? nz + 2 * padding : 1); z++) for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + z * sliceSize + (padding + p1) * strideRow + (nx + p2), dstOffset: mF + z * sliceSize + (ny + padding + p1) * strideRow + p2, count: 1, stride: 0 });
-                            break;
-                        case 'bottom-right':
-                            for (let z = 0; z < (nz > 1 ? nz + 2 * padding : 1); z++) for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + z * sliceSize + (padding + p1) * strideRow + (padding + p2), dstOffset: mF + z * sliceSize + (ny + padding + p1) * strideRow + (nx + padding + p2), count: 1, stride: 0 });
-                            break;
-
-                        case 'front-left': if (nz > 1) {
-                            for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + (nz + p1) * sliceSize + (nx + p2), dstOffset: mF + p1 * sliceSize + p2, count: (ny + 2 * padding), stride: strideRow });
-                        } break;
-                        case 'front-right': if (nz > 1) {
-                            for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + (nz + p1) * sliceSize + (padding + p2), dstOffset: mF + p1 * sliceSize + (nx + padding + p2), count: (ny + 2 * padding), stride: strideRow });
-                        } break;
-                        case 'front-top': if (nz > 1) {
-                            for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + (nz + p1) * sliceSize + (ny + p2) * strideRow, dstOffset: mF + p1 * sliceSize + p2 * strideRow, count: (nx + 2 * padding), stride: 1 });
-                        } break;
-                        case 'front-bottom': if (nz > 1) {
-                            for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + (nz + p1) * sliceSize + (padding + p2) * strideRow, dstOffset: mF + p1 * sliceSize + (ny + padding + p2) * strideRow, count: (nx + 2 * padding), stride: 1 });
-                        } break;
-                        case 'back-left': if (nz > 1) {
-                            for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + (padding + p1) * sliceSize + (nx + p2), dstOffset: mF + (nz + padding + p1) * sliceSize + p2, count: (ny + 2 * padding), stride: strideRow });
-                        } break;
-                        case 'back-right': if (nz > 1) {
-                            for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + (padding + p1) * sliceSize + (padding + p2), dstOffset: mF + (nz + padding + p1) * sliceSize + (nx + padding + p2), count: (ny + 2 * padding), stride: strideRow });
-                        } break;
-                        case 'back-top': if (nz > 1) {
-                            for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + (padding + p1) * sliceSize + (ny + p2) * strideRow, dstOffset: mF + (nz + padding + p1) * sliceSize + p2 * strideRow, count: (nx + 2 * padding), stride: 1 });
-                        } break;
-                        case 'back-bottom': if (nz > 1) {
-                            for (let p1 = 0; p1 < padding; p1++) for (let p2 = 0; p2 < padding; p2++)
-                                syncTasks.push({ srcOffset: tF + (padding + p1) * sliceSize + (padding + p2) * strideRow, dstOffset: mF + (nz + padding + p1) * sliceSize + (ny + padding + p2) * strideRow, count: (nx + 2 * padding), stride: 1 });
-                        } break;
-
-                        // 3. Corners (8)
-                        case 'front-top-left': if (nz > 1) {
-                            for (let pZ = 0; pZ < padding; pZ++) for (let pY = 0; pY < padding; pY++) for (let pX = 0; pX < padding; pX++)
-                                syncTasks.push({ srcOffset: tF + (nz + pZ) * sliceSize + (ny + pY) * strideRow + (nx + pX), dstOffset: mF + pZ * sliceSize + pY * strideRow + pX, count: 1, stride: 0 });
-                        } break;
-                        case 'front-top-right': if (nz > 1) {
-                            for (let pZ = 0; pZ < padding; pZ++) for (let pY = 0; pY < padding; pY++) for (let pX = 0; pX < padding; pX++)
-                                syncTasks.push({ srcOffset: tF + (nz + pZ) * sliceSize + (ny + pY) * strideRow + (padding + pX), dstOffset: mF + pZ * sliceSize + pY * strideRow + (nx + padding + pX), count: 1, stride: 0 });
-                        } break;
-                        case 'front-bottom-left': if (nz > 1) {
-                            for (let pZ = 0; pZ < padding; pZ++) for (let pY = 0; pY < padding; pY++) for (let pX = 0; pX < padding; pX++)
-                                syncTasks.push({ srcOffset: tF + (nz + pZ) * sliceSize + (padding + pY) * strideRow + (nx + pX), dstOffset: mF + pZ * sliceSize + (ny + padding + pY) * strideRow + pX, count: 1, stride: 0 });
-                        } break;
-                        case 'front-bottom-right': if (nz > 1) {
-                            for (let pZ = 0; pZ < padding; pZ++) for (let pY = 0; pY < padding; pY++) for (let pX = 0; pX < padding; pX++)
-                                syncTasks.push({ srcOffset: tF + (nz + pZ) * sliceSize + (padding + pY) * strideRow + (padding + pX), dstOffset: mF + pZ * sliceSize + (ny + padding + pY) * strideRow + (nx + padding + pX), count: 1, stride: 0 });
-                        } break;
-                        case 'back-top-left': if (nz > 1) {
-                            for (let pZ = 0; pZ < padding; pZ++) for (let pY = 0; pY < padding; pY++) for (let pX = 0; pX < padding; pX++)
-                                syncTasks.push({ srcOffset: tF + (padding + pZ) * sliceSize + (ny + pY) * strideRow + (nx + pX), dstOffset: mF + (nz + padding + pZ) * sliceSize + pY * strideRow + pX, count: 1, stride: 0 });
-                        } break;
-                        case 'back-top-right': if (nz > 1) {
-                            for (let pZ = 0; pZ < padding; pZ++) for (let pY = 0; pY < padding; pY++) for (let pX = 0; pX < padding; pX++)
-                                syncTasks.push({ srcOffset: tF + (padding + pZ) * sliceSize + (ny + pY) * strideRow + (padding + pX), dstOffset: mF + (nz + padding + pZ) * sliceSize + pY * strideRow + (nx + padding + pX), count: 1, stride: 0 });
-                        } break;
-                        case 'back-bottom-left': if (nz > 1) {
-                            for (let pZ = 0; pZ < padding; pZ++) for (let pY = 0; pY < padding; pY++) for (let pX = 0; pX < padding; pX++)
-                                syncTasks.push({ srcOffset: tF + (padding + pZ) * sliceSize + (padding + pY) * strideRow + (nx + pX), dstOffset: mF + (nz + padding + pZ) * sliceSize + (ny + padding + pY) * strideRow + pX, count: 1, stride: 0 });
-                        } break;
-                        case 'back-bottom-right': if (nz > 1) {
-                            for (let pZ = 0; pZ < padding; pZ++) for (let pY = 0; pY < padding; pY++) for (let pX = 0; pX < padding; pX++)
-                                syncTasks.push({ srcOffset: tF + (padding + pZ) * sliceSize + (padding + pY) * strideRow + (padding + pX), dstOffset: mF + (nz + padding + pZ) * sliceSize + (ny + padding + pY) * strideRow + (nx + padding + pX), count: 1, stride: 0 });
-                        } break;
+                    if (dz !== 0) {
+                        // Loop over ghost Z layers (p iterations), collapse (X, Y) into 1 2D task
+                        for (let kz = 0; kz < rz.len; kz++) {
+                            syncTasks.push({
+                                srcOffset: tF + (rz.src + kz) * sliceSize + ry.src * strideRow + rx.src,
+                                dstOffset: mF + (rz.dst + kz) * sliceSize + ry.dst * strideRow + rx.dst,
+                                countInner: rx.len,
+                                strideInner: 1,
+                                countOuter: ry.len,
+                                strideOuter: strideRow
+                            });
+                        }
+                    } else if (dy !== 0) {
+                        // Loop over ghost Y layers (p iterations), collapse (X, Z) into 1 2D task
+                        for (let ky = 0; ky < ry.len; ky++) {
+                            syncTasks.push({
+                                srcOffset: tF + rz.src * sliceSize + (ry.src + ky) * strideRow + rx.src,
+                                dstOffset: mF + rz.dst * sliceSize + (ry.dst + ky) * strideRow + rx.dst,
+                                countInner: rx.len,
+                                strideInner: 1,
+                                countOuter: rz.len,
+                                strideOuter: sliceSize
+                            });
+                        }
+                    } else {
+                        // dx !== 0, dy === 0, dz === 0: loop over ghost X layers (p iterations), collapse (Y, Z) into 1 2D task
+                        for (let kx = 0; kx < rx.len; kx++) {
+                            syncTasks.push({
+                                srcOffset: tF + rz.src * sliceSize + ry.src * strideRow + (rx.src + kx),
+                                dstOffset: mF + rz.dst * sliceSize + ry.dst * strideRow + (rx.dst + kx),
+                                countInner: ry.len,
+                                strideInner: strideRow,
+                                countOuter: rz.len,
+                                strideOuter: sliceSize
+                            });
+                        }
                     }
                 }
             }

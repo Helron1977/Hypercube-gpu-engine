@@ -181,4 +181,123 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
         expect(out3D[3 * 4096 + 5]).toBe(31.0);
         eng3D.destroy();
     });
+
+    it('should execute 3D multi-chunk (2x2x2) periodic halo exchange across X, Y, Z boundaries on real GPU hardware', async () => {
+        const wgsl = `
+            // @grid 8x8x8
+            // @chunks 2x2x2
+            // @ghosts 1
+            // @face phi scalar pingpong sync
+            // @rule shift3d fn main
+
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+                // Diagonal +1,+1,+1 shift using ghost cells across X, Y, Z chunk boundaries and corners
+                let g = i32(uniforms.ghosts);
+                let px = u32(i32(id.x) + g - 1);
+                let py = u32(i32(id.y) + g - 1);
+                let pz = u32(i32(id.z) + g - 1);
+                let src = main_pipe[uniforms.faces[0u] * uniforms.strideFace + pz * uniforms.sliceSize + py * uniforms.strideRow + px];
+                write_phi(id.x, id.y, id.z, src);
+            }
+        `;
+
+        const engine = await GpuCoreFactory.build('Halo3DMultiChunkE2E', wgsl, {
+            boundaries: { all: { role: 'periodic' } }
+        }, false, context);
+
+        // Impulse at (x=3, y=3, z=3) — exact interior corner of chunk (0,0,0) adjacent to chunk (1,1,1)
+        const init = new Float32Array(8 * 8 * 8).fill(0);
+        init[3 * 64 + 3 * 8 + 3] = 42.0;
+        // Also place impulse at (x=7, y=7, z=7) to test full 3D periodic corner wrap -> (0,0,0)
+        init[7 * 64 + 7 * 8 + 7] = 77.0;
+        await engine.io.writeFace('phi', init, undefined, true);
+
+        engine.dispatcher.boundarySync.syncAll(engine.vGrid, engine.buffer, engine.parityManager, 'read');
+        await engine.step(1);
+
+        const out = await engine.io.readFace('phi');
+        // (3,3,3) shifted by (+1,+1,+1) crosses 3D corner into chunk (1,1,1) at (4,4,4)
+        expect(out[4 * 64 + 4 * 8 + 4]).toBe(42.0);
+        // (7,7,7) shifted by (+1,+1,+1) wraps periodically across all 3 axes to (0,0,0)
+        expect(out[0]).toBe(77.0);
+
+        engine.destroy();
+    });
+
+    it('should execute 3D @tile and 2D vec2 @tile kernels on real GPU hardware', async () => {
+        // 1. 3D Scalar @tile 7-point stencil
+        const wgsl3DTile = `
+            // @grid 8x8x8
+            // @ghosts 1
+            // @face phi scalar pingpong sync
+            // @tile phi 1
+            // @rule lap3d fn main
+
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+            fn main(
+                @builtin(global_invocation_id) gid: vec3<u32>,
+                @builtin(local_invocation_id) lid: vec3<u32>
+            ) {
+                load_tile_phi(lid, gid);
+                if (gid.x >= uniforms.nx || gid.y >= uniforms.ny || gid.z >= uniforms.nz) { return; }
+                let s = read_tile_phi(lid, 1, 0, 0) + read_tile_phi(lid, -1, 0, 0)
+                      + read_tile_phi(lid, 0, 1, 0) + read_tile_phi(lid, 0, -1, 0)
+                      + read_tile_phi(lid, 0, 0, 1) + read_tile_phi(lid, 0, 0, -1);
+                write_phi(gid.x, gid.y, gid.z, s);
+            }
+        `;
+        const eng3D = await GpuCoreFactory.build('Tile3DGpuE2E', wgsl3DTile, {}, false, context);
+        const init3D = new Float32Array(8 * 8 * 8).fill(0);
+        init3D[3 * 64 + 3 * 8 + 3] = 5.0;
+        await eng3D.io.writeFace('phi', init3D, undefined, true);
+        await eng3D.step(1);
+
+        const out3D = await eng3D.io.readFace('phi');
+        // All 6 3D face-neighbors of (3,3,3) must equal 5.0
+        expect(out3D[3 * 64 + 3 * 8 + 4]).toBe(5.0);
+        expect(out3D[3 * 64 + 3 * 8 + 2]).toBe(5.0);
+        expect(out3D[3 * 64 + 4 * 8 + 3]).toBe(5.0);
+        expect(out3D[3 * 64 + 2 * 8 + 3]).toBe(5.0);
+        expect(out3D[4 * 64 + 3 * 8 + 3]).toBe(5.0);
+        expect(out3D[2 * 64 + 3 * 8 + 3]).toBe(5.0);
+        expect(out3D[3 * 64 + 3 * 8 + 3]).toBe(0.0);
+        eng3D.destroy();
+
+        // 2. 2D vec2 @tile stencil
+        const wgslVec2Tile = `
+            // @grid 8x8
+            // @ghosts 1
+            // @face vel vec2 pingpong sync
+            // @tile vel 1
+            // @rule adv fn main
+
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(
+                @builtin(global_invocation_id) gid: vec3<u32>,
+                @builtin(local_invocation_id) lid: vec3<u32>
+            ) {
+                load_tile_vel(lid.xy, gid.xy);
+                if (gid.x >= uniforms.nx || gid.y >= uniforms.ny) { return; }
+                let left = read_tile_vel(lid.xy, -1, 0);
+                write_vel(gid.x, gid.y, 0u, left.x);
+                write_vel(gid.x, gid.y, 1u, left.y);
+            }
+        `;
+        const engVec2 = await GpuCoreFactory.build('TileVec2GpuE2E', wgslVec2Tile, {}, false, context);
+        const initVx = new Float32Array(8 * 8).fill(0);
+        const initVy = new Float32Array(8 * 8).fill(0);
+        initVx[2 * 8 + 3] = 12.0;
+        initVy[2 * 8 + 3] = -7.0;
+        await engVec2.io.writeFace('vel', initVx, undefined, true, 0);
+        await engVec2.io.writeFace('vel', initVy, undefined, true, 1);
+        await engVec2.step(1);
+
+        const outVx = await engVec2.io.readFace('vel', undefined, 0);
+        const outVy = await engVec2.io.readFace('vel', undefined, 1);
+        expect(outVx[2 * 8 + 4]).toBe(12.0);
+        expect(outVy[2 * 8 + 4]).toBe(-7.0);
+        engVec2.destroy();
+    });
 });

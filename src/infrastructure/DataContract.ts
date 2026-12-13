@@ -117,9 +117,11 @@ export class DataContract {
             const numComponents = face.numComponents !== undefined
                 ? face.numComponents
                 : (face.type === 'scalar' ? 1
-                    : face.type === 'vector' ? 3
-                        : face.type === 'tensor' ? (this.is3D ? 27 : 9)
-                            : face.type === 'tensor3D' ? 27 : 1);
+                    : face.type === 'vec2' ? 2
+                        : (face.type === 'vec3' || face.type === 'vector') ? 3
+                            : face.type === 'vec4' ? 4
+                                : face.type === 'tensor' ? (this.is3D ? 27 : 9)
+                                    : face.type === 'tensor3D' ? 27 : 1);
 
             const numSlots = face.numSlots || (needsRotation ? 2 : 1);
             const physicalOffset = isAtomic ? atomicPhysicalOffset : standardPhysicalOffset;

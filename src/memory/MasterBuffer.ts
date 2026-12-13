@@ -154,30 +154,36 @@ export class MasterBuffer implements IMasterBuffer {
         await this.transferEngine.pullFromStaging(faces);
     }
 
-    public setFaceData(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, parity?: number): void {
+    public setFaceData(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, parity?: number, component: number = 0): void {
         const chunk = this.getChunk(chunkId);
         const entry = this.faceMappingCache.get(faceName);
         if (!entry) throw new Error(`Face '${faceName}' not found in contract.`);
         const { mapping, hostViewOffset } = entry;
+        if (component < 0 || component >= mapping.numComponents) {
+            throw new Error(`Component index ${component} out of bounds for face '${faceName}' (numComponents=${mapping.numComponents}).`);
+        }
 
         if (fillAllPingPong) {
             for (let s = 0; s < mapping.numSlots; s++) {
-                chunk.physical.faces[hostViewOffset + (s * mapping.numComponents)].set(data);
+                chunk.physical.faces[hostViewOffset + (s * mapping.numComponents) + component].set(data);
             }
         } else {
             const slot = parity !== undefined ? parity : this.parity.getFaceIndices(faceName).slotWrite;
-            chunk.physical.faces[hostViewOffset + (slot * mapping.numComponents)].set(data);
+            chunk.physical.faces[hostViewOffset + (slot * mapping.numComponents) + component].set(data);
         }
     }
 
-    public getFaceData(chunkId: string, faceName: string, parity?: number): Float32Array {
+    public getFaceData(chunkId: string, faceName: string, parity?: number, component: number = 0): Float32Array {
         const chunk = this.getChunk(chunkId);
         const entry = this.faceMappingCache.get(faceName);
         if (!entry) throw new Error(`Face '${faceName}' not found in contract.`);
         const { mapping, hostViewOffset } = entry;
+        if (component < 0 || component >= mapping.numComponents) {
+            throw new Error(`Component index ${component} out of bounds for face '${faceName}' (numComponents=${mapping.numComponents}).`);
+        }
 
         const slot = parity !== undefined ? parity : this.parity.getFaceIndices(faceName).slotRead;
-        return chunk.physical.faces[hostViewOffset + (slot * mapping.numComponents)];
+        return chunk.physical.faces[hostViewOffset + (slot * mapping.numComponents) + component];
     }
 
     public destroy(): void {
