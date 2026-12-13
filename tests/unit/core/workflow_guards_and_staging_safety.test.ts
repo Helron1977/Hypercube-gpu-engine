@@ -256,4 +256,29 @@ describe('Release v8.0 Hardening — Frequency Guard, 256-Thread Finalize, Chunk
             engine.destroy();
         }
     });
+
+    it('5. Default sumField / workflow reduce kernel must dispatch as 1D 256-thread coalesced (8 elements/thread) with valid WGSL', async () => {
+        const src = `
+            // @grid 64x64
+            // @ghosts 0
+            // @face u scalar pingpong
+            // @rule noop fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1) fn main() {}
+        `;
+        const engine = await GpuCoreFactory.build('CoalescedSum1D', src);
+        const modSpy = vi.spyOn(engine.dispatcher.device, 'createShaderModule');
+        modSpy.mockClear();
+
+        await engine.sumField('u');
+
+        const redCall = modSpy.mock.calls.find(c => ((c[0] as any).code as string)?.includes('workgroupReduceSlot'));
+        expect(redCall).toBeDefined();
+        const wgsl = (redCall![0] as any).code as string;
+        expect(wgsl).toContain('const HYPERCUBE_WG_X: u32 = 256u;');
+        expect(wgsl).toContain('array<f32, 256>');
+        expect(wgsl).toContain('read_u(');
+        expect(() => new WgslReflect(wgsl)).not.toThrow();
+
+        engine.destroy();
+    });
 });

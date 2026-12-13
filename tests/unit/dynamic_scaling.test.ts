@@ -84,7 +84,7 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
         expect((dispatcher as any).workgroupSize.x).toBe(16);
     });
 
-    it('should scale to 32x32 (1024 threads) on high-end hardware', async () => {
+    it('should cap 2D workgroup size at 16x16 (256 threads) on high-end hardware for optimal SM occupancy', async () => {
         const device = createMockDevice(1024);
         const context = createMockContext(device);
         const vGrid = new VirtualGrid(config, descriptor);
@@ -99,13 +99,12 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
         } as any;
         const dispatcher = new GpuDispatcher(vGrid, buffer, mockMapper, parity, context);
         
-        expect((dispatcher as any).workgroupSize.x).toBe(32);
+        expect((dispatcher as any).workgroupSize).toEqual({ x: 16, y: 16, z: 1 });
         
         // Header Injection Verification via internal cache compilation
-        const pipeline = await dispatcher.getPipeline('test', 'fn main() {}');
-        // We check if the pipeline creation was triggered with the correct constants baked in
+        await dispatcher.getPipeline('test', 'fn main() {}');
         expect(device.createShaderModule).toHaveBeenCalledWith(expect.objectContaining({
-            code: expect.stringContaining('const HYPERCUBE_WG_X: u32 = 32u;')
+            code: expect.stringContaining('const HYPERCUBE_WG_X: u32 = 16u;')
         }));
     });
 

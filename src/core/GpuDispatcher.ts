@@ -125,7 +125,7 @@ export class GpuDispatcher {
             this.workgroupSize = { x: xy, y: xy, z };
             return;
         }
-        const s = Math.min(maxInv >= 1024 ? 32 : maxInv >= 256 ? 16 : 8, maxX, maxY);
+        const s = Math.min(maxInv >= 256 ? 16 : 8, maxX, maxY);
         this.workgroupSize = { x: s, y: s, z: 1 };
     }
 

@@ -89,6 +89,82 @@ export class Reduction {
     private compiledDisposers: Set<() => void> = new Set();
     private bindGroupCache: WeakMap<GPUComputePipeline, Map<string, GPUBindGroup>> = new WeakMap();
 
+    /**
+     * Builds a 1D 256-thread coalesced deterministic sum kernel (8 elements per thread).
+     * Uses zero-division linear indexing via read_<face>(idx, 0u[, 0u]) when unpadded, and exact (x,y,z) mapping otherwise.
+     */
+    public static buildDefaultSumSource(vGrid: IVirtualGrid, buffer: MasterBuffer, faceName: string): string {
+        const is3D = !!vGrid.dataContract.requirements.is3D;
+        const ghosts = vGrid.dataContract.ghostCells || 0;
+        const layout = buffer.layout;
+        const isLinear = ghosts === 0 && !!layout && vGrid.chunks.length > 0 && vGrid.chunks.every(c => {
+            const d = c.localDimensions;
+            return layout.strideRow === d.nx && (!is3D || layout.sliceSize === d.nx * d.ny);
+        });
+        const sampleStmt = isLinear
+            ? `acc = acc + read_${faceName}(idx, 0u${is3D ? ', 0u' : ''});`
+            : is3D
+                ? `let nxy = nx * ny; let z = idx / nxy; let rem = idx - z * nxy; let y = rem / nx; let x = rem - y * nx; acc = acc + read_${faceName}(x, y, z);`
+                : `let y = idx / nx; let x = idx - y * nx; acc = acc + read_${faceName}(x, y);`;
+
+        return `// @hypercube_reduce_1d 8
+@compute @workgroup_size(HYPERCUBE_WG_X, 1, 1)
+fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let wgIdx = wg.y * nwg.x + wg.x;
+    let nx = uniforms.nx;
+    let ny = uniforms.ny;
+    let total = nx * ny${is3D ? ' * uniforms.nz' : ''};
+    let base = wgIdx * (HYPERCUBE_WG_X * 8u) + lid;
+    var acc: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = base + k * HYPERCUBE_WG_X;
+        if (idx < total) {
+            ${sampleStmt}
+        }
+    }
+    workgroupReduceSlot(0u, wgIdx, lid, acc);
+}`;
+    }
+
+    private resolveDispatch(
+        source: string,
+        workgroupSize: WorkgroupSize | undefined,
+        dispatchMeta: ChunkDispatchMetadata[],
+        align: number
+    ): { effectiveWg: WorkgroupSize; slices: ReduceChunkSlice[]; totalPartialBytes: number } {
+        const flatMatch = source.match(/\/\/\s*@hypercube_reduce_1d\s+(\d+)/);
+        const slices: ReduceChunkSlice[] = [];
+        let cursor = 0;
+
+        if (flatMatch) {
+            const elemsPerThread = Math.max(1, Number(flatMatch[1]));
+            const effectiveWg: WorkgroupSize = { x: 256, y: 1, z: 1 };
+            const cellsPerWg = effectiveWg.x * elemsPerThread;
+            for (const m of dispatchMeta) {
+                const d = m.vChunk.localDimensions;
+                const total = d.nx * d.ny * (d.nz || 1);
+                const wgCount = Math.max(1, Math.ceil(total / cellsPerWg));
+                const wgX = Math.min(wgCount, 65535);
+                const wgY = Math.ceil(wgCount / 65535);
+                const byteSize = Math.ceil((wgX * wgY * 16) / align) * align;
+                slices.push({ byteOffset: cursor, byteSize, wgCount: wgX * wgY, wgX, wgY, wgZ: 1 });
+                cursor += byteSize;
+            }
+            return { effectiveWg, slices, totalPartialBytes: Math.max(cursor, 256) };
+        }
+
+        const effectiveWg = workgroupSize || { x: 16, y: 16, z: 1 };
+        for (const m of dispatchMeta) {
+            const d = m.vChunk.localDimensions;
+            const wgX = Math.ceil(d.nx / effectiveWg.x), wgY = Math.ceil(d.ny / effectiveWg.y), wgZ = Math.ceil((d.nz || 1) / effectiveWg.z);
+            const wgCount = wgX * wgY * wgZ;
+            const byteSize = Math.ceil((wgCount * 16) / align) * align;
+            slices.push({ byteOffset: cursor, byteSize, wgCount, wgX, wgY, wgZ });
+            cursor += byteSize;
+        }
+        return { effectiveWg, slices, totalPartialBytes: Math.max(cursor, 256) };
+    }
+
     public static recordGpuReduce(encoder: GPUCommandEncoder, compiled: CompiledGpuReducePass, paritySlot: number): void {
         const p = ((paritySlot % compiled.perParity.length) + compiled.perParity.length) % compiled.perParity.length;
         const pass1 = encoder.beginComputePass({ label: `reduce_pass1_${compiled.label}` });
@@ -134,7 +210,11 @@ export class Reduction {
             isMonoChunk: isMono, boundaries: vGrid.config?.boundaries || {}
         } : undefined;
 
-        const meta = await pipelineCache.getPipeline(device, `Reduce_${targetGlobalName}`, source, faces, layout, globals, [], workgroupSize, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
+        const dispatchMeta = uniforms.getMetadata();
+        const align = device.limits?.minStorageBufferOffsetAlignment || 256;
+        const { effectiveWg, slices, totalPartialBytes } = this.resolveDispatch(source, workgroupSize, dispatchMeta, align);
+
+        const meta = await pipelineCache.getPipeline(device, `Reduce_${targetGlobalName}`, source, faces, layout, globals, [], effectiveWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
 
         if (!this.finalizePipeline || this.finalizeDevice !== device) {
             const mod = device.createShaderModule({ label: 'reduction_finalize_wgsl', code: FINALIZE_REDUCE_WGSL });
@@ -148,7 +228,6 @@ export class Reduction {
 
         const period = Math.max(1, uniforms.getParityPeriod());
         const stride = uniforms.getBytesPerChunkAligned();
-        const dispatchMeta = uniforms.getMetadata();
         const numChunks = Math.max(dispatchMeta.length, 1);
         const frameBytes = numChunks * stride;
         const totalUniformBytes = period * frameBytes;
@@ -165,19 +244,6 @@ export class Reduction {
         }
         device.queue.writeBuffer(ownedUniformBuf, 0, staging);
 
-        const wg = workgroupSize || { x: 16, y: 16, z: 1 };
-        const align = device.limits?.minStorageBufferOffsetAlignment || 256;
-        const slices: ReduceChunkSlice[] = [];
-        let cursor = 0;
-        for (const m of dispatchMeta) {
-            const d = m.vChunk.localDimensions;
-            const wgX = Math.ceil(d.nx / wg.x), wgY = Math.ceil(d.ny / wg.y), wgZ = Math.ceil((d.nz || 1) / wg.z);
-            const wgCount = wgX * wgY * wgZ;
-            const byteSize = Math.ceil((wgCount * 16) / align) * align;
-            slices.push({ byteOffset: cursor, byteSize, wgCount, wgX, wgY, wgZ });
-            cursor += byteSize;
-        }
-        const totalPartialBytes = Math.max(cursor, 256);
         const ownedPartialsBuf = device.createBuffer({
             size: totalPartialBytes,
             usage: GPUBufferUsage.STORAGE,
@@ -284,7 +350,10 @@ export class Reduction {
             isMonoChunk: isMono, boundaries: vGrid.config?.boundaries || {}
         } : undefined;
 
-        const meta = await pipelineCache.getPipeline(device, 'Reduction', source, faces, layout, globals, [], workgroupSize, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
+        const dispatchMeta = uniforms.getMetadata();
+        const align = device.limits?.minStorageBufferOffsetAlignment || 256;
+        const { effectiveWg, slices, totalPartialBytes } = this.resolveDispatch(source, workgroupSize, dispatchMeta, align);
+        const meta = await pipelineCache.getPipeline(device, 'Reduction', source, faces, layout, globals, [], effectiveWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
 
         // Isolated per-chunk uniform buffer so UniformRing is NEVER mutated
         const stride = uniforms.getBytesPerChunkAligned();
@@ -302,24 +371,9 @@ export class Reduction {
         uniforms.writeStandaloneFrame(this.reductionUniformStaging!, parityManager.currentTick, faces, { p7: 1.0 });
         device.queue.writeBuffer(this.reductionUniformBuffer, 0, this.reductionUniformStaging!.buffer);
 
-        const wg = workgroupSize || { x: 16, y: 16, z: 1 };
         const globalSize = vGrid.dataContract.calculateGlobalBytes();
-        const dispatchMeta = uniforms.getMetadata();
 
         if (isDeterministic) {
-            // Allocate 256-byte-aligned per-chunk partial sum slices (4 f32 slots per workgroup)
-            const align = device.limits?.minStorageBufferOffsetAlignment || 256;
-            const slices: { byteOffset: number; byteSize: number; wgCount: number; wgX: number; wgY: number; wgZ: number }[] = [];
-            let cursor = 0;
-            for (const m of dispatchMeta) {
-                const d = m.vChunk.localDimensions;
-                const wgX = Math.ceil(d.nx / wg.x), wgY = Math.ceil(d.ny / wg.y), wgZ = Math.ceil((d.nz || 1) / wg.z);
-                const wgCount = wgX * wgY * wgZ;
-                const byteSize = Math.ceil((wgCount * 16) / align) * align;
-                slices.push({ byteOffset: cursor, byteSize, wgCount, wgX, wgY, wgZ });
-                cursor += byteSize;
-            }
-            const totalPartialBytes = Math.max(cursor, 256);
             if (!this.partialsBuffer || this.partialsBuffer.size < totalPartialBytes) {
                 this.partialsBuffer?.destroy();
                 this.partialsStaging?.destroy();
@@ -367,9 +421,9 @@ export class Reduction {
         pass.setPipeline(meta.pipeline);
         for (let i = 0; i < dispatchMeta.length; i++) {
             const m = dispatchMeta[i];
+            const s = slices[i];
             pass.setBindGroup(0, this.getOrCreateBindGroup(device, meta, buffer, m, i * stride, stride, globalSize, this.forceResultsBuffer, 0, 16));
-            const d = m.vChunk.localDimensions;
-            pass.dispatchWorkgroups(Math.ceil(d.nx / wg.x), Math.ceil(d.ny / wg.y), Math.ceil((d.nz || 1) / wg.z));
+            pass.dispatchWorkgroups(s.wgX, s.wgY, s.wgZ);
         }
         pass.end();
 
