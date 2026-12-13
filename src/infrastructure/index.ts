@@ -12,4 +12,3 @@ export * from '../topology/GridAbstractions';
 export * from '../topology/TopologyResolver';
 export * from '../topology/MapConstructor';
 export * from '../topology/GpuBoundarySynchronizer';
-export * from '../memory/SharedMasterBuffer';

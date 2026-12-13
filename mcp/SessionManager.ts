@@ -1,5 +1,5 @@
-import { GpuEngine } from '../core/GpuEngine.js';
-import { GpuCoreFactory } from '../core/GpuCoreFactory.js';
+import { GpuEngine } from '../src/core/GpuEngine.js';
+import { GpuCoreFactory } from '../src/core/GpuCoreFactory.js';
 import * as crypto from 'node:crypto';
 
 /**

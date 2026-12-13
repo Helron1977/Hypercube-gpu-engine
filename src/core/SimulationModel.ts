@@ -1,5 +1,15 @@
 import { DataContract } from '../infrastructure/DataContract';
-import { PhysicalParam } from '../infrastructure/PhysicalParam';
+
+export interface PhysicalParam {
+    name: string;
+    value: number;
+    min?: number;
+    max?: number;
+    step?: number;
+    unit?: string;
+    description?: string;
+    isDirty?: boolean;
+}
 
 export interface InvariantRule {
     name: string;

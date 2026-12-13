@@ -37,12 +37,12 @@ describe('Core Agnosticism & Public Package Contract (TDD)', () => {
                 'ParityManager',
                 'VirtualGrid',
                 'MasterBuffer',
-                'SharedMasterBuffer',
                 'MemoryLayout',
                 'UniformStaging',
                 'createUniformLayout',
                 'ShapeSubsystem',
-                'GpuBoundarySynchronizer'
+                'GpuBoundarySynchronizer',
+                'ComputeGraph'
             ];
 
             for (const symbol of expectedExports) {
@@ -87,14 +87,14 @@ describe('Core Agnosticism & Public Package Contract (TDD)', () => {
         });
     });
 
-    describe('3. Generic Object Property Packing in UniformStaging', () => {
-        it('should pack generic p0..p3 channels without physics-specific property names', async () => {
+    describe('3. Compact Object-Free Uniforms in UniformStaging', () => {
+        it('should omit legacy physics/object channels from Uniforms ABI', async () => {
             const context = new HypercubeGPUContext();
             await context.initialize();
 
             const descriptor: any = {
-                name: 'GenericObjects',
-                version: '7.2',
+                name: 'CompactUniforms',
+                version: '8.0',
                 faces: [{ name: 'u', type: 'scalar', isSynchronized: false, isPingPong: false }],
                 rules: [{ type: 'main', entryPoint: 'main' }],
                 requirements: { ghostCells: 0, pingPong: false, is3D: false }
@@ -104,46 +104,17 @@ describe('Core Agnosticism & Public Package Contract (TDD)', () => {
                 chunks: { x: 1, y: 1, z: 1 },
                 boundaries: { all: { role: 'wall' } },
                 params: {},
-                engine: 'GenericObjects',
-                objects: [
-                    {
-                        id: 'obj0',
-                        type: 'circle',
-                        position: { x: 2, y: 3 },
-                        dimensions: { w: 4, h: 5 },
-                        properties: { p0: 1.5, p1: 2.5, p2: 3.5, p3: 4.5 }
-                    },
-                    {
-                        id: 'obj1',
-                        type: 'rect',
-                        position: { x: 1, y: 1 },
-                        dimensions: { w: 2, h: 2 },
-                        properties: { channelA: 9.0, channelB: 8.0 }
-                    }
-                ]
+                engine: 'CompactUniforms'
             };
 
             const contract = new DataContract(descriptor);
             const vGrid = new VirtualGrid(config, descriptor, contract);
             const parity = new ParityManager(contract);
             const buffer = new MasterBuffer(vGrid, parity, context);
-            parity.refresh();
             const staging = new UniformStaging(vGrid, buffer, parity);
-
-            staging.updateStaging(0, descriptor.rules, contract.getFaceMappings());
-            const layout = staging.getLayout();
-            const f32 = new Float32Array(staging.stagingBuffer!.buffer);
-
-            const o0 = layout.OBJECTS_START;
-            expect(f32[o0 + 4]).toBe(1.5);
-            expect(f32[o0 + 5]).toBe(2.5);
-            expect(f32[o0 + 6]).toBe(3.5);
-            expect(f32[o0 + 7]).toBe(4.5);
-
-            const o1 = layout.OBJECTS_START + layout.OBJECT_SIZE;
-            expect(f32[o1 + 4]).toBe(9.0);
-            expect(f32[o1 + 5]).toBe(8.0);
-
+            expect(staging.getLayout().OBJECTS_COUNT).toBe(0);
+            expect(staging.getLayout().structWGSL).not.toContain('GpuObject');
+            staging.destroy();
             buffer.destroy();
         });
     });

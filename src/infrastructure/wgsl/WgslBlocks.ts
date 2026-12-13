@@ -199,6 +199,17 @@ export class WgslAccessorBlock implements WgslBlock {
             const ptrRead = faceSlotExpr(f.pointerOffset);
             const ptrWrite = faceSlotExpr(f.pointerOffset + (f.numSlots > 1 ? 1 : 0));
             emitTypedAccessors('', ptrRead, ptrWrite);
+
+            // 4. Vector convenience accessors for vec2 / vec4 faces (matches f16x2/f16x4 ergonomics)
+            if (!isAtomic && !isF16x2 && !isF16x4 && !isU32 && !isI32 && (comp === 2 || comp === 4)) {
+                const vType = comp === 2 ? 'vec2<f32>' : 'vec4<f32>';
+                const rArgs = Array.from({ length: comp }, (_, c) => `main_pipe[(${ptrRead} + ${c}u) * ${sfExpr} + idx]`).join(', ');
+                const wStmts = ['x', 'y', 'z', 'w'].slice(0, comp)
+                    .map((sw, c) => `main_pipe[(${ptrWrite} + ${c}u) * ${sfExpr} + idx] = val.${sw};`)
+                    .join(' ');
+                lines.push(`fn read_vec_${f.name}(${sig}) -> ${vType} { let idx = ${indexCall}; return ${vType}(${rArgs}); }`);
+                lines.push(`fn write_vec_${f.name}(${sig}, val: ${vType}) { let idx = ${indexCall}; ${wStmts} }`);
+            }
         });
         this.code = lines.join('\n');
     }
@@ -467,22 +478,49 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
         };
 
         for (const f of faces) {
-            if (f.type?.startsWith('atomic') || (f.numComponents || 1) > 1) continue;
+            if (f.type?.startsWith('atomic')) continue;
+            const isF16x2 = f.type === 'f16' || f.type === 'f16x2';
+            const isF16x4 = f.type === 'f16x4';
+            const isU32 = f.type === 'u32';
+            const isI32 = f.type === 'i32';
+            if (!isF16x2 && !isF16x4 && (f.numComponents || 1) > 1) continue;
+
             const ptrRead = faceSlotExpr(f.pointerOffset);
+            const retType = isF16x2 ? 'vec2<f32>' : isF16x4 ? 'vec4<f32>' : isU32 ? 'u32' : isI32 ? 'i32' : 'f32';
+
+            const decodeCell = (cellExpr: string, affine: boolean): string => {
+                const raw0 = `main_pipe[${ptrRead} * ${sfExpr} + ${cellExpr}]`;
+                if (isF16x2) {
+                    const u = `unpack2x16float(bitcast<u32>(${raw0}))`;
+                    return affine ? `${u} * factor + vec2<f32>(bias)` : u;
+                }
+                if (isF16x4) {
+                    const raw1 = `main_pipe[(${ptrRead} + 1u) * ${sfExpr} + ${cellExpr}]`;
+                    const lo = `unpack2x16float(bitcast<u32>(${raw0}))`;
+                    const hi = `unpack2x16float(bitcast<u32>(${raw1}))`;
+                    const v4 = `vec4<f32>((${lo}).x, (${lo}).y, (${hi}).x, (${hi}).y)`;
+                    return affine ? `${v4} * factor + vec4<f32>(bias)` : v4;
+                }
+                if (isU32) return `bitcast<u32>(${raw0})`;
+                if (isI32) return `bitcast<i32>(${raw0})`;
+                return affine ? `${raw0} * factor + bias` : raw0;
+            };
 
             if (!useInlineZeroGhost) {
                 if (is3D) {
                     lines.push(
-`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> f32 {
+`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> ${retType} {
     let g = i32(${gExpr});
-    return main_pipe[${ptrRead} * ${sfExpr} + u32(iz + g) * ${ssExpr} + u32(iy + g) * ${srExpr} + u32(ix + g)];
+    let off = u32(iz + g) * ${ssExpr} + u32(iy + g) * ${srExpr} + u32(ix + g);
+    return ${decodeCell('off', false)};
 }`
                     );
                 } else {
                     lines.push(
-`fn read_bc_${f.name}(ix: i32, iy: i32) -> f32 {
+`fn read_bc_${f.name}(ix: i32, iy: i32) -> ${retType} {
     let g = i32(${gExpr});
-    return main_pipe[${ptrRead} * ${sfExpr} + u32(iy + g) * ${srExpr} + u32(ix + g)];
+    let off = u32(iy + g) * ${srExpr} + u32(ix + g);
+    return ${decodeCell('off', false)};
 }`
                     );
                 }
@@ -506,10 +544,11 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
                 const wx = isPow2(nx) ? `u32(ix) & ${nx - 1}u` : `u32(((ix % ${nx}) + ${nx}) % ${nx})`;
                 const wy = isPow2(ny) ? `u32(iy) & ${ny - 1}u` : `u32(((iy % ${ny}) + ${ny}) % ${ny})`;
                 lines.push(
-`fn read_bc_${f.name}(ix: i32, iy: i32) -> f32 {
+`fn read_bc_${f.name}(ix: i32, iy: i32) -> ${retType} {
     let rx = ${wx};
     let ry = ${wy};
-    return main_pipe[${ptrRead} * ${sfExpr} + ry * ${srExpr} + rx];
+    let off = ry * ${srExpr} + rx;
+    return ${decodeCell('off', false)};
 }`
                 );
             } else if (is3D && allPeriodic3D) {
@@ -517,11 +556,12 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
                 const wy = isPow2(ny) ? `u32(iy) & ${ny - 1}u` : `u32(((iy % ${ny}) + ${ny}) % ${ny})`;
                 const wz = isPow2(nz) ? `u32(iz) & ${nz - 1}u` : `u32(((iz % ${nz}) + ${nz}) % ${nz})`;
                 lines.push(
-`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> f32 {
+`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> ${retType} {
     let rx = ${wx};
     let ry = ${wy};
     let rz = ${wz};
-    return main_pipe[${ptrRead} * ${sfExpr} + rz * ${ssExpr} + ry * ${srExpr} + rx];
+    let off = rz * ${ssExpr} + ry * ${srExpr} + rx;
+    return ${decodeCell('off', false)};
 }`
                 );
             } else if (!is3D) {
@@ -532,9 +572,10 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
                     `    var bias = 0.0;`,
                     ...emitAxisBc('ix', 'rx', nx, left, right),
                     ...emitAxisBc('iy', 'ry', ny, top, bottom),
-                    `    return main_pipe[${ptrRead} * ${sfExpr} + u32(ry) * ${srExpr} + u32(rx)] * factor + bias;`
+                    `    let off = u32(ry) * ${srExpr} + u32(rx);`,
+                    `    return ${decodeCell('off', true)};`
                 ].join('\n');
-                lines.push(`fn read_bc_${f.name}(ix: i32, iy: i32) -> f32 {\n${body}\n}`);
+                lines.push(`fn read_bc_${f.name}(ix: i32, iy: i32) -> ${retType} {\n${body}\n}`);
             } else {
                 const body = [
                     `    var rx = ix;`,
@@ -545,9 +586,10 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
                     ...emitAxisBc('ix', 'rx', nx, left, right),
                     ...emitAxisBc('iy', 'ry', ny, top, bottom),
                     ...emitAxisBc('iz', 'rz', nz, front, back),
-                    `    return main_pipe[${ptrRead} * ${sfExpr} + u32(rz) * ${ssExpr} + u32(ry) * ${srExpr} + u32(rx)] * factor + bias;`
+                    `    let off = u32(rz) * ${ssExpr} + u32(ry) * ${srExpr} + u32(rx);`,
+                    `    return ${decodeCell('off', true)};`
                 ].join('\n');
-                lines.push(`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> f32 {\n${body}\n}`);
+                lines.push(`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> ${retType} {\n${body}\n}`);
             }
         }
 

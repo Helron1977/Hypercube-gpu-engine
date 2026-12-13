@@ -4,7 +4,6 @@ import { MasterBuffer } from '../memory/MasterBuffer';
 import { GpuDispatcher } from './GpuDispatcher';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { IGpuContext } from '../gpu/IGpuContext';
-import { GpuErrorMapper } from '../gpu/GpuErrorMapper';
 import { SimulationModel } from './SimulationModel';
 import { GpuIoSubsystem } from './GpuIoSubsystem';
 import { GpuParamSubsystem } from './GpuParamSubsystem';
@@ -161,14 +160,33 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
      * SOVEREIGN SEEDING [V12]
      * Exposes GPU-native additive injection to the high-level API.
      */
-    public async seed(faceName: string, x: number, y: number, radius: number, value: number): Promise<void> {
+    public async seed(faceName: string, x: number, y: number, radius: number, value: number, z: number = 0): Promise<void> {
         if (this.compilationPending) await this.compilationPending;
-        await this.dispatcher.seed(faceName, x, y, radius, value);
+        await this.dispatcher.seed(faceName, x, y, radius, value, z);
     }
 
-    /**
-     * Manually synchronizes parameters to the GPU without advancing the simulation tick.
-     */
+    // --- Unified High-Level Facade (no need to navigate sub-objects) ---
+
+    public async writeFace(faceName: string, data: Float32Array | number[], parity?: number, fillAllSlots: boolean = true, component: number = 0): Promise<void> {
+        return this.io.writeFace(faceName, data, parity, fillAllSlots, component);
+    }
+
+    public async readFace(faceName: string, parity?: number, component: number = 0): Promise<Float32Array> {
+        return this.io.readFace(faceName, parity, component);
+    }
+
+    public async sumField(faceName: string): Promise<number> {
+        return this.io.sumField(faceName);
+    }
+
+    public async rasterize(faceName: string, encoder?: GPUCommandEncoder, options?: { sliceZ?: number; component?: number }): Promise<void> {
+        return this.dispatcher.rasterize(faceName, encoder, options);
+    }
+
+    public releaseHostMirror(): void {
+        this.buffer.releaseHostMirror();
+    }
+
     public destroy(): void {
         this.buffer.destroy();
         this.dispatcher.destroy();
@@ -178,14 +196,11 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
     public async ready(): Promise<void> { }
 
     private async executeWithAudit(fn: () => Promise<void>): Promise<void> {
-        // High-performance hot-path bypass:
-        // Do not force GPU-CPU synchronization barrier unless strictly in debug mode.
         if (!this.context.debug) {
             await fn();
             return;
         }
 
-        // Serialization lock to prevent WebGPU Error Scope interleaving
         const previousLock = this.auditLock;
         let resolveLock: () => void;
         this.auditLock = new Promise(r => resolveLock = r);
@@ -196,19 +211,12 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         try {
             const device = this.context.device;
             const canAudit = typeof device.pushErrorScope === 'function' && !this.context.isNative;
-
             if (canAudit) device.pushErrorScope('validation');
-
-
-
             try {
                 await fn();
             } finally {
-                if (canAudit) {
-                    errorPromise = device.popErrorScope();
-                }
+                if (canAudit) errorPromise = device.popErrorScope();
             }
-
         } finally {
             resolveLock!();
         }
@@ -216,8 +224,7 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         if (errorPromise) {
             const error = await errorPromise;
             if (error) {
-                const diagnostic = GpuErrorMapper.mapValidationError(error as GPUValidationError);
-                throw new Error(diagnostic);
+                throw new Error(`[Hypercube GPU Validation] ${error.message}`);
             }
         }
     }

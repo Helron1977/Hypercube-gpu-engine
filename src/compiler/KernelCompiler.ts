@@ -156,6 +156,7 @@ export class KernelCompiler {
             .replace(/\buniforms\.faces\[([^\]]+)\](?!\[)/g, '_hc_face($1)');
 
         const fullCode = headerCode + renamedSource;
+        const headerLineCount = headerCode.split('\n').length - 1;
 
         if (debug) {
             console.log(`\n--- [KernelCompiler SOURCE: ${id}] ---\n${fullCode}\n--- END SOURCE ---\n`);
@@ -171,6 +172,7 @@ export class KernelCompiler {
             id,
             code: fullCode,
             source: fullCode,
+            headerLineCount,
             effectiveEntryPoint: 'hypercube_main',
             compute: { entryPoint: 'hypercube_main' },
             layout,

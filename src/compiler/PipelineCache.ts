@@ -100,6 +100,20 @@ export class PipelineCache implements IPipelineCache {
                 label: `shader_${ruleName}`
             });
 
+            // Remap WebGPU WGSL compilation errors back to the user's source line numbers
+            if (typeof (shaderModule as any).getCompilationInfo === 'function') {
+                const info = await (shaderModule as any).getCompilationInfo();
+                const errors = (info?.messages || []).filter((m: any) => m.type === 'error');
+                if (errors.length > 0) {
+                    const offset = compilationResult.headerLineCount || 0;
+                    const formatted = errors.map((m: any) => {
+                        const userLine = Math.max(1, (m.lineNum || 1) - offset);
+                        return `[Hypercube WGSL Error] rule '${ruleName}' line ${userLine}:${m.linePos || 1} — ${m.message}`;
+                    }).join('\n');
+                    throw new Error(formatted);
+                }
+            }
+
             const p = (typeof device.createComputePipeline === 'function')
                 ? device.createComputePipeline({
                     compute: { module: shaderModule, entryPoint: compilationResult.compute.entryPoint },

@@ -24,11 +24,6 @@ describe('Lot V8.4 — Hardware Constant-Cache var<uniform> (vec4-packed) & Deco
         expect(layoutNoObj.SLICE_SIZE).toBe(offsetOf('sliceSize'));
         // Every array & struct size must be 16-byte aligned for var<uniform>
         expect(uStruct.size % 16).toBe(0);
-
-        // With objectsCount > 0, GpuObject and objects are included
-        const layoutWithObj = createUniformLayout(8, 16, 2);
-        expect(layoutWithObj.structWGSL).toContain('struct GpuObject');
-        expect(layoutWithObj.structWGSL).toContain('objects: array<GpuObject, 2>');
     });
 
     it('should bind uniforms as var<uniform> and transparently lower legacy uniforms.params[i] / uniforms.faces[i]', () => {

@@ -288,34 +288,6 @@ export class UniformStaging implements IUniformStaging {
                 u32Data[base + layout.FRONT_ROLE] = topo.frontRole;
                 u32Data[base + layout.BACK_ROLE] = topo.backRole;
                 u32Data[base + layout.GHOSTS] = ghosts;
-
-                const objects = this.vGrid.config.objects || [];
-                for (let objIdx = 0; objIdx < layout.OBJECTS_COUNT; objIdx++) {
-                    const oBase = base + layout.OBJECTS_START + (objIdx * layout.OBJECT_SIZE);
-                    if (objIdx < objects.length) {
-                        const obj = objects[objIdx];
-                        f32Data[oBase + 0] = obj.position.x;
-                        f32Data[oBase + 1] = obj.position.y;
-                        f32Data[oBase + 2] = obj.dimensions.w;
-                        f32Data[oBase + 3] = obj.dimensions.h;
-                        const props = obj.properties || {};
-                        const hasGenericKeys = props.p0 !== undefined || props.p1 !== undefined || props.p2 !== undefined || props.p3 !== undefined;
-                        if (hasGenericKeys) {
-                            f32Data[oBase + 4] = props.p0 ?? 0;
-                            f32Data[oBase + 5] = props.p1 ?? 0;
-                            f32Data[oBase + 6] = props.p2 ?? 0;
-                            f32Data[oBase + 7] = props.p3 ?? 0;
-                        } else {
-                            const vals = Object.values(props).filter((v): v is number => typeof v === 'number');
-                            f32Data[oBase + 4] = vals[0] ?? 0;
-                            f32Data[oBase + 5] = vals[1] ?? 0;
-                            f32Data[oBase + 6] = vals[2] ?? 0;
-                            f32Data[oBase + 7] = vals[3] ?? 0;
-                        }
-                    } else {
-                        for (let j = 0; j < 8; j++) f32Data[oBase + j] = 0;
-                    }
-                }
             }
         }
     }
