@@ -132,6 +132,23 @@ export class UniformRing {
         this.ringSynced = false;
     }
 
+    /**
+     * Writes exact (t, currentTick) into the active parity slot frame p = currentTick % parityPeriod
+     * and uploads only that frame, keeping a single slot-pointer layout across batched and per-tick execution.
+     */
+    public syncTickFrame(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): number {
+        const prev = this.maxRules;
+        if (rules.length > this.maxRules) { this.maxRules = rules.length; this.refreshMetadata(); }
+        const p = this.parityManager.currentTick % this.parityPeriod;
+        const frameBytes = this.getBytesPerParityFrame();
+        this.writeFrameToBuffer(this.stagingBuffer!, this.f32View!, (p * frameBytes) / 4, this.maxRules, t, this.parityManager.currentTick, rules, faceMappings, overrides);
+        if (this.maxRules !== prev) this.invalidate();
+        this.ensureBuffers(this.device!);
+        this.device!.queue.writeBuffer(this.uniformBuffer!, p * frameBytes, this.stagingBuffer!.buffer as ArrayBuffer, p * frameBytes, frameBytes);
+        this.ringSynced = false;
+        return p;
+    }
+
     public syncParityRing(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): boolean {
         const prev = this.maxRules;
         const sig = this.computeStateSignature(rules, overrides);

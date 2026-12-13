@@ -45,7 +45,7 @@ export class MasterBuffer implements IMasterBuffer {
     private _hostMemory: HostMemory | null = null;
     private _globalHostBuffer: ArrayBuffer | null = null;
     private _chunks: Map<string, GpuChunk> | null = null;
-    private readonly faceMappingCache: Map<string, { mapping: any; hostViewOffset: number }> = new Map();
+    private readonly faceMappingCache: Map<string, { mapping: any; hostViewOffset: number; faceIdx: number }> = new Map();
     private stagingLock: Promise<void> | null = null;
     private globalLock: Promise<void> | null = null;
 
@@ -105,8 +105,10 @@ export class MasterBuffer implements IMasterBuffer {
         if (options?.stagingBuffer) this._stagingBuffer = options.stagingBuffer;
 
         let hostViewOffset = 0;
-        for (const mapping of this.layout.getFaceMappingsSnapshot()) {
-            this.faceMappingCache.set(mapping.name, { mapping, hostViewOffset });
+        const mappingsSnap = this.layout.getFaceMappingsSnapshot();
+        for (let faceIdx = 0; faceIdx < mappingsSnap.length; faceIdx++) {
+            const mapping = mappingsSnap[faceIdx];
+            this.faceMappingCache.set(mapping.name, { mapping, hostViewOffset, faceIdx });
             hostViewOffset += (mapping.numSlots || 1) * (mapping.numComponents || 1);
         }
     }
@@ -276,6 +278,108 @@ export class MasterBuffer implements IMasterBuffer {
             for (const op of copies) {
                 (op.isStd ? stdDst : atomDst).set(view.subarray(op.stageOff, op.stageOff + op.bytes), op.hostOff);
             }
+        } finally {
+            staging.unmap();
+            this.stagingLock = null;
+            release();
+        }
+    }
+
+    private resolveFaceGpuSlice(chunkIdx: number, faceIdx: number, slot: number, component: number): { buffer: GPUBuffer; byteOffset: number } | null {
+        const binding = this.layout.getBinding(faceIdx);
+        const compOff = component * this.layout.strideFace;
+        if (binding === 0 && this.storageMode === 'sharded') {
+            return {
+                buffer: this.getChunkBuffer(chunkIdx).buffer,
+                byteOffset: (this.layout.getFaceOffset(0, faceIdx, slot) + compOff) * 4
+            };
+        }
+        const buf = binding === 0 ? this._gpuBuffer : this._gpuAtomicBuffer;
+        if (!buf) return null;
+        return {
+            buffer: buf,
+            byteOffset: (this.layout.getPhysicalFaceOffset(chunkIdx, faceIdx, slot) + compOff) * 4
+        };
+    }
+
+    /**
+     * Writes one padded chunk face slice directly to GPU VRAM without allocating a full-grid CPU HostMemory mirror.
+     */
+    public writeFaceSlice(chunkIdx: number, faceName: string, slot: number, component: number, paddedF32: Float32Array): void {
+        const entry = this.faceMappingCache.get(faceName);
+        if (!entry) throw new Error(`Face '${faceName}' not found in contract.`);
+        const { mapping, hostViewOffset, faceIdx } = entry;
+        if (component < 0 || component >= mapping.numComponents) {
+            throw new Error(`Component index ${component} out of bounds for face '${faceName}' (numComponents=${mapping.numComponents}).`);
+        }
+        const target = this.resolveFaceGpuSlice(chunkIdx, faceIdx, slot, component);
+        if (!target) throw new Error(`[MasterBuffer] GPU buffer unavailable for face '${faceName}'.`);
+        this.context.device.queue.writeBuffer(target.buffer, target.byteOffset, paddedF32.buffer as ArrayBuffer, paddedF32.byteOffset, paddedF32.byteLength);
+
+        if (this._hostMemory && this._chunks) {
+            const chunk = this._chunks.get(this.vGrid.chunks[chunkIdx].id);
+            if (chunk) chunk.physical.faces[hostViewOffset + slot * mapping.numComponents + component].set(paddedF32);
+        }
+    }
+
+    /**
+     * Reads one logical face (single-chunk or multi-chunk, packed or sharded) directly from GPU staging
+     * without materializing a full-grid CPU HostMemory mirror.
+     */
+    public async readFaceDirect(faceName: string, slot: number, component: number = 0): Promise<Float32Array> {
+        const entry = this.faceMappingCache.get(faceName);
+        if (!entry) throw new Error(`Face '${faceName}' not found in contract.`);
+        const { mapping, faceIdx } = entry;
+        if (component < 0 || component >= mapping.numComponents) {
+            throw new Error(`Component index ${component} out of bounds for face '${faceName}' (numComponents=${mapping.numComponents}).`);
+        }
+
+        while (this.stagingLock) await this.stagingLock;
+        let release!: () => void;
+        this.stagingLock = new Promise(r => { release = r; });
+
+        const device = this.context.device;
+        const chunks = this.vGrid.chunks;
+        const bytesPerChunk = this.layout.strideFace * 4;
+        const staging = this.ensureStagingBuffer(chunks.length * bytesPerChunk);
+
+        const enc = device.createCommandEncoder();
+        for (let c = 0; c < chunks.length; c++) {
+            const src = this.resolveFaceGpuSlice(c, faceIdx, slot, component);
+            if (src) enc.copyBufferToBuffer(src.buffer, src.byteOffset, staging, c * bytesPerChunk, bytesPerChunk);
+        }
+        device.queue.submit([enc.finish()]);
+        await device.queue.onSubmittedWorkDone();
+
+        try {
+            await staging.mapAsync(GPUMapMode.READ);
+            const mapped = staging.getMappedRange();
+            const { nx: gNx, ny: gNy, nz: gNz } = this.vGrid.dimensions;
+            const out = new Float32Array(gNx * gNy * (gNz || 1));
+
+            if (chunks.length === 1) {
+                const srcF32 = new Float32Array(mapped, 0, this.layout.strideFace);
+                const extracted = LogicalPartitionMapper.extractInner(srcF32, this.layout.getMappingContext(chunks[0].id), out);
+                if (extracted === srcF32) out.set(srcF32.subarray(0, out.length));
+                return out;
+            }
+
+            for (let c = 0; c < chunks.length; c++) {
+                const chunk = chunks[c];
+                const { nx: lNx, ny: lNy, nz: lNz } = chunk.localDimensions;
+                const realLNz = lNz || 1;
+                const srcF32 = new Float32Array(mapped, c * bytesPerChunk, this.layout.strideFace);
+                const local = LogicalPartitionMapper.extractInner(srcF32, this.layout.getMappingContext(chunk.id));
+                const { x: x0, y: y0, z: z0 } = this.vGrid.getChunkOrigin(chunk);
+                for (let z = 0; z < realLNz; z++) {
+                    for (let y = 0; y < lNy; y++) {
+                        const gStart = (z + z0) * gNy * gNx + (y + y0) * gNx + x0;
+                        const lStart = z * lNy * lNx + y * lNx;
+                        out.set(local.subarray(lStart, lStart + lNx), gStart);
+                    }
+                }
+            }
+            return out;
         } finally {
             staging.unmap();
             this.stagingLock = null;

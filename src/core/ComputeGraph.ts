@@ -2,6 +2,7 @@ import { IVirtualGrid } from '../topology/VirtualGrid';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { GpuDispatcher } from './GpuDispatcher';
+import { Reduction, CompiledGpuReducePass } from '../mechanics/Reduction';
 import { ComputeStep, ReduceStep, HypercubeParams, IGpuContext, PipelineMetadata, WorkflowStep } from '../infrastructure/types';
 
 export type GraphNode =
@@ -18,12 +19,15 @@ export interface CompiledChunkDispatch {
 export type CompiledPass =
     | { kind: 'clear_global' }
     | { kind: 'compute'; pipeline: GPUComputePipeline; label: string; dispatches: CompiledChunkDispatch[]; frequency?: number }
-    | { kind: 'sync'; target: 'read' | 'write'; frequency?: number };
+    | { kind: 'sync'; target: 'read' | 'write'; frequency?: number }
+    | { kind: 'reduce_gpu'; compiled: CompiledGpuReducePass; paritySlot: number; frequency?: number }
+    | { kind: 'reduce_cpu'; name: string; targetGlobal?: string; source: string; count: number; frequency?: number };
 
 export class ComputeGraph {
     public readonly lastReductionResults: Map<string, number[]> = new Map();
     private nodes: GraphNode[] = [];
     private compiledParityPlans: CompiledPass[][] = [];
+    private compiledReducePasses: CompiledGpuReducePass[] = [];
     private compiledSignature: string = '';
 
     constructor(
@@ -67,12 +71,32 @@ export class ComputeGraph {
     }
 
     public invalidate(): void {
+        for (const r of this.compiledReducePasses) r.dispose();
+        this.compiledReducePasses = [];
         this.compiledParityPlans = [];
         this.compiledSignature = '';
     }
 
+    private buildDefaultReduceSource(faceName: string): string {
+        const is3D = !!this.vGrid.dataContract.requirements.is3D;
+        const wg = is3D ? 'HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z' : 'HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1';
+        const cond = is3D ? 'id.x < uniforms.nx && id.y < uniforms.ny && id.z < uniforms.nz' : 'id.x < uniforms.nx && id.y < uniforms.ny';
+        const args = is3D ? 'id.x, id.y, id.z' : 'id.x, id.y';
+        return `@compute @workgroup_size(${wg})\nfn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) { var val = 0.0; if (${cond}) { val = read_${faceName}(${args}); } workgroupReduceSlot(0u, (wg.z * nwg.y + wg.y) * nwg.x + wg.x, lid, val); }`;
+    }
+
+    private resolveReduceSpec(node: Extract<GraphNode, { type: 'reduce' }>, kernels: Record<string, string>) {
+        const source = (node.kernel && kernels[node.kernel]) || kernels[node.name] || this.buildDefaultReduceSource(node.face);
+        const gm = node.targetGlobal ? this.vGrid.dataContract.getGlobal(node.targetGlobal) : undefined;
+        const stripped = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+        const gpuOnly = !!(gm && this.buffer.gpuGlobalBuffer && /\bworkgroupReduceSlot\b/.test(stripped));
+        return { source, gm, count: gm ? Math.min(gm.count, 4) : 1, gpuOnly };
+    }
+
     public canBatch(kernels: Record<string, string>): boolean {
-        if (this.buildNodes().some(n => n.type === 'reduce')) return false;
+        for (const node of this.buildNodes()) {
+            if (node.type === 'reduce' && !this.resolveReduceSpec(node, kernels).gpuOnly) return false;
+        }
         for (const src of Object.values(kernels)) {
             if (!src) continue;
             const stripped = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
@@ -81,19 +105,42 @@ export class ComputeGraph {
         return true;
     }
 
-    private async ensureCompiledPlans(tick: number, kernels: Record<string, string>, overrides?: HypercubeParams): Promise<CompiledPass[][]> {
-        const activeRules = await this.dispatcher.prepareBatchEnvironment(tick, kernels, overrides);
+    private async ensureCompiledPlans(tick: number, kernels: Record<string, string>, overrides: HypercubeParams | undefined, syncRing: boolean): Promise<CompiledPass[][]> {
+        const activeRules = syncRing
+            ? await this.dispatcher.prepareBatchEnvironment(tick, kernels, overrides)
+            : await this.dispatcher.prepareEnvironment(tick, kernels, overrides, true);
         const period = this.dispatcher.getParityPeriod();
         const sig = `${this.dispatcher.generation}_${period}_${this.vGrid.chunks.length}_${activeRules.length}_${Object.keys(kernels).join(',')}_${this.dispatcher.uniforms.getUniformBuffer() ? 'u' : 'n'}`;
         if (this.compiledParityPlans.length === period && this.compiledSignature === sig) return this.compiledParityPlans;
 
+        for (const r of this.compiledReducePasses) r.dispose();
+        this.compiledReducePasses = [];
+
         this.nodes = this.buildNodes();
         const wg = this.dispatcher.workgroupSize || { x: 8, y: 8, z: 1 };
-        const plans: CompiledPass[][] = [];
 
+        // Pre-compile any GPU-only reduce nodes once (they hold all parity slots internally)
+        const gpuReduces = new Map<number, { compiled: CompiledGpuReducePass; parityShift: number }>();
+        let hadCompute = false;
+        for (let idx = 0; idx < this.nodes.length; idx++) {
+            const node = this.nodes[idx];
+            if (node.type === 'compute') {
+                hadCompute = true;
+            } else if (node.type === 'reduce') {
+                const spec = this.resolveReduceSpec(node, kernels);
+                if (spec.gpuOnly && node.targetGlobal) {
+                    const compiled = await this.dispatcher.prepareGpuReduce(spec.source, node.targetGlobal);
+                    this.compiledReducePasses.push(compiled);
+                    gpuReduces.set(idx, { compiled, parityShift: hadCompute ? 1 : 0 });
+                }
+            }
+        }
+
+        const plans: CompiledPass[][] = [];
         for (let p = 0; p < period; p++) {
             const passes: CompiledPass[] = [];
-            for (const node of this.nodes) {
+            for (let idx = 0; idx < this.nodes.length; idx++) {
+                const node = this.nodes[idx];
                 if (node.type === 'clear_global') passes.push({ kind: 'clear_global' });
                 else if (node.type === 'sync') passes.push({ kind: 'sync', target: node.target, frequency: node.frequency });
                 else if (node.type === 'compute') {
@@ -106,6 +153,14 @@ export class ComputeGraph {
                         wgZ: Math.ceil((vChunk.localDimensions.nz || 1) / wg.z)
                     }));
                     passes.push({ kind: 'compute', pipeline: meta.pipeline, label: `pass_${meta.pipeline.label || node.kernelName}`, dispatches, frequency: node.frequency });
+                } else if (node.type === 'reduce') {
+                    const gpuEntry = gpuReduces.get(idx);
+                    if (gpuEntry) {
+                        passes.push({ kind: 'reduce_gpu', compiled: gpuEntry.compiled, paritySlot: (p + gpuEntry.parityShift) % period, frequency: node.frequency });
+                    } else {
+                        const spec = this.resolveReduceSpec(node, kernels);
+                        passes.push({ kind: 'reduce_cpu', name: node.name, targetGlobal: node.targetGlobal, source: spec.source, count: spec.count, frequency: node.frequency });
+                    }
                 }
             }
             plans.push(passes);
@@ -113,6 +168,53 @@ export class ComputeGraph {
         this.compiledParityPlans = plans;
         this.compiledSignature = sig;
         return plans;
+    }
+
+    private async executePlanPasses(
+        passes: CompiledPass[],
+        tick: number,
+        enc: GPUCommandEncoder,
+        state: { recorded: boolean }
+    ): Promise<GPUCommandEncoder> {
+        let currentEnc = enc;
+        for (const passSpec of passes) {
+            if (passSpec.kind === 'clear_global') {
+                if (this.buffer.gpuGlobalBuffer) { currentEnc.clearBuffer(this.buffer.gpuGlobalBuffer); state.recorded = true; }
+            } else if (passSpec.kind === 'compute') {
+                if (passSpec.frequency && tick % passSpec.frequency !== 0) continue;
+                const pass = currentEnc.beginComputePass({ label: passSpec.label });
+                pass.setPipeline(passSpec.pipeline);
+                for (const d of passSpec.dispatches) { pass.setBindGroup(0, d.bindGroup); pass.dispatchWorkgroups(d.wgX, d.wgY, d.wgZ); }
+                pass.end();
+                state.recorded = true;
+            } else if (passSpec.kind === 'sync') {
+                if (passSpec.frequency && tick % passSpec.frequency !== 0) continue;
+                this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, passSpec.target, currentEnc);
+                state.recorded = true;
+            } else if (passSpec.kind === 'reduce_gpu') {
+                if (passSpec.frequency && tick % passSpec.frequency !== 0) continue;
+                Reduction.recordGpuReduce(currentEnc, passSpec.compiled, passSpec.paritySlot);
+                state.recorded = true;
+            } else if (passSpec.kind === 'reduce_cpu') {
+                if (passSpec.frequency && tick % passSpec.frequency !== 0) continue;
+                if (state.recorded) {
+                    this.context.device.queue.submit([currentEnc.finish()]);
+                    currentEnc = this.context.device.createCommandEncoder({ label: `compute_graph_tick_${tick}_post_reduce` });
+                    state.recorded = false;
+                }
+                const values = await this.dispatcher.reduce(passSpec.name, passSpec.source, passSpec.count);
+                this.lastReductionResults.set(passSpec.targetGlobal || passSpec.name, values);
+                const gm = passSpec.targetGlobal ? this.vGrid.dataContract.getGlobal(passSpec.targetGlobal) : undefined;
+                if (gm) {
+                    const f32 = new Float32Array(values);
+                    new Float32Array(this.buffer.rawGlobalBuffer, gm.byteOffset, passSpec.count).set(f32);
+                    if (this.buffer.gpuGlobalBuffer) {
+                        this.context.device.queue.writeBuffer(this.buffer.gpuGlobalBuffer, gm.byteOffset, f32);
+                    }
+                }
+            }
+        }
+        return currentEnc;
     }
 
     public async executeBatch(count: number, kernels: Record<string, string>, overrides?: HypercubeParams): Promise<void> {
@@ -125,90 +227,42 @@ export class ComputeGraph {
             return;
         }
 
-        const plans = await this.ensureCompiledPlans(this.parityManager.currentTick, kernels, overrides);
-        const enc = this.context.device.createCommandEncoder({ label: `compute_graph_batch_${count}` });
+        const plans = await this.ensureCompiledPlans(this.parityManager.currentTick, kernels, overrides, true);
+        let enc = this.context.device.createCommandEncoder({ label: `compute_graph_batch_${count}` });
+        const state = { recorded: false };
         const hasGhosts = (this.vGrid.dataContract.requirements.ghosts || 0) > 0;
         if (hasGhosts && this.dispatcher.ghostsDirty) {
             this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'read', enc);
             this.dispatcher.ghostsDirty = false;
+            state.recorded = true;
         }
 
         for (let i = 0; i < count; i++) {
             const tick = this.parityManager.currentTick;
-            for (const passSpec of plans[tick % plans.length]) {
-                if (passSpec.kind === 'clear_global') {
-                    if (this.buffer.gpuGlobalBuffer) enc.clearBuffer(this.buffer.gpuGlobalBuffer);
-                } else if (passSpec.kind === 'compute') {
-                    if (passSpec.frequency && tick % passSpec.frequency !== 0) continue;
-                    const pass = enc.beginComputePass({ label: passSpec.label });
-                    pass.setPipeline(passSpec.pipeline);
-                    for (const d of passSpec.dispatches) { pass.setBindGroup(0, d.bindGroup); pass.dispatchWorkgroups(d.wgX, d.wgY, d.wgZ); }
-                    pass.end();
-                } else if (passSpec.kind === 'sync') {
-                    if (passSpec.frequency && tick % passSpec.frequency !== 0) continue;
-                    this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, passSpec.target, enc);
-                }
-            }
+            enc = await this.executePlanPasses(plans[tick % plans.length], tick, enc, state);
             this.parityManager.increment();
         }
         this.context.device.queue.submit([enc.finish()]);
     }
 
     public async executeTick(t: number, kernels: Record<string, string>, overrides?: HypercubeParams): Promise<void> {
-        const workflow = this.vGrid.dataContract.workflow;
-        await this.dispatcher.prepareEnvironment(t, kernels, overrides, false);
-        if (!workflow || workflow.length === 0) {
-            await this.dispatcher.dispatch(t, kernels, overrides, undefined);
-            return;
-        }
+        const faces = this.vGrid.dataContract.getFaceMappings();
+        const rules = this.vGrid.dataContract.rules;
+        const p = typeof this.dispatcher.uniforms.syncTickFrame === 'function'
+            ? this.dispatcher.uniforms.syncTickFrame(t, rules, faces, overrides)
+            : (this.dispatcher.uniforms.sync(t, rules, faces, overrides), 0);
 
+        const plans = await this.ensureCompiledPlans(t, kernels, overrides, false);
         let enc = this.context.device.createCommandEncoder({ label: `compute_graph_tick_${t}` });
-        let recorded = false;
+        const state = { recorded: false };
         const hasGhosts = (this.vGrid.dataContract.requirements.ghosts || 0) > 0;
         if (hasGhosts && this.dispatcher.ghostsDirty) {
             this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'read', enc);
             this.dispatcher.ghostsDirty = false;
-            recorded = true;
+            state.recorded = true;
         }
 
-        for (const step of workflow) {
-            if (step.active === false || (step.frequency && t % step.frequency !== 0)) continue;
-            if (step.type === 'compute') {
-                const cs = step as ComputeStep;
-                const src = kernels[cs.kernel];
-                if (!src) throw new Error(`[ComputeGraph] Missing kernel source for stage '${cs.kernel}'.`);
-                const ruleIdx = this.vGrid.dataContract.rules.findIndex(r => r.type === cs.kernel);
-                if (ruleIdx === -1) throw new Error(`[ComputeGraph] Rule '${cs.kernel}' not found in engine contract.`);
-                await this.dispatcher.dispatch(t, { [cs.kernel]: src }, overrides, enc, ruleIdx, 0);
-                recorded = true;
-            } else if (step.type === 'sync') {
-                this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write', enc);
-                recorded = true;
-            } else if (step.type === 'reduce') {
-                if (recorded) {
-                    this.context.device.queue.submit([enc.finish()]);
-                    enc = this.context.device.createCommandEncoder({ label: `compute_graph_tick_${t}_post_reduce` });
-                    recorded = false;
-                }
-                const rs = step as ReduceStep;
-                const is3D = !!this.vGrid.dataContract.requirements.is3D;
-                const wg = is3D ? 'HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z' : 'HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1';
-                const cond = is3D ? 'id.x < uniforms.nx && id.y < uniforms.ny && id.z < uniforms.nz' : 'id.x < uniforms.nx && id.y < uniforms.ny';
-                const args = is3D ? 'id.x, id.y, id.z' : 'id.x, id.y';
-                const defSrc = `@compute @workgroup_size(${wg})\nfn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) { var val = 0.0; if (${cond}) { val = read_${rs.face}(${args}); } workgroupReduceSlot(0u, (wg.z * nwg.y + wg.y) * nwg.x + wg.x, lid, val); }`;
-                const gm = rs.targetGlobal ? this.vGrid.dataContract.getGlobal(rs.targetGlobal) : undefined;
-                const count = gm ? Math.min(gm.count, 4) : 1;
-                const values = await this.dispatcher.reduce(rs.name, (rs.kernel && kernels[rs.kernel]) || kernels[rs.name] || defSrc, count);
-                this.lastReductionResults.set(rs.targetGlobal || rs.name, values);
-                if (gm) {
-                    const f32 = new Float32Array(values);
-                    new Float32Array(this.buffer.rawGlobalBuffer, gm.byteOffset, count).set(f32);
-                    if (this.buffer.gpuGlobalBuffer) {
-                        this.context.device.queue.writeBuffer(this.buffer.gpuGlobalBuffer, gm.byteOffset, f32);
-                    }
-                }
-            }
-        }
+        enc = await this.executePlanPasses(plans[p % plans.length], t, enc, state);
         this.context.device.queue.submit([enc.finish()]);
     }
 }

@@ -1,4 +1,5 @@
 import { BoundarySide } from '../types';
+import { resolveBoundarySide, resolveBoundaryRule } from '../../topology/VirtualGrid';
 
 export interface WgslBlock {
     readonly id: string;
@@ -283,37 +284,24 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
         const ss = hasG ? 'HYPERCUBE_SLICE_SIZE' : 'uniforms.sliceSize';
         const gE = hasG ? 'HYPERCUBE_GHOSTS' : 'uniforms.ghosts';
         const bounds = geometry?.boundaries || {};
-        const sideFor = (faceName: string, k: string): BoundarySide => {
-            const fb = bounds.faces?.[faceName];
-            return fb?.[k] || fb?.all || bounds[k] || bounds.all || { role: 'wall' };
-        };
-        const sideVal = (s: BoundarySide): number => s.value === undefined ? 0 : (Array.isArray(s.value) ? (s.value[0] ?? 0) : s.value);
         const zeroGhost = !!(geometry?.isMonoChunk && geometry.ghosts === 0 && geometry.nx && geometry.ny);
         const sig = is3D ? 'ix: i32, iy: i32, iz: i32' : 'ix: i32, iy: i32';
 
         const emitSide = (cIn: string, cOut: string, extent: number, isNeg: boolean, side: BoundarySide): string => {
             const cond = isNeg ? `${cIn} < 0` : `${cIn} >= ${extent}`;
-            const role = side.role || 'wall';
-            const val = sideVal(side);
+            const rule = resolveBoundaryRule(side, 0);
             const clampIdx = isNeg ? '0' : `${extent - 1}`;
             const mirror = isNeg ? `min(${extent - 1}, -1 - ${cIn})` : `max(0, ${2 * extent - 1} - ${cIn})`;
             const dist = isNeg ? `-${cIn}` : `${cIn} - ${extent - 1}`;
             const wrap = isPow2(extent) ? `i32(u32(${cIn}) & ${extent - 1}u)` : `(((${cIn}) % ${extent}) + ${extent}) % ${extent}`;
 
-            if (role === 'dirichlet' || role === 'inflow' || role === 'moving_wall') return `    if (${cond}) { return ${f32Lit(val)}; }`;
-            if (role === 'periodic') return `    if (${cond}) { ${cOut} = ${wrap}; }`;
-            if (role === 'outflow' || role === 'clamped') return `    if (${cond}) { ${cOut} = ${clampIdx}; }`;
-            if (role === 'neumann') return `    if (${cond}) { ${cOut} = ${clampIdx}; bias = bias + f32(${dist}) * ${f32Lit(val)}; }`;
-            if (role === 'symmetry') {
-                const fac = side.factor ?? 1.0;
-                return `    if (${cond}) { ${cOut} = ${mirror};${fac !== 1.0 ? ` factor = factor * ${f32Lit(fac)};` : ''} }`;
-            }
-            if (role === 'absorbing') {
-                const fac = side.factor ?? 0.0;
-                return `    if (${cond}) { ${cOut} = ${clampIdx}; factor = factor * ${f32Lit(fac)}; bias = bias + ${f32Lit(val)}; }`;
-            }
-            const fac = side.factor ?? -1.0;
-            return `    if (${cond}) { ${cOut} = ${mirror}; factor = factor * ${f32Lit(fac)}; bias = bias + ${f32Lit(2 * val)}; }`;
+            if (rule.kind === 'fixed') return `    if (${cond}) { return ${f32Lit(rule.bias)}; }`;
+            if (rule.kind === 'periodic') return `    if (${cond}) { ${cOut} = ${wrap}; }`;
+            if (rule.kind === 'neumann') return `    if (${cond}) { ${cOut} = ${clampIdx}; bias = bias + f32(${dist}) * ${f32Lit(rule.bias)}; }`;
+            const targetIdx = rule.kind === 'mirror' ? mirror : clampIdx;
+            const fStmt = rule.factor !== 1.0 ? ` factor = factor * ${f32Lit(rule.factor)};` : '';
+            const bStmt = rule.bias !== 0.0 ? ` bias = bias + ${f32Lit(rule.bias)};` : '';
+            return `    if (${cond}) { ${cOut} = ${targetIdx};${fStmt}${bStmt} }`;
         };
 
         const lines: string[] = [];
@@ -348,9 +336,9 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
 
             const nx = geometry!.nx!, ny = geometry!.ny!, nz = geometry!.nz || 1;
             const sides = {
-                left: sideFor(f.name, 'left'), right: sideFor(f.name, 'right'),
-                top: sideFor(f.name, 'top'), bottom: sideFor(f.name, 'bottom'),
-                front: sideFor(f.name, 'front'), back: sideFor(f.name, 'back')
+                left: resolveBoundarySide(bounds, f.name, 'left'), right: resolveBoundarySide(bounds, f.name, 'right'),
+                top: resolveBoundarySide(bounds, f.name, 'top'), bottom: resolveBoundarySide(bounds, f.name, 'bottom'),
+                front: resolveBoundarySide(bounds, f.name, 'front'), back: resolveBoundarySide(bounds, f.name, 'back')
             };
             const allPer = sides.left.role === 'periodic' && sides.right.role === 'periodic' && sides.top.role === 'periodic' && sides.bottom.role === 'periodic'
                 && (!is3D || (sides.front.role === 'periodic' && sides.back.role === 'periodic'));

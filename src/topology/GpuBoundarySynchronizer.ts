@@ -1,7 +1,7 @@
-import { IVirtualGrid, IBoundarySynchronizer, ChunkId } from './VirtualGrid';
+import { IVirtualGrid, IBoundarySynchronizer, ChunkId, resolveBoundarySide, resolveBoundaryRule } from './VirtualGrid';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
-import { IGpuContext, BoundarySide } from '../infrastructure/types';
+import { IGpuContext } from '../infrastructure/types';
 
 interface SyncTask {
     stage: 0 | 1 | 2;
@@ -214,13 +214,6 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         const idxById = new Map(vGrid.chunks.map((c, i) => [c.id, i]));
         const wrap = (v: number, m: number) => (v + m) % m;
 
-        const sideFor = (faceName: string | undefined, side: string): BoundarySide => {
-            const fb = faceName ? bounds.faces?.[faceName] : undefined;
-            return fb?.[side] || fb?.all || bounds[side] || bounds.all || { role: 'wall' };
-        };
-        const sideVal = (s: BoundarySide | undefined, c: number) =>
-            !s || s.value === undefined ? 0 : (Array.isArray(s.value) ? (s.value[c] ?? s.value[0] ?? 0) : s.value);
-
         const activeFaces = is3D ? AXIAL_FACES : AXIAL_FACES.slice(0, 4);
 
         for (let i = 0; i < vGrid.chunks.length; i++) {
@@ -251,10 +244,9 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
 
                 for (const { faceName, slot, component } of list) {
                     const mF = myBase + slot * sf;
-                    const side = isInternalJoint ? undefined : sideFor(faceName, face);
-                    const isPeriodic = !isInternalJoint && side!.role === 'periodic';
+                    const rule = isInternalJoint ? { kind: 'periodic' as const, factor: 1.0, bias: 0.0, value: 0.0 } : resolveBoundaryRule(resolveBoundarySide(bounds, faceName, face), component);
 
-                    if (isInternalJoint || isPeriodic) {
+                    if (isInternalJoint || rule.kind === 'periodic') {
                         const nbId = ChunkId.from(wrap(ncx, cxCount), wrap(ncy, cyCount), wrap(ncz, czCount));
                         const nbIdx = idxById.get(nbId);
                         if (nbIdx === undefined) continue;
@@ -278,27 +270,18 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         continue;
                     }
 
-                    // Physical outer domain boundary condition
-                    const role = side!.role || 'wall';
-                    const val = sideVal(side, component);
                     for (let k = 0; k < pad; k++) {
                         const dstN = nDir < 0 ? pad - 1 - k : nExt + pad + k;
                         const edgeN = nDir < 0 ? pad : nExt + pad - 1;
                         const mirrorN = nDir < 0 ? Math.min(nExt + pad - 1, pad + k) : Math.max(pad, nExt + pad - 1 - k);
-
-                        let srcN = edgeN, factor = 1.0, bias = 0.0;
-                        if (role === 'dirichlet' || role === 'inflow' || role === 'moving_wall') { srcN = dstN; factor = 0.0; bias = val; }
-                        else if (role === 'neumann') { bias = (k + 1) * val; }
-                        else if (role === 'outflow' || role === 'clamped') { /* edge copy */ }
-                        else if (role === 'symmetry') { srcN = mirrorN; factor = side!.factor ?? 1.0; }
-                        else if (role === 'absorbing') { factor = side!.factor ?? 0.0; bias = val; }
-                        else { srcN = mirrorN; factor = side!.factor ?? -1.0; bias = 2.0 * val; }
+                        const srcN = rule.kind === 'fixed' ? dstN : rule.kind === 'mirror' ? mirrorN : edgeN;
+                        const bias = rule.kind === 'neumann' ? (k + 1) * rule.bias : rule.bias;
 
                         tasks.push({
                             stage, srcChunk: i, dstChunk: i,
                             srcOffset: mF + planeOff(srcN), dstOffset: mF + planeOff(dstN),
                             countInner, strideInner, countOuter, strideOuter,
-                            factor, bias
+                            factor: rule.factor, bias
                         });
                     }
                 }

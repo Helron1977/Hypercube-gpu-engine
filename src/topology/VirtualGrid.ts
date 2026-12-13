@@ -1,5 +1,39 @@
-import { BoundaryRole, GridBoundaries, Dimension3D, HypercubeConfig, EngineDescriptor } from '../infrastructure/types';
+import { BoundaryRole, BoundarySide, GridBoundaries, Dimension3D, HypercubeConfig, EngineDescriptor } from '../infrastructure/types';
 import { DataContract } from '../infrastructure/DataContract';
+
+export type BoundaryKind = 'periodic' | 'fixed' | 'edge' | 'neumann' | 'mirror';
+
+export interface ResolvedBoundaryRule {
+    kind: BoundaryKind;
+    factor: number;
+    bias: number;
+    value: number;
+}
+
+/**
+ * Single source of truth for resolving a face/side boundary configuration.
+ * Shared by both GpuBoundarySynchronizer (ghosts > 0) and WgslInlineBoundaryBlock (ghosts === 0).
+ */
+export function resolveBoundarySide(bounds: GridBoundaries | Record<string, any> | undefined, faceName: string | undefined, side: string): BoundarySide {
+    const b = (bounds || {}) as Record<string, any>;
+    const fb = faceName ? b.faces?.[faceName] : undefined;
+    return fb?.[side] || fb?.all || b[side] || b.all || { role: 'wall' };
+}
+
+/**
+ * Pure mapping from declarative BoundarySide to affine mathematical rule (kind, factor, bias, value).
+ */
+export function resolveBoundaryRule(side: BoundarySide, component: number = 0): ResolvedBoundaryRule {
+    const role = side.role || 'wall';
+    const value = side.value === undefined ? 0 : (Array.isArray(side.value) ? (side.value[component] ?? side.value[0] ?? 0) : side.value);
+    if (role === 'periodic' || role === 'joint') return { kind: 'periodic', factor: 1.0, bias: 0.0, value: 0.0 };
+    if (role === 'dirichlet' || role === 'inflow' || role === 'moving_wall') return { kind: 'fixed', factor: 0.0, bias: value, value };
+    if (role === 'neumann') return { kind: 'neumann', factor: 1.0, bias: value, value };
+    if (role === 'outflow' || role === 'clamped') return { kind: 'edge', factor: 1.0, bias: 0.0, value: 0.0 };
+    if (role === 'absorbing') return { kind: 'edge', factor: side.factor ?? 0.0, bias: value, value };
+    if (role === 'symmetry') return { kind: 'mirror', factor: side.factor ?? 1.0, bias: 0.0, value: 0.0 };
+    return { kind: 'mirror', factor: side.factor ?? -1.0, bias: 2.0 * value, value };
+}
 
 export class ChunkId {
     public static readonly FIRST = 'chunk_0_0_0';

@@ -864,4 +864,63 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
         expect(Math.abs(results[0] - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-5);
         detEng.destroy();
     });
+
+    it('should execute batched 2-pass GPU-only workflow reduce directly into targetGlobal without CPU round-trip and do direct sharded writeFace/readFace with zero full HostMirror on real GPU', async () => {
+        const { DataContract, VirtualGrid, ParityManager, MasterBuffer, UniformRing, GpuDispatcher, GpuEngine } = await import('../../src/index');
+
+        const descriptor: any = {
+            name: 'S8GpuOnlyReduceE2E',
+            version: '8.0',
+            faces: [{ name: 'u', type: 'scalar', isSynchronized: false, isPingPong: true }],
+            globals: [{ name: 'total', type: 'f32', count: 1 }],
+            rules: [{ type: 'inc', entryPoint: 'main', source: '' }],
+            workflow: [
+                { type: 'compute', name: 'c1', kernel: 'inc' },
+                { type: 'reduce', name: 'sum_u', face: 'u', targetGlobal: 'total' }
+            ],
+            requirements: { ghostCells: 0, pingPong: true, is3D: false }
+        };
+        const config: any = {
+            dimensions: { nx: 16, ny: 16, nz: 1 },
+            chunks: { x: 1, y: 1, z: 1 },
+            boundaries: { all: { role: 'wall' } },
+            params: {},
+            engine: 'S8GpuOnlyReduceE2E'
+        };
+
+        const contract = new DataContract(descriptor);
+        const vGrid = new VirtualGrid(config, descriptor, contract);
+        const parity = new ParityManager(contract);
+        const buffer = new MasterBuffer(vGrid, parity, context);
+        const uniforms = new UniformRing(vGrid, buffer, parity, context.device);
+        const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
+        const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, context);
+
+        await eng.use({
+            inc: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+    write_u(id.x, id.y, read_u(id.x, id.y) + 1.0);
+}`
+        });
+
+        // Direct writeFace with zero full CPU mirror
+        await eng.writeFace('u', new Float32Array(256).fill(2.0));
+        expect(eng.buffer.hasHostMirror).toBe(false);
+
+        // Execute 3 batched ticks (all in 1 GPU CommandEncoder: 2 -> 3 -> 4 -> 5, final reduce sums 256 * 5 = 1280)
+        await eng.step(3);
+        expect(eng.buffer.hasHostMirror).toBe(false);
+
+        // Read targetGlobal 'total' directly from gpuGlobalBuffer on demand
+        const globalTotal = await eng.io.readGlobal('total');
+        expect(globalTotal[0]).toBeCloseTo(256 * 5.0, 2);
+
+        // Direct readFace with zero full CPU mirror
+        const faceOut = await eng.readFace('u');
+        expect(eng.buffer.hasHostMirror).toBe(false);
+        expect(faceOut[0]).toBe(5.0);
+
+        eng.destroy();
+    });
 });

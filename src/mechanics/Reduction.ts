@@ -5,10 +5,62 @@ import { PipelineCache } from '../compiler/PipelineCache';
 import { UniformRing } from '../binding/UniformRing';
 import { ChunkDispatchMetadata, PipelineMetadata, WorkgroupSize } from '../infrastructure/types';
 
+export interface ReduceChunkSlice {
+    byteOffset: number;
+    byteSize: number;
+    wgCount: number;
+    wgX: number;
+    wgY: number;
+    wgZ: number;
+}
+
+export interface CompiledGpuReducePass {
+    label: string;
+    pass1Pipeline: GPUComputePipeline;
+    perParity: GPUBindGroup[][];
+    slices: ReduceChunkSlice[];
+    finalizePipeline: GPUComputePipeline;
+    finalizeBindGroup: GPUBindGroup;
+    dispose: () => void;
+}
+
+const FINALIZE_REDUCE_WGSL = `
+struct SliceMeta {
+    fBase: u32,
+    wgCount: u32,
+};
+struct FinalizeUniforms {
+    globalBaseIdx: u32,
+    numResults: u32,
+    numChunks: u32,
+    _pad: u32,
+};
+@group(0) @binding(0) var<storage, read> partials: array<f32>;
+@group(0) @binding(1) var<storage, read> slices: array<SliceMeta>;
+@group(0) @binding(2) var<storage, read_write> globals: array<f32>;
+@group(0) @binding(3) var<uniform> u: FinalizeUniforms;
+
+@compute @workgroup_size(1)
+fn main() {
+    for (var r: u32 = 0u; r < u.numResults; r = r + 1u) {
+        var acc: f32 = 0.0;
+        for (var c: u32 = 0u; c < u.numChunks; c = c + 1u) {
+            let sl = slices[c];
+            for (var w: u32 = 0u; w < sl.wgCount; w = w + 1u) {
+                acc = acc + partials[sl.fBase + w * 4u + r];
+            }
+        }
+        globals[u.globalBaseIdx + r] = acc;
+    }
+}
+`;
+
 /**
  * Isolated GPU reduction pass with dedicated uniform buffer (never mutates UniformRing).
- * Supports lock-free bit-exact deterministic workgroup partial sums (workgroupReduceSlot + f64 CPU sum)
- * and f32 CAS reduction (workgroupReduceAdd / atomicAdd_reduction) for custom kernels.
+ * Supports:
+ * - 2-pass GPU-only deterministic reduction directly into gpuGlobalBuffer (zero CPU round-trip)
+ * - Deterministic workgroup partial sums + f64 CPU finalization for on-demand host readback
+ * - f32 CAS reduction (workgroupReduceAdd / atomicAdd_reduction) for custom kernels
  */
 export class Reduction {
     private forceResultsBuffer?: GPUBuffer;
@@ -17,7 +69,180 @@ export class Reduction {
     private partialsStaging?: GPUBuffer;
     private reductionUniformBuffer?: GPUBuffer;
     private reductionUniformStaging?: Uint32Array;
+    private finalizePipeline?: GPUComputePipeline;
+    private finalizeDevice?: GPUDevice;
+    private compiledDisposers: Set<() => void> = new Set();
     private bindGroupCache: WeakMap<GPUComputePipeline, Map<string, GPUBindGroup>> = new WeakMap();
+
+    public static recordGpuReduce(encoder: GPUCommandEncoder, compiled: CompiledGpuReducePass, paritySlot: number): void {
+        const p = ((paritySlot % compiled.perParity.length) + compiled.perParity.length) % compiled.perParity.length;
+        const pass1 = encoder.beginComputePass({ label: `reduce_pass1_${compiled.label}` });
+        pass1.setPipeline(compiled.pass1Pipeline);
+        const bgs = compiled.perParity[p];
+        for (let i = 0; i < bgs.length; i++) {
+            const s = compiled.slices[i];
+            pass1.setBindGroup(0, bgs[i]);
+            pass1.dispatchWorkgroups(s.wgX, s.wgY, s.wgZ);
+        }
+        pass1.end();
+
+        const pass2 = encoder.beginComputePass({ label: `reduce_pass2_${compiled.label}` });
+        pass2.setPipeline(compiled.finalizePipeline);
+        pass2.setBindGroup(0, compiled.finalizeBindGroup);
+        pass2.dispatchWorkgroups(1, 1, 1);
+        pass2.end();
+    }
+
+    public async prepareGpuReduce(
+        device: GPUDevice,
+        vGrid: IVirtualGrid,
+        buffer: MasterBuffer,
+        pipelineCache: PipelineCache,
+        uniforms: UniformRing,
+        source: string,
+        targetGlobalName: string,
+        workgroupSize?: WorkgroupSize
+    ): Promise<CompiledGpuReducePass> {
+        const gm = vGrid.dataContract.getGlobal(targetGlobalName);
+        if (!gm || !buffer.gpuGlobalBuffer) {
+            throw new Error(`[Reduction] Target global '${targetGlobalName}' not available in gpuGlobalBuffer.`);
+        }
+
+        const layout = uniforms.getLayout();
+        const faces = vGrid.dataContract.getFaceMappings();
+        const globals = vGrid.dataContract.getGlobalMappings();
+        const isMono = vGrid.chunks.length === 1;
+        const geometry = (buffer.layout && vGrid.dimensions) ? {
+            strideRow: buffer.layout.strideRow, sliceSize: buffer.layout.sliceSize, strideFace: buffer.layout.strideFace,
+            ghosts: vGrid.dataContract.ghostCells,
+            nx: isMono ? vGrid.dimensions.nx : undefined, ny: isMono ? vGrid.dimensions.ny : undefined, nz: isMono ? (vGrid.dimensions.nz || 1) : undefined,
+            isMonoChunk: isMono, boundaries: vGrid.config?.boundaries || {}
+        } : undefined;
+
+        const meta = await pipelineCache.getPipeline(device, `Reduce_${targetGlobalName}`, source, faces, layout, globals, [], workgroupSize, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
+
+        if (!this.finalizePipeline || this.finalizeDevice !== device) {
+            const mod = device.createShaderModule({ label: 'reduction_finalize_wgsl', code: FINALIZE_REDUCE_WGSL });
+            this.finalizePipeline = device.createComputePipeline({
+                label: 'reduction_finalize_pipeline',
+                layout: 'auto',
+                compute: { module: mod, entryPoint: 'main' }
+            });
+            this.finalizeDevice = device;
+        }
+
+        const period = Math.max(1, uniforms.getParityPeriod());
+        const stride = uniforms.getBytesPerChunkAligned();
+        const dispatchMeta = uniforms.getMetadata();
+        const numChunks = Math.max(dispatchMeta.length, 1);
+        const frameBytes = numChunks * stride;
+        const totalUniformBytes = period * frameBytes;
+
+        const ownedUniformBuf = device.createBuffer({
+            size: totalUniformBytes,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            label: `reduce_gpu_uniforms_${targetGlobalName}`
+        });
+        const staging = new Uint32Array(totalUniformBytes / 4);
+        const frameWords = frameBytes / 4;
+        for (let p = 0; p < period; p++) {
+            uniforms.writeStandaloneFrame(staging.subarray(p * frameWords, (p + 1) * frameWords), p, faces, { p7: 1.0 });
+        }
+        device.queue.writeBuffer(ownedUniformBuf, 0, staging);
+
+        const wg = workgroupSize || { x: 16, y: 16, z: 1 };
+        const align = device.limits?.minStorageBufferOffsetAlignment || 256;
+        const slices: ReduceChunkSlice[] = [];
+        let cursor = 0;
+        for (const m of dispatchMeta) {
+            const d = m.vChunk.localDimensions;
+            const wgX = Math.ceil(d.nx / wg.x), wgY = Math.ceil(d.ny / wg.y), wgZ = Math.ceil((d.nz || 1) / wg.z);
+            const wgCount = wgX * wgY * wgZ;
+            const byteSize = Math.ceil((wgCount * 16) / align) * align;
+            slices.push({ byteOffset: cursor, byteSize, wgCount, wgX, wgY, wgZ });
+            cursor += byteSize;
+        }
+        const totalPartialBytes = Math.max(cursor, 256);
+        const ownedPartialsBuf = device.createBuffer({
+            size: totalPartialBytes,
+            usage: GPUBufferUsage.STORAGE,
+            label: `reduce_gpu_partials_${targetGlobalName}`
+        });
+
+        const sliceMetaData = new Uint32Array(Math.max(slices.length * 2, 4));
+        for (let i = 0; i < slices.length; i++) {
+            sliceMetaData[i * 2] = slices[i].byteOffset / 4;
+            sliceMetaData[i * 2 + 1] = slices[i].wgCount;
+        }
+        const ownedSlicesBuf = device.createBuffer({
+            size: sliceMetaData.byteLength,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            label: `reduce_gpu_slices_${targetGlobalName}`
+        });
+        device.queue.writeBuffer(ownedSlicesBuf, 0, sliceMetaData);
+
+        const count = Math.min(gm.count, 4);
+        const finUniformData = new Uint32Array([gm.byteOffset / 4, count, slices.length, 0]);
+        const ownedFinUniformBuf = device.createBuffer({
+            size: 16,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            label: `reduce_gpu_fin_u_${targetGlobalName}`
+        });
+        device.queue.writeBuffer(ownedFinUniformBuf, 0, finUniformData);
+
+        const globalSize = Math.max(vGrid.dataContract.calculateGlobalBytes(), 16);
+        const perParity: GPUBindGroup[][] = [];
+        for (let p = 0; p < period; p++) {
+            const bgs: GPUBindGroup[] = [];
+            for (let i = 0; i < dispatchMeta.length; i++) {
+                const m = dispatchMeta[i];
+                const s = slices[i];
+                const chunkSlice = buffer.getChunkBuffer(m.globalIdx);
+                const entries: GPUBindGroupEntry[] = [
+                    { binding: 0, resource: { buffer: chunkSlice.buffer, offset: chunkSlice.offset, size: chunkSlice.size } },
+                    { binding: 4, resource: { buffer: ownedUniformBuf, offset: p * frameBytes + i * stride, size: stride } },
+                    { binding: 1, resource: { buffer: ownedPartialsBuf, offset: s.byteOffset, size: s.byteSize } }
+                ];
+                if (meta.usesGlobals) {
+                    entries.push({ binding: 3, resource: { buffer: buffer.gpuGlobalBuffer, offset: 0, size: globalSize } });
+                }
+                bgs.push(device.createBindGroup({ layout: meta.pipeline.getBindGroupLayout(0), entries }));
+            }
+            perParity.push(bgs);
+        }
+
+        const finalizeBindGroup = device.createBindGroup({
+            layout: this.finalizePipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: ownedPartialsBuf, offset: 0, size: totalPartialBytes } },
+                { binding: 1, resource: { buffer: ownedSlicesBuf, offset: 0, size: sliceMetaData.byteLength } },
+                { binding: 2, resource: { buffer: buffer.gpuGlobalBuffer, offset: 0, size: globalSize } },
+                { binding: 3, resource: { buffer: ownedFinUniformBuf, offset: 0, size: 16 } }
+            ]
+        });
+
+        let disposed = false;
+        const dispose = () => {
+            if (disposed) return;
+            disposed = true;
+            ownedUniformBuf.destroy();
+            ownedPartialsBuf.destroy();
+            ownedSlicesBuf.destroy();
+            ownedFinUniformBuf.destroy();
+            this.compiledDisposers.delete(dispose);
+        };
+        this.compiledDisposers.add(dispose);
+
+        return {
+            label: targetGlobalName,
+            pass1Pipeline: meta.pipeline,
+            perParity,
+            slices,
+            finalizePipeline: this.finalizePipeline,
+            finalizeBindGroup,
+            dispose
+        };
+    }
 
     public async reduce(
         device: GPUDevice,
@@ -169,6 +394,8 @@ export class Reduction {
     }
 
     public destroy(): void {
+        for (const dispose of Array.from(this.compiledDisposers)) dispose();
+        this.compiledDisposers.clear();
         this.forceResultsBuffer?.destroy();
         this.forceResultsStaging?.destroy();
         this.partialsBuffer?.destroy();
@@ -180,6 +407,8 @@ export class Reduction {
         this.partialsStaging = undefined;
         this.reductionUniformBuffer = undefined;
         this.reductionUniformStaging = undefined;
+        this.finalizePipeline = undefined;
+        this.finalizeDevice = undefined;
         this.bindGroupCache = new WeakMap();
     }
 }

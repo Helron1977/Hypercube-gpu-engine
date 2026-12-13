@@ -92,7 +92,7 @@ describe('Lot S6 — Critical Bugfixes (Reduction Isolation, Hot-Reload, targetG
         engine.destroy();
     });
 
-    it('3. Bug 3: workflow reduce step must write its result into targetGlobal (gpuGlobalBuffer + rawGlobalBuffer + lastReductionResults)', async () => {
+    it('3. Bug 3: workflow reduce step must write targetGlobal (2-pass GPU-only for deterministic reduce, CPU fallback for custom CAS)', async () => {
         const context = new HypercubeGPUContext();
         await context.initialize();
 
@@ -124,13 +124,24 @@ describe('Lot S6 — Critical Bugfixes (Reduction Isolation, Hot-Reload, targetG
         const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
         const engine = new GpuEngine(vGrid, buffer, dispatcher, parity, context);
 
+        // (a) Default deterministic workflow reduce runs 2-pass GPU-only directly into gpuGlobalBuffer
+        const prepGpuReduceSpy = vi.spyOn(dispatcher, 'prepareGpuReduce');
+        const reduceCpuSpy = vi.spyOn(dispatcher, 'reduce').mockResolvedValue([42.5]);
         await engine.use({ step: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1) fn main() {}` });
-        vi.spyOn(dispatcher, 'reduce').mockResolvedValue([42.5]);
+        await engine.step(1);
+        expect(prepGpuReduceSpy).toHaveBeenCalledTimes(1);
+        expect(reduceCpuSpy).toHaveBeenCalledTimes(0);
+
+        // (b) Custom non-deterministic CAS reduce falls back to CPU readback and updates rawGlobalBuffer + gpuGlobalBuffer
         const writeSpy = vi.spyOn(context.device.queue, 'writeBuffer');
         writeSpy.mockClear();
-
+        await engine.use({
+            step: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1) fn main() {}`,
+            sum_u: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1) fn main(@builtin(global_invocation_id) id: vec3<u32>) { atomicAdd_reduction(0u, read_u(id.x, id.y), 1.0); }`
+        });
         await engine.step(1);
 
+        expect(reduceCpuSpy).toHaveBeenCalledTimes(1);
         expect(engine.graph.lastReductionResults.get('total')).toEqual([42.5]);
         expect(new Float32Array(buffer.rawGlobalBuffer)[0]).toBeCloseTo(42.5, 5);
         expect(writeSpy).toHaveBeenCalledWith(buffer.gpuGlobalBuffer, 0, expect.any(Float32Array));

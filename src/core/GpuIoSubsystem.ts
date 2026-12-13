@@ -32,14 +32,8 @@ export class GpuIoSubsystem {
 
     public async readFace(faceName: string, parity?: number, component: number = 0): Promise<Float32Array> {
         this.validateFace(faceName);
-        if (this.vGrid.chunks.length > 1) return this.readGlobalFace(faceName, parity, component);
-
         const slot = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).slotRead;
-        await this.buffer.syncFacesToHost([faceName]);
-        const chunk = this.main;
-        const full = this.buffer.getFaceData(chunk.id, faceName, slot, component);
-        const { nx, ny, nz } = this.vGrid.dimensions;
-        return full.length <= nx * ny * (nz || 1) ? full : this.readInnerFace(chunk.id, faceName, slot, component);
+        return this.buffer.readFaceDirect(faceName, slot, component);
     }
 
     public readInnerFace(chunkId: string, faceName: string, parity?: number, component: number = 0): Float32Array {
@@ -76,8 +70,43 @@ export class GpuIoSubsystem {
     }
 
     public async writeFace(faceName: string, data: Float32Array | number[], parity?: number, fillAllSlots: boolean = true, component: number = 0): Promise<void> {
-        this.writeGlobalFace(faceName, data, parity, fillAllSlots, component);
-        this.syncToDevice();
+        this.validateFace(faceName);
+        const mapping = this.vGrid.dataContract.getFace(faceName)!;
+        const { nx: gNx, ny: gNy, nz: gNz } = this.vGrid.dimensions;
+        const expected = gNx * gNy * (gNz || 1);
+        if (data.length !== expected) throw new Error(`[GpuIo] writeFace: Global data length mismatch. Expected ${expected}, got ${data.length}`);
+
+        const startSlot = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).slotWrite;
+        const slotCount = fillAllSlots ? mapping.numSlots : 1;
+        const padded = new Float32Array(this.buffer.strideFace);
+        const singleChunk = this.vGrid.chunks.length === 1;
+
+        for (let c = 0; c < this.vGrid.chunks.length; c++) {
+            const chunk = this.vGrid.chunks[c];
+            let local: Float32Array | number[];
+            if (singleChunk) {
+                local = data;
+            } else {
+                const { nx: lNx, ny: lNy, nz: lNz } = chunk.localDimensions;
+                const realLNz = lNz || 1;
+                const slice = new Float32Array(lNx * lNy * realLNz);
+                const { x: x0, y: y0, z: z0 } = this.vGrid.getChunkOrigin(chunk);
+                for (let z = 0; z < realLNz; z++) {
+                    for (let y = 0; y < lNy; y++) {
+                        const gStart = (z + z0) * gNy * gNx + (y + y0) * gNx + x0;
+                        const lStart = z * lNy * lNx + y * lNx;
+                        for (let x = 0; x < lNx; x++) slice[lStart + x] = data[gStart + x];
+                    }
+                }
+                local = slice;
+            }
+            padded.fill(0);
+            LogicalPartitionMapper.injectInner(local, padded, this.buffer.layout.getMappingContext(chunk.id), false);
+            for (let s = 0; s < slotCount; s++) {
+                this.buffer.writeFaceSlice(c, faceName, fillAllSlots ? s : startSlot, component, padded);
+            }
+        }
+        this.dispatcher.ghostsDirty = true;
     }
 
     public writeGlobalFace(faceName: string, data: Float32Array | number[], parity?: number, fillAllSlots: boolean = false, component: number = 0): void {
@@ -103,25 +132,7 @@ export class GpuIoSubsystem {
     }
 
     public async readGlobalFace(faceName: string, parity?: number, component: number = 0): Promise<Float32Array> {
-        this.validateFace(faceName);
-        const { nx: gNx, ny: gNy, nz: gNz } = this.vGrid.dimensions;
-        await this.buffer.syncFacesToHost([faceName]);
-        const global = new Float32Array(gNx * gNy * (gNz || 1));
-
-        for (const chunk of this.vGrid.chunks) {
-            const { nx: lNx, ny: lNy, nz: lNz } = chunk.localDimensions;
-            const realLNz = lNz || 1;
-            const local = this.readInnerFace(chunk.id, faceName, parity, component);
-            const { x: x0, y: y0, z: z0 } = this.vGrid.getChunkOrigin(chunk);
-            for (let z = 0; z < realLNz; z++) {
-                for (let y = 0; y < lNy; y++) {
-                    const gStart = (z + z0) * gNy * gNx + (y + y0) * gNx + x0;
-                    const lStart = z * lNy * lNx + y * lNx;
-                    for (let x = 0; x < lNx; x++) global[gStart + x] = local[lStart + x];
-                }
-            }
-        }
-        return global;
+        return this.readFace(faceName, parity, component);
     }
 
     public async readGlobal(name: string): Promise<Float32Array | Int32Array> {

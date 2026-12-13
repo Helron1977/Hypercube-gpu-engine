@@ -3,7 +3,7 @@ import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { HypercubeParams, IGpuContext, PipelineMetadata, WorkgroupSize } from '../infrastructure/types';
 import { UniformRing } from '../binding/UniformRing';
-import { Reduction } from '../mechanics/Reduction';
+import { Reduction, CompiledGpuReducePass } from '../mechanics/Reduction';
 import { PipelineCache } from '../compiler/PipelineCache';
 import { CompileGeometrySpec } from '../infrastructure/wgsl/WgslBlocks';
 import { GpuBoundarySynchronizer } from '../topology/GpuBoundarySynchronizer';
@@ -91,6 +91,13 @@ export class GpuDispatcher {
         return this.reductionPass.reduce(
             this.device, this.vGrid, this.buffer, this.parityManager,
             this.pipelineCache, this.uniforms, source, results, this.workgroupSize
+        );
+    }
+
+    public async prepareGpuReduce(source: string, targetGlobalName: string): Promise<CompiledGpuReducePass> {
+        return this.reductionPass.prepareGpuReduce(
+            this.device, this.vGrid, this.buffer,
+            this.pipelineCache, this.uniforms, source, targetGlobalName, this.workgroupSize
         );
     }
 

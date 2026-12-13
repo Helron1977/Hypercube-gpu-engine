@@ -56,11 +56,21 @@ const mockDevice = {
         label: desc.label || 'mock-texture'
     }),
     queue: { 
-        writeBuffer: (buffer: any, offset: number, data: any) => {
+        writeBuffer: (buffer: any, offset: number, data: any, dataOffset?: number, size?: number) => {
             const storage = bufferStore.get(buffer);
             if (storage) {
-                const input = (data instanceof Uint8Array || data instanceof ArrayBuffer) ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-                storage.set(input, offset);
+                let bytes: Uint8Array;
+                if (data instanceof ArrayBuffer) {
+                    const start = dataOffset || 0;
+                    const len = size !== undefined ? size : (data.byteLength - start);
+                    bytes = new Uint8Array(data, start, len);
+                } else {
+                    const bpe = data.BYTES_PER_ELEMENT || 1;
+                    const start = (dataOffset || 0) * bpe;
+                    const len = size !== undefined ? size * bpe : (data.byteLength - start);
+                    bytes = new Uint8Array(data.buffer, data.byteOffset + start, len);
+                }
+                storage.set(bytes, offset);
             }
         },
         submit: vi.fn(),
