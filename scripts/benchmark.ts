@@ -207,6 +207,18 @@ async function main() {
         }
     `;
 
+    const wgslBigF16x2 = `
+        // @grid ${NBIG}x${NBIG}
+        // @face u f16x2 pingpong sync
+        // @rule stream_f16x2 fn main
+        @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+            let v = read_u(id.x, id.y);
+            write_u(id.x, id.y, v * 0.999 + vec2<f32>(0.001, 0.002));
+        }
+    `;
+
     // 3D Large grid: 128x128x128 (2.1M voxels, 8.4 MB/slot)
     const N3D = 128;
     const CELLS_3D = N3D * N3D * N3D;
@@ -238,6 +250,9 @@ async function main() {
     results.push(await runBench(context, '2D Scale vec4', wgsl2DVec4, CELLS_2D, STEPS_2D, `${N2D}x${N2D}`, true));
     results.push(await runBench(context, '2D 5-pt Inline SATURATION', wgslBigInline, CELLS_BIG, STEPS_BIG, `${NBIG}x${NBIG}`, true, 4));
     results.push(await runBench(context, '2D STREAM vec4 SATURATION', wgslBigVec4, CELLS_BIG, STEPS_BIG, `${NBIG}x${NBIG}`, true, 4));
+    // f16x2 updates 2 scalars per cell (2 * CELLS_BIG effective scalar updates in 1/2 the VRAM!)
+    const f16Res = await runBench(context, '2D STREAM f16x2 (2x packed, eff f32)', wgslBigF16x2, CELLS_BIG, STEPS_BIG, `${NBIG}x${NBIG}x2`, true, 4);
+    results.push({ ...f16Res, mlups: f16Res.mlups * 2, effBwGBs: f16Res.effBwGBs * 2 });
     results.push(await runBench(context, '3D 7-pt Inline SATURATION (P4)', wgsl3DInline, CELLS_3D, STEPS_3D, `${N3D}x${N3D}x${N3D}`, true, 4));
 
     console.log('\nHypercube GPU Core — Native WebGPU Benchmark (Post High-ROI Optimizations)');

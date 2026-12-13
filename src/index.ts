@@ -6,6 +6,7 @@ export * from './core/GpuRenderer.js';
 export * from './core/GpuSeeder.js';
 export * from './core/GpuIoSubsystem.js';
 export * from './core/GpuParamSubsystem.js';
+export * from './core/ComputeGraph.js';
 export * from './core/WorkflowManager.js';
 export * from './core/ShapeSubsystem.js';
 export * from './core/SimulationModel.js';

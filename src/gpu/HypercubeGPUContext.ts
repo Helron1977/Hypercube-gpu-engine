@@ -43,6 +43,19 @@ export class HypercubeGPUContext implements IGpuContext {
 
     constructor() {}
 
+    /**
+     * Wraps an externally created WebGPU GPUDevice (browser, worker, or Node Dawn)
+     * with zero environment-specific bootstrapping.
+     */
+    public static fromDevice(device: GPUDevice, adapter?: GPUAdapter): HypercubeGPUContext {
+        const ctx = new HypercubeGPUContext();
+        ctx._device = device;
+        ctx._adapter = adapter || null;
+        ctx._isMock = false;
+        ctx._isNative = false;
+        return ctx;
+    }
+
     public get isMock(): boolean {
         return this._isMock;
     }
@@ -163,8 +176,9 @@ export class HypercubeGPUContext implements IGpuContext {
     }
 
     private async initNativeNode() {
-        // Use dynamic import to prevent Vite from crashing in browser environments
-        const { createRequire } = await import('node:module');
+        // Runtime-computed specifier with @vite-ignore keeps Vite browser bundles 100% free of node:module
+        const nodeModSpec = ['node', 'module'].join(':');
+        const { createRequire } = await import(/* @vite-ignore */ nodeModSpec);
         const require = createRequire(import.meta.url);
 
         let webgpu: any;

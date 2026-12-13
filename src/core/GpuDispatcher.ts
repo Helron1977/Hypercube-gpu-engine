@@ -37,7 +37,7 @@ export class GpuDispatcher {
 
     private pipelineRegistry: Map<string, PipelineMetadata> = new Map();
     private workgroupSize: WorkgroupSize = { x: 8, y: 8, z: 1 };
-    private needsGlobalClear: boolean = false;
+    public needsGlobalClear: boolean = false;
     public ghostsDirty: boolean = true;
 
     constructor(
