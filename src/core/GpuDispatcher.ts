@@ -77,7 +77,8 @@ export class GpuDispatcher {
         kernels: Record<string, string>,
         overrides?: HypercubeParams,
         encoder?: GPUCommandEncoder,
-        ruleIndex?: number
+        ruleIndex?: number,
+        paritySlot: number = 0
     ): Promise<GPUCommandEncoder> {
         const commandEncoder = encoder || this.device.createCommandEncoder({ label: 'dispatch_encoder' });
         if (this.vGrid.chunks.length === 0) return commandEncoder;
@@ -85,15 +86,36 @@ export class GpuDispatcher {
         const rules = await this.prepareEnvironment(t, kernels, overrides, !!encoder);
 
         this.handleGlobalBufferClear(commandEncoder);
-        await this.executeComputeChain(commandEncoder, rules, ruleIndex);
+        await this.executeComputeChain(commandEncoder, rules, ruleIndex, paritySlot);
 
         const hasGhosts = (this.dataContract.requirements.ghosts || 0) > 0;
         if (!encoder && this.vGrid.chunks.length > 1 && hasGhosts) {
-            this.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write');
+            this.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write', commandEncoder);
         }
 
         if (!encoder) this.device.queue.submit([commandEncoder.finish()]);
         return commandEncoder;
+    }
+
+    public getParityPeriod(): number {
+        return typeof this.mapper.getParityPeriod === 'function' ? this.mapper.getParityPeriod() : 1;
+    }
+
+    /**
+     * Primes pipelines and synchronizes the full multi-parity uniform ring once
+     * so N ticks can be recorded into a single CommandEncoder.
+     */
+    public async prepareBatchEnvironment(t: number, kernels: Record<string, string>, overrides?: HypercubeParams): Promise<PipelineMetadata[]> {
+        const faceMappings = this.dataContract.getFaceMappings();
+        const contractRules = this.dataContract.rules;
+
+        if (typeof this.mapper.syncParityRing === 'function') {
+            this.mapper.syncParityRing(t, contractRules, faceMappings, overrides);
+        } else {
+            this.mapper.sync(t, contractRules, faceMappings, overrides);
+        }
+
+        return this.prepareEnvironment(t, kernels, overrides, true);
     }
 
     public async reduce(name: string, source: string, results: number = 1, scale: number = 1e9): Promise<number[]> {
@@ -189,14 +211,14 @@ export class GpuDispatcher {
         }
     }
 
-    private async executeComputeChain(encoder: GPUCommandEncoder, _activeRules: PipelineMetadata[], ruleIndexOverride?: number): Promise<void> {
+    private async executeComputeChain(encoder: GPUCommandEncoder, _activeRules: PipelineMetadata[], ruleIndexOverride?: number, paritySlot: number = 0): Promise<void> {
         if (ruleIndexOverride !== undefined) {
             const targetRuleDef = this.dataContract.rules[ruleIndexOverride];
             if (!targetRuleDef) return;
 
             const pipeline = this.pipelineRegistry.get(targetRuleDef.type);
             if (pipeline) {
-                this.recordPassExecution(encoder, pipeline, ruleIndexOverride);
+                this.recordPassExecution(encoder, pipeline, ruleIndexOverride, paritySlot);
             }
         } else {
             const contractRules = this.dataContract.rules;
@@ -204,19 +226,19 @@ export class GpuDispatcher {
                 const ruleDef = contractRules[i];
                 const pipeline = this.pipelineRegistry.get(ruleDef.type);
                 if (pipeline) {
-                    this.recordPassExecution(encoder, pipeline, i);
+                    this.recordPassExecution(encoder, pipeline, i, paritySlot);
                 }
             }
         }
     }
 
-    private recordPassExecution(encoder: GPUCommandEncoder, pipeline: PipelineMetadata, ruleIndex: number): void {
+    private recordPassExecution(encoder: GPUCommandEncoder, pipeline: PipelineMetadata, ruleIndex: number, paritySlot: number = 0): void {
         const label = `pass_${pipeline.pipeline.label || 'unnamed'}`;
         const pass = encoder.beginComputePass({ label });
         pass.setPipeline(pipeline.pipeline);
 
         for (const vChunk of this.vGrid.chunks) {
-            const bindGroup = this.mapper.resolve(vChunk, ruleIndex);
+            const bindGroup = this.mapper.resolve(vChunk, ruleIndex, paritySlot);
             pass.setBindGroup(0, bindGroup);
 
             const dim = vChunk.localDimensions;
@@ -274,6 +296,10 @@ export class GpuDispatcher {
 
     public invalidateActiveMetadata(): void {
         this.mapper.invalidate();
+    }
+
+    public setColorLut(rgba256: Uint8Array): void {
+        this.renderer.setColorLut(rgba256);
     }
 
     public async rasterize(faceName: string, encoder?: GPUCommandEncoder): Promise<void> {

@@ -20,6 +20,7 @@ struct Uniforms {
 @group(0) @binding(0) var<storage, read> data: array<f32>;
 @group(0) @binding(1) var out: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> u: Uniforms;
+@group(0) @binding(3) var<storage, read> lut: array<vec4f, 256>;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -36,7 +37,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let val = data[idx];
 
     var color = vec4f(0.0, 0.0, 0.0, 1.0);
-    if (u.colormapType == 1u) {
+    if (u.colormapType == 4u) {
+        // Custom 256-entry 1D RGBA LUT
+        let lutIdx = u32(clamp(val, 0.0, 1.0) * 255.0);
+        color = lut[lutIdx];
+    } else if (u.colormapType == 1u) {
         // Heatmap palette
         color = vec4f(clamp(val * 2.0, 0.0, 1.0), clamp(val * 2.0 - 0.5, 0.0, 1.0), clamp(val * 2.0 - 1.2, 0.0, 1.0), 1.0);
     } else if (u.colormapType == 2u) {
@@ -94,11 +99,17 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
 /**
  * GpuRenderer
  * Zero-copy GPU-to-Canvas rasterizer and fullscreen blit presenter.
- * Caches swapchain configuration and bind groups to eliminate per-frame allocations.
+ * Reuses a pre-allocated uniform TypedArray (zero per-frame GC), caches bind groups
+ * and canvas configuration, and supports custom 256-entry 1D RGBA LUT colormaps.
  */
 export class GpuRenderer {
     private rasterPipeline: GPUComputePipeline | null = null;
     private rasterUniformBuffer: GPUBuffer | null = null;
+    private readonly rasterUniformData = new Uint32Array(12);
+    private lutBuffer: GPUBuffer | null = null;
+    private readonly lutFloatData = new Float32Array(256 * 4);
+    private hasCustomLut: boolean = false;
+
     private rasterBindGroup: GPUBindGroup | null = null;
     private rasterCachedBuffer: GPUBuffer | null = null;
     private rasterCachedTexture: GPUTexture | null = null;
@@ -116,6 +127,32 @@ export class GpuRenderer {
         private readonly parityManager: ParityManager,
         private readonly debug: boolean = false
     ) {}
+
+    /**
+     * Uploads a custom 256-entry RGBA (1024 bytes, 0..255) 1D lookup table for field visualization.
+     */
+    public setColorLut(rgba256: Uint8Array): void {
+        if (rgba256.length !== 256 * 4) {
+            throw new Error(`[GpuRenderer] setColorLut expects 1024 bytes (256 RGBA entries), got ${rgba256.length}.`);
+        }
+
+        this.ensureLutBuffer();
+        for (let i = 0; i < 1024; i++) {
+            this.lutFloatData[i] = rgba256[i] / 255.0;
+        }
+        this.device.queue.writeBuffer(this.lutBuffer!, 0, this.lutFloatData);
+        this.hasCustomLut = true;
+    }
+
+    private ensureLutBuffer(): void {
+        if (!this.lutBuffer) {
+            this.lutBuffer = this.device.createBuffer({
+                size: 256 * 4 * 4, // 256 * vec4<f32> = 4096 bytes
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                label: 'raster_lut_buffer'
+            });
+        }
+    }
 
     public async rasterize(faceName: string, encoder?: GPUCommandEncoder): Promise<void> {
         const faces = this.vGrid.dataContract.getFaceMappings();
@@ -141,31 +178,49 @@ export class GpuRenderer {
             });
         }
 
+        this.ensureLutBuffer();
+
         const dims = this.vGrid.config.dimensions;
         const chunks = this.vGrid.config.chunks;
         const faceIndices = this.parityManager.getFaceIndices(faceName);
         const faceOffset = this.buffer.getFaceOffset(0, faceIdx, faceIndices.slotRead);
         const strideChunk = this.buffer.layout.strideChunkStandard;
 
-        const cm = (this.vGrid.dataContract.colormap || 'default').toLowerCase();
-        const colormapType = (cm === 'heatmap' || cm === 'inferno') ? 1
-            : (cm === 'binary' || cm === 'threshold' || cm === 'highcontrast') ? 2
-            : (cm === 'grayscale' || cm === 'mono') ? 3
-            : 0;
-
-        const chunkNx = Math.floor(dims.nx / (chunks?.x || 1));
-        const chunkNy = Math.floor(dims.ny / (chunks?.y || 1));
-
-        if (this.debug) {
-            console.log(`[GpuRenderer] Rasterizing ${faceName}: Offset=${faceOffset}, Palette=${cm} (${colormapType}), Chunks=${chunks?.x}x${chunks?.y}`);
+        let colormapType: number;
+        if (this.hasCustomLut) {
+            colormapType = 4;
+        } else {
+            const cm = (this.vGrid.dataContract.colormap || 'default').toLowerCase();
+            colormapType = (cm === 'heatmap' || cm === 'inferno') ? 1
+                : (cm === 'binary' || cm === 'threshold' || cm === 'highcontrast') ? 2
+                : (cm === 'grayscale' || cm === 'mono') ? 3
+                : 0;
         }
 
-        this.device.queue.writeBuffer(this.rasterUniformBuffer, 0, new Uint32Array([
-            chunkNx, chunkNy, chunks?.x || 1, chunks?.y || 1,
-            this.vGrid.dataContract.requirements.ghosts || 0,
-            this.buffer.layout.strideRow,
-            faceOffset, colormapType, strideChunk, 0, 0, 0
-        ]));
+        const chunksX = chunks?.x || 1;
+        const chunksY = chunks?.y || 1;
+        const chunkNx = Math.floor(dims.nx / chunksX);
+        const chunkNy = Math.floor(dims.ny / chunksY);
+
+        if (this.debug) {
+            console.log(`[GpuRenderer] Rasterizing ${faceName}: Offset=${faceOffset}, Palette=${colormapType}, Chunks=${chunksX}x${chunksY}`);
+        }
+
+        const u = this.rasterUniformData;
+        u[0] = chunkNx;
+        u[1] = chunkNy;
+        u[2] = chunksX;
+        u[3] = chunksY;
+        u[4] = this.vGrid.dataContract.requirements.ghosts || 0;
+        u[5] = this.buffer.layout.strideRow;
+        u[6] = faceOffset;
+        u[7] = colormapType;
+        u[8] = strideChunk;
+        u[9] = 0;
+        u[10] = 0;
+        u[11] = 0;
+
+        this.device.queue.writeBuffer(this.rasterUniformBuffer, 0, u);
 
         const outputTexture = this.buffer.gpuOutputTexture;
         if (!this.rasterBindGroup || this.rasterCachedBuffer !== this.buffer.gpuBuffer || this.rasterCachedTexture !== outputTexture) {
@@ -181,7 +236,8 @@ export class GpuRenderer {
                         }
                     },
                     { binding: 1, resource: outputTexture.createView() },
-                    { binding: 2, resource: { buffer: this.rasterUniformBuffer, offset: 0, size: 64 } }
+                    { binding: 2, resource: { buffer: this.rasterUniformBuffer, offset: 0, size: 64 } },
+                    { binding: 3, resource: { buffer: this.lutBuffer!, offset: 0, size: 256 * 4 * 4 } }
                 ]
             });
             this.rasterCachedBuffer = this.buffer.gpuBuffer;
@@ -269,6 +325,9 @@ export class GpuRenderer {
     public destroy(): void {
         this.rasterUniformBuffer?.destroy();
         this.rasterUniformBuffer = null;
+        this.lutBuffer?.destroy();
+        this.lutBuffer = null;
+        this.hasCustomLut = false;
         this.rasterPipeline = null;
         this.rasterBindGroup = null;
         this.rasterCachedBuffer = null;

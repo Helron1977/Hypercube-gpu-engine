@@ -3,11 +3,11 @@ import { IVirtualGrid } from '../topology/GridAbstractions';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { GpuDispatcher } from './GpuDispatcher';
-import { WorkflowStep, ComputeStep, SyncStep, ReduceStep, HypercubeParams } from '../infrastructure/types';
+import { ComputeStep, SyncStep, ReduceStep, HypercubeParams } from '../infrastructure/types';
 
 /**
- * CORE: WorkflowManager [V8.5]
- * Orchestrates the execution of heterogeneous simulation steps.
+ * CORE: WorkflowManager
+ * Orchestrates single-tick execution and single-CommandEncoder multi-tick batching.
  */
 export class WorkflowManager {
     constructor(
@@ -19,49 +19,92 @@ export class WorkflowManager {
     ) {}
 
     /**
-     * Executes the entire workflow for a given simulation tick.
+     * Executes N simulation ticks.
+     * When safe (no blocking reduce step and kernels do not depend on uniforms.t / uniforms.tick),
+     * records all N ticks (compute + halo sync) into a SINGLE CommandEncoder and submits ONCE.
+     */
+    public async executeBatch(count: number, kernels: Record<string, string>, overrides?: HypercubeParams): Promise<void> {
+        if (count <= 0) return;
+
+        if (!this.canBatch(kernels)) {
+            for (let i = 0; i < count; i++) {
+                const tick = this.parityManager.currentTick;
+                await this.executeTick(tick, kernels, overrides);
+                this.parityManager.increment();
+            }
+            return;
+        }
+
+        const workflow = this.vGrid.dataContract.workflow;
+        const parityPeriod = this.dispatcher.getParityPeriod();
+
+        await this.dispatcher.prepareBatchEnvironment(this.parityManager.currentTick, kernels, overrides);
+
+        const encoder = this.context.device.createCommandEncoder({ label: `workflow_batch_${count}` });
+        const hasGhosts = (this.vGrid.dataContract.requirements.ghosts || 0) > 0;
+
+        for (let i = 0; i < count; i++) {
+            const tick = this.parityManager.currentTick;
+            const paritySlot = tick % parityPeriod;
+
+            if (!workflow || workflow.length === 0) {
+                await this.dispatcher.dispatch(tick, kernels, overrides, encoder, undefined, paritySlot);
+                if (this.vGrid.chunks.length > 1 && hasGhosts) {
+                    this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write', encoder);
+                }
+            } else {
+                for (const step of workflow) {
+                    if (step.active === false) continue;
+                    if (step.frequency && tick % step.frequency !== 0) continue;
+
+                    if (step.type === 'compute') {
+                        await this.handleComputeStep(step as ComputeStep, kernels, encoder, tick, overrides, paritySlot);
+                    } else if (step.type === 'sync') {
+                        this.handleSyncStep(step as SyncStep, encoder);
+                    }
+                }
+            }
+
+            this.parityManager.increment();
+        }
+
+        this.context.device.queue.submit([encoder.finish()]);
+    }
+
+    /**
+     * Executes a single simulation tick (used directly or as fallback when batching is disabled).
      */
     public async executeTick(t: number, kernels: Record<string, string>, overrides?: HypercubeParams): Promise<void> {
         const workflow = this.vGrid.dataContract.workflow;
-        
-        // V9 SOVEREIGN SYNC: Synchronize uniforms once for all rules in the contract
-        // This prevents the "last-rule-overwrites-all" bug when using multiple compute steps in one encoder.
+
         await this.dispatcher.prepareEnvironment(t, kernels, overrides, false);
 
-        // If no workflow defined, fall back to legacy compute-all-rules behavior
         if (!workflow || workflow.length === 0) {
             await this.dispatcher.dispatch(t, kernels, overrides, undefined);
             return;
         }
 
         let encoder = this.context.device.createCommandEncoder({ label: `workflow_tick_${t}` });
-        let hasRecordedCompute = false;
+        let hasRecordedPasses = false;
 
         for (const step of workflow) {
             if (step.active === false) continue;
-            
-            // Handle Frequency
             if (step.frequency && t % step.frequency !== 0) continue;
 
             switch (step.type) {
                 case 'compute':
-                    await this.handleComputeStep(step as ComputeStep, kernels, encoder, t, overrides);
-                    hasRecordedCompute = true;
+                    await this.handleComputeStep(step as ComputeStep, kernels, encoder, t, overrides, 0);
+                    hasRecordedPasses = true;
                     break;
                 case 'sync':
-                    // Submit pending compute passes BEFORE syncing
-                    if (hasRecordedCompute) {
-                        this.context.device.queue.submit([encoder.finish()]);
-                        encoder = this.context.device.createCommandEncoder({ label: `workflow_tick_${t}_post_sync` });
-                        hasRecordedCompute = false;
-                    }
-                    await this.handleSyncStep(step as SyncStep);
+                    this.handleSyncStep(step as SyncStep, encoder);
+                    hasRecordedPasses = true;
                     break;
                 case 'reduce':
-                    if (hasRecordedCompute) {
+                    if (hasRecordedPasses) {
                         this.context.device.queue.submit([encoder.finish()]);
                         encoder = this.context.device.createCommandEncoder({ label: `workflow_tick_${t}_post_reduce` });
-                        hasRecordedCompute = false;
+                        hasRecordedPasses = false;
                     }
                     await this.handleReduceStep(step as ReduceStep, kernels);
                     break;
@@ -73,39 +116,49 @@ export class WorkflowManager {
         this.context.device.queue.submit([encoder.finish()]);
     }
 
+    private canBatch(kernels: Record<string, string>): boolean {
+        const workflow = this.vGrid.dataContract.workflow || [];
+        for (const step of workflow) {
+            if (step.active !== false && step.type === 'reduce') return false;
+        }
+
+        for (const source of Object.values(kernels)) {
+            if (!source) continue;
+            const stripped = source
+                .replace(/\/\*[\s\S]*?\*\//g, '')
+                .replace(/\/\/[^\n]*/g, '');
+            if (/\buniforms\.(?:t|tick)\b/.test(stripped)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private async handleComputeStep(
-        step: ComputeStep, 
-        kernels: Record<string, string>, 
-        encoder: GPUCommandEncoder, 
+        step: ComputeStep,
+        kernels: Record<string, string>,
+        encoder: GPUCommandEncoder,
         t: number,
-        overrides?: HypercubeParams
+        overrides?: HypercubeParams,
+        paritySlot: number = 0
     ): Promise<void> {
         const source = kernels[step.kernel];
         if (!source) {
             throw new Error(`[WorkflowManager] Missing kernel source for stage '${step.kernel}'.`);
         }
-        
-        // NEW: Resolve the absolute rule index from the contract
+
         const rules = this.vGrid.dataContract.rules;
         const ruleIndex = rules.findIndex(r => r.type === step.kernel);
         if (ruleIndex === -1) {
             throw new Error(`[WorkflowManager] Rule '${step.kernel}' not found in engine contract.`);
         }
 
-        // We use skipSync=true because we already synced at the beginning of executeTick
-        await this.dispatcher.dispatch(t, { [step.kernel]: source }, overrides, encoder, ruleIndex);
+        await this.dispatcher.dispatch(t, { [step.kernel]: source }, overrides, encoder, ruleIndex, paritySlot);
     }
 
-    private async handleSyncStep(step: SyncStep): Promise<void> {
-        // Implementation of specialized sync or full sync
-        const faces = step.faces;
-        if (faces && faces.length > 0) {
-            // TODO: Specialized face sync (Topology optimization)
-            // For now, use the global sync
-            (this.dispatcher as any).boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write');
-        } else {
-            (this.dispatcher as any).boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write');
-        }
+    private handleSyncStep(_step: SyncStep, encoder?: GPUCommandEncoder): void {
+        this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write', encoder);
     }
 
     private async handleReduceStep(step: ReduceStep, kernels: Record<string, string>): Promise<void> {

@@ -1,5 +1,9 @@
-import { WgslParser } from 'wgsl_reflect';
 import { EngineFace, EngineGlobal, HypercubeParameter } from '../infrastructure/types';
+
+export interface TileDirective {
+    face: string;
+    halo: number;
+}
 
 export interface ShaderReport {
     usesAtomics: boolean;
@@ -15,6 +19,7 @@ export interface ShaderReport {
         boundaries: any;
         ghosts: number;
         rules: { name: string; entryPoint: string }[];
+        tiles: TileDirective[];
         colormap?: string;
     };
     errors: string[];
@@ -35,15 +40,9 @@ const FACE_TYPE_NORMALIZATION: Record<string, string> = {
 };
 
 /**
- * Unified WGSL directive parser and AST dependency scanner.
+ * Zero-dependency WGSL directive parser and lexical dependency scanner.
  */
 export class DirectiveScanner {
-    private readonly parser: WgslParser;
-
-    constructor() {
-        this.parser = new WgslParser();
-    }
-
     public scan(source: string): ShaderReport {
         const report = this.createEmptyReport();
         if (!source || source.trim() === '') return report;
@@ -82,6 +81,9 @@ export class DirectiveScanner {
                 case 'rule':
                     this.parseRuleDirective(parts, report);
                     break;
+                case 'tile':
+                    this.parseTileDirective(parts, report);
+                    break;
                 case 'ghosts': {
                     const parsed = parseInt(parts[1], 10);
                     if (!Number.isNaN(parsed)) report.directives.ghosts = parsed;
@@ -90,15 +92,10 @@ export class DirectiveScanner {
             }
         }
 
-        // 2. AST dependency analysis on comment-free WGSL code
+        // 2. Fast lexical dependency analysis on comment-free, string-free WGSL code
         const codeOnly = this.stripAllComments(source);
         if (codeOnly.trim().length > 0) {
-            try {
-                const ast = this.parser.parse(codeOnly);
-                this.walkDependencies(ast, report);
-            } catch {
-                // Directive-only or non-WGSL snippet: skip AST error
-            }
+            this.scanDependencies(codeOnly, report);
         }
 
         return report;
@@ -117,7 +114,6 @@ export class DirectiveScanner {
             const ch = source[i];
             const next = source[i + 1];
 
-            // Line comment: preserve until end of line
             if (ch === '/' && next === '/') {
                 while (i < len && source[i] !== '\n') {
                     out += source[i++];
@@ -125,7 +121,6 @@ export class DirectiveScanner {
                 continue;
             }
 
-            // Block comment: replace non-newline chars with spaces
             if (ch === '/' && next === '*') {
                 i += 2;
                 while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
@@ -136,7 +131,6 @@ export class DirectiveScanner {
                 continue;
             }
 
-            // String literal: replace contents with spaces
             if (ch === '"' || ch === "'") {
                 const quote = ch;
                 out += ' ';
@@ -168,16 +162,14 @@ export class DirectiveScanner {
         return this.stripBlockCommentsAndStrings(source).replace(/\/\/[^\n]*/g, '');
     }
 
-    private walkDependencies(node: any, report: ShaderReport): void {
-        if (!node) return;
-        if (Array.isArray(node)) {
-            for (const child of node) this.walkDependencies(child, report);
-            return;
-        }
+    private scanDependencies(codeOnly: string, report: ShaderReport): void {
+        const tokenRegex = /\b[a-zA-Z_]\w*\b/g;
+        let match: RegExpExecArray | null;
 
-        if (node.name && typeof node.name === 'string') {
-            const name = node.name;
-            if (name === 'sync_pipe' || name.includes('atomic') || name.startsWith('atomic')) {
+        while ((match = tokenRegex.exec(codeOnly)) !== null) {
+            const name = match[0];
+
+            if (name === 'sync_pipe' || name.startsWith('atomic') || name.includes('atomic')) {
                 report.usesAtomics = true;
             }
 
@@ -194,17 +186,20 @@ export class DirectiveScanner {
                 }
             }
 
-            if ((name.startsWith('read_') || name.startsWith('write_') || name.startsWith('atomicAdd_')) && !name.includes('_global_')) {
-                const faceMatch = name.match(/^(?:read|write|atomicAdd)_([a-zA-Z0-9]+)(?:_.*)?$/);
+            if (
+                (name.startsWith('read_') ||
+                    name.startsWith('write_') ||
+                    name.startsWith('read4_') ||
+                    name.startsWith('write4_') ||
+                    name.startsWith('atomicAdd_')) &&
+                !name.includes('_global_') &&
+                !name.startsWith('read_tile_')
+            ) {
+                const faceMatch = name.match(/^(?:read|write|read4|write4|atomicAdd)_([a-zA-Z0-9]+)(?:_.*)?$/);
                 if (faceMatch && faceMatch[1]) {
                     report.usedFaces.add(faceMatch[1]);
                 }
             }
-        }
-
-        const props = ['body', 'value', 'values', 'args', 'elements', 'lhs', 'rhs', 'expr', 'statements', 'members', 'entries', 'declaration', 'variable', 'condition', 'else', 'init', 'increment'];
-        for (const prop of props) {
-            if (node[prop]) this.walkDependencies(node[prop], report);
         }
     }
 
@@ -222,7 +217,8 @@ export class DirectiveScanner {
                 chunks: { x: 1, y: 1, z: 1 },
                 boundaries: {},
                 ghosts: 0,
-                rules: []
+                rules: [],
+                tiles: []
             },
             errors: []
         };
@@ -284,6 +280,14 @@ export class DirectiveScanner {
         if (parts.length >= 4 && parts[2].toLowerCase() === 'fn') {
             report.directives.rules.push({ name: parts[1], entryPoint: parts[3] });
         }
+    }
+
+    private parseTileDirective(parts: string[], report: ShaderReport): void {
+        if (parts.length < 2) return;
+        const face = parts[1];
+        const parsedHalo = parts[2] ? parseInt(parts[2], 10) : 1;
+        const halo = Number.isNaN(parsedHalo) || parsedHalo < 1 ? 1 : parsedHalo;
+        report.directives.tiles.push({ face, halo });
     }
 
     private parseParamDirective(content: string, report: ShaderReport): void {

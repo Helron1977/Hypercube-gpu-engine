@@ -16,6 +16,7 @@ export interface UniformLayout extends IUniformLayout {
     TICK: number;
     STRIDE_FACE: number;
     NUM_FACES: number;
+    SLICE_SIZE: number;
     PARAMS_START: number;
     PARAMS_COUNT: number;
     FACES_START: number;
@@ -59,6 +60,7 @@ export function createUniformLayout(paramsCount: number, facesCount: number, obj
         TICK: 6,
         STRIDE_FACE: 7,
         NUM_FACES: 8,
+        SLICE_SIZE: 9,
 
         PARAMS_START,
         PARAMS_COUNT: paramsCount,
@@ -106,7 +108,7 @@ struct Uniforms {
     tick: u32,
     strideFace: u32,
     numFaces: u32,
-    _pad0: u32,
+    sliceSize: u32,
     _pad1: u32,
     _pad2: u32,
     params: array<f32, ${Math.max(1, paramsCount)}>,

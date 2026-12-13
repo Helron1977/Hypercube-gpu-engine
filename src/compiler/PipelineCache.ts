@@ -63,10 +63,9 @@ export class PipelineCache implements IPipelineCache {
         const inputKey = `${ruleName}_${WgslHasher.computeHash(source)}_${wgKey}_${is3D ? '3d' : '2d'}_${mode}_${entryPoint}`;
         const fastCached = this.pipelines.get(inputKey);
         if (fastCached) return fastCached;
-        const isDev = device.label === 'native_node_device' || (device as any).isNative;
         const compilationResult = this.compiler.compile(
             ruleName, source, faces, layout as any, globals,
-            paramNames, workgroupSize, is3D, isDev, mode, entryPoint
+            paramNames, workgroupSize, is3D, false, mode, entryPoint
         );
 
         // 2. Structural Caching
@@ -85,10 +84,6 @@ export class PipelineCache implements IPipelineCache {
         if (inflight) return inflight;
 
         const compilationPromise = (async () => {
-            const isDevGlobal = device.label === 'native_node_device' || (device as any).isNative;
-            if (isDevGlobal) {
-                console.log(`[PipelineCache V8] Compiling ${ruleName} (Mode: ${mode})`);
-            }
             const shaderModule = device.createShaderModule({
                 code: compilationResult.code,
                 label: `shader_${ruleName}`

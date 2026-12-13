@@ -79,8 +79,8 @@ export class LogicalPartitionMapper {
         context: MappingContext,
         destination?: Float32Array
     ): Float32Array {
-        const { nx, ny, nz, ghosts, strideRow } = context;
-        if (ghosts === 0 && strideRow === nx) return physicalBuffer;
+        const { nx, ny, nz, ghosts, strideRow, sliceSize } = context;
+        if (ghosts === 0 && strideRow === nx && (nz <= 1 || sliceSize === nx * ny)) return physicalBuffer;
 
         const innerData = destination || new Float32Array(nx * ny * nz);
         this.transfer(innerData, physicalBuffer, context, false);
@@ -97,10 +97,10 @@ export class LogicalPartitionMapper {
         context: MappingContext,
         additive: boolean = false
     ): void {
-        const { nx, ny, nz, ghosts, strideRow } = context;
+        const { nx, ny, nz, ghosts, strideRow, sliceSize } = context;
         const input = logicalData instanceof Float32Array ? logicalData : new Float32Array(logicalData);
 
-        if (ghosts === 0 && strideRow === nx) {
+        if (ghosts === 0 && strideRow === nx && (nz <= 1 || sliceSize === nx * ny)) {
             if (additive) {
                 for (let i = 0; i < input.length; i++) physicalBuffer[i] += input[i];
             } else {

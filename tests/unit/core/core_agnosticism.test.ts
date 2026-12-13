@@ -42,8 +42,7 @@ describe('Core Agnosticism & Public Package Contract (TDD)', () => {
                 'UniformStaging',
                 'createUniformLayout',
                 'ShapeSubsystem',
-                'GpuBoundarySynchronizer',
-                'ObjectRasterizer'
+                'GpuBoundarySynchronizer'
             ];
 
             for (const symbol of expectedExports) {

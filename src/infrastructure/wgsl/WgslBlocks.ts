@@ -59,10 +59,6 @@ export class WgslResourceBlock implements WgslBlock {
             const type = globalAtomic ? 'array<atomic<i32>>' : 'array<f32>';
             this.add(0, 3, 'storage, read_write', type, 'control_pipe');
         }
-
-        this.lines.push(`var<private> x: u32;`);
-        this.lines.push(`var<private> y: u32;`);
-        this.lines.push(`var<private> z: u32;`);
     }
 
     private add(g: number, b: number, s: string, t: string, name: string) {
@@ -232,6 +228,101 @@ fn atomicAdd_reduction(idx: u32, val: f32, scale: f32) {
     atomicAdd(&reduction_results[idx], i32(val * scale));
 }
     `;
+}
+
+/**
+ * Vectorized 4-wide (vec4<f32>) contiguous X-row accessors for scalar standard faces.
+ */
+export class WgslVec4AccessorBlock implements WgslBlock {
+    readonly id = 'vec4_accessors';
+    readonly code: string;
+
+    constructor(faces: ShaderResourceMapping[], is3D: boolean) {
+        const sig = is3D ? `x: u32, y: u32, z: u32` : `x: u32, y: u32`;
+        const indexCall = is3D ? `getIndex3D(x, y, z)` : `getIndex(x, y)`;
+        const lines: string[] = [];
+
+        for (const f of faces) {
+            if (f.type?.startsWith('atomic') || (f.numComponents || 1) > 1) continue;
+            const ptrRead = `uniforms.faces[${f.pointerOffset}u]`;
+            const writeOffset = f.numSlots > 1 ? '1u' : '0u';
+            const ptrWrite = `uniforms.faces[${f.pointerOffset}u + ${writeOffset}]`;
+
+            lines.push(
+`fn read4_${f.name}(${sig}) -> vec4<f32> {
+    let base = ${ptrRead} * uniforms.strideFace + ${indexCall};
+    return vec4<f32>(main_pipe[base], main_pipe[base + 1u], main_pipe[base + 2u], main_pipe[base + 3u]);
+}
+fn write4_${f.name}(${sig}, val: vec4<f32>) {
+    let base = ${ptrWrite} * uniforms.strideFace + ${indexCall};
+    main_pipe[base] = val.x;
+    main_pipe[base + 1u] = val.y;
+    main_pipe[base + 2u] = val.z;
+    main_pipe[base + 3u] = val.w;
+}`
+            );
+        }
+
+        this.code = lines.join('\n');
+    }
+}
+
+/**
+ * Workgroup SRAM tiling block (var<workgroup>) for 2D stencil kernels.
+ * Loads (WG_X + 2*halo) x (WG_Y + 2*halo) into on-chip shared memory cooperatively.
+ */
+export class WgslTileBlock implements WgslBlock {
+    readonly id = 'workgroup_tiles';
+    readonly code: string;
+
+    constructor(
+        tiles: { face: string; halo: number; pointerOffset: number }[],
+        wgX: number = 8,
+        wgY: number = 8
+    ) {
+        const blocks: string[] = [];
+
+        for (const t of tiles) {
+            const f = t.face;
+            const h = t.halo;
+            const tileW = wgX + h * 2;
+            const tileH = wgY + h * 2;
+            const totalElems = tileW * tileH;
+            const threadsPerWg = wgX * wgY;
+            blocks.push(
+`const HYPERCUBE_TILE_HALO_${f}: u32 = ${h}u;
+const HYPERCUBE_TILE_W_${f}: u32 = ${tileW}u;
+const HYPERCUBE_TILE_H_${f}: u32 = ${tileH}u;
+var<workgroup> _hc_tile_${f}: array<f32, ${totalElems}>;
+
+fn load_tile_${f}(lid: vec2<u32>, gid: vec2<u32>) {
+    let wgOriginX = i32(gid.x) - i32(lid.x) - ${h};
+    let wgOriginY = i32(gid.y) - i32(lid.y) - ${h};
+    let tid = lid.y * ${wgX}u + lid.x;
+    let g = i32(uniforms.ghosts);
+    let pNx = i32(uniforms.nx) + 2 * g;
+    let pNy = i32(uniforms.ny) + 2 * g;
+    let faceBase = uniforms.faces[${t.pointerOffset}u] * uniforms.strideFace;
+    for (var idx = tid; idx < ${totalElems}u; idx = idx + ${threadsPerWg}u) {
+        let tx = i32(idx % ${tileW}u);
+        let ty = i32(idx / ${tileW}u);
+        let px = clamp(wgOriginX + tx + g, 0, pNx - 1);
+        let py = clamp(wgOriginY + ty + g, 0, pNy - 1);
+        _hc_tile_${f}[idx] = main_pipe[faceBase + u32(py) * uniforms.strideRow + u32(px)];
+    }
+    workgroupBarrier();
+}
+
+fn read_tile_${f}(lid: vec2<u32>, dx: i32, dy: i32) -> f32 {
+    let tx = u32(i32(lid.x) + ${h} + dx);
+    let ty = u32(i32(lid.y) + ${h} + dy);
+    return _hc_tile_${f}[ty * ${tileW}u + tx];
+}`
+            );
+        }
+
+        this.code = blocks.join('\n\n');
+    }
 }
 
 

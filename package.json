@@ -17,7 +17,8 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "import": "./dist/hypercube-gpu-core.js"
-    }
+    },
+    "./mcp": "./dist/mcp_bundle.min.js"
   },
   "repository": {
     "type": "git",
@@ -28,6 +29,8 @@
     "build": "vite build && tsc",
     "test": "npm run test:unit",
     "test:unit": "vitest run tests/unit",
+    "test:gpu": "node -e \"import('node:child_process').then(m => m.execFileSync('npx', ['vitest', 'run', 'tests/directives/EndToEndSimulation.test.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, HYPERCUBE_USE_NATIVE: 'true' } }))\"",
+    "bench": "tsx scripts/benchmark.ts",
     "clean": "powershell ./scripts/clean_debug.ps1",
     "mcp": "tsx src/mcp/mcp_server.ts",
     "build:mcp": "esbuild src/mcp/mcp_server.ts --bundle --platform=node --format=esm --outfile=dist/mcp_bundle.min.js --external:@webgpu/types --external:webgpu --define:process.env.NODE_ENV=\\\"production\\\" --minify-whitespace --minify-syntax",
@@ -56,9 +59,8 @@
     "vitest": "^1.3.1",
     "wgsl_reflect": "^1.2.3"
   },
-  "dependencies": {
+  "optionalDependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "docx": "^9.6.1",
     "webgpu": "^0.4.0"
   }
 }

@@ -105,12 +105,14 @@ export class DataContract {
     private computeFaceMappings(): FaceMapping[] {
         const facesSource = this.descriptor.faces || [];
         let logicalOffset = 0;
-        let physicalOffset = this.basePhysicalOffset;
+        let standardPhysicalOffset = this.basePhysicalOffset;
+        let atomicPhysicalOffset = 0;
 
         return facesSource.map((face, index) => {
             const isSync = !!face.isSynchronized;
             const isPP = !!face.isPingPong;
             const needsRotation = isSync || isPP;
+            const isAtomic = (face.type || 'scalar').startsWith('atomic');
 
             const numComponents = face.numComponents !== undefined
                 ? face.numComponents
@@ -120,6 +122,7 @@ export class DataContract {
                             : face.type === 'tensor3D' ? 27 : 1);
 
             const numSlots = face.numSlots || (needsRotation ? 2 : 1);
+            const physicalOffset = isAtomic ? atomicPhysicalOffset : standardPhysicalOffset;
 
             const mapping: FaceMapping = {
                 faceIndex: index,
@@ -130,11 +133,15 @@ export class DataContract {
                 numSlots,
                 numComponents,
                 pointerOffset: logicalOffset,
-                physicalOffset: physicalOffset
+                physicalOffset
             };
 
             logicalOffset += numSlots;
-            physicalOffset += numSlots * numComponents;
+            if (isAtomic) {
+                atomicPhysicalOffset += numSlots * numComponents;
+            } else {
+                standardPhysicalOffset += numSlots * numComponents;
+            }
             return mapping;
         });
     }

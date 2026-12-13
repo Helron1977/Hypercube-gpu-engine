@@ -110,15 +110,5 @@ export interface IMasterBuffer {
 }
 
 export interface IBoundarySynchronizer {
-    syncAll(vGrid: IVirtualGrid, bridge: any, parityManager?: any, mode?: 'read' | 'write'): void;
-}
-
-export interface IRasterizer {
-    rasterizeChunk(
-        vChunk: VirtualChunk,
-        vGrid: IVirtualGrid,
-        bridge: any,
-        t: number,
-        parityTarget?: 'read' | 'write'
-    ): void;
+    syncAll(vGrid: IVirtualGrid, bridge: any, parityManager?: any, mode?: 'read' | 'write', encoder?: GPUCommandEncoder): void;
 }

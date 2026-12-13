@@ -97,7 +97,7 @@ describe('DispatchSovereignty Certification', () => {
             
             await (dispatcher as any).executeComputeChain(encoder, rules, 1); // Execute index 1 (stepB)
             
-            expect(spy).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: 'stepB' }), 1);
+            expect(spy).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: 'stepB' }), 1, 0);
         });
     });
 

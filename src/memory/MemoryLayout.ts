@@ -76,8 +76,14 @@ export class MemoryLayout {
         // Strides
         this.strideRow = Math.ceil(this.pNx / 16) * 16;
 
+        // 3D Cache Set-Associativity Anti-Aliasing (P4):
+        // Power-of-2 slice sizes >= 4096 floats (16 KB) alias onto the same L1/L2 cache sets along Z.
+        // Offset by +16 floats (64 bytes, 1 cache line) to break set-associativity thrashing.
+        const rawSliceSize = this.strideRow * this.pNy;
+        const isPow2 = rawSliceSize >= 4096 && (rawSliceSize & (rawSliceSize - 1)) === 0;
+        this.sliceSize = (this.pNz > 1 && isPow2) ? rawSliceSize + 16 : rawSliceSize;
+
         // 16 bytes boundary alignment
-        this.sliceSize = this.strideRow * this.pNy;
         this.cellsPerFace = this.sliceSize * this.pNz;
         this.strideFace = Math.ceil(this.cellsPerFace / 4) * 4;
 
@@ -103,20 +109,6 @@ export class MemoryLayout {
         this.standardByteLength = this.vGrid.chunks.length * bytesStandardAligned;
         this.atomicByteLength = this.vGrid.chunks.length * bytesAtomicAligned;
         this.byteLength = this.standardByteLength + this.atomicByteLength;
-
-        // Indexing: physicalOffset corresponds to the cumulative slot count before this face in the chunk.faces array.
-        let standardFaceIndex = 0;
-        let atomicFaceIndex = 0;
-        for (const m of this.faceMappings) {
-            const binding = (m.type || 'scalar').startsWith('atomic') ? 1 : 0;
-            if (binding === 0) {
-                (m as any).physicalOffset = standardFaceIndex;
-                standardFaceIndex += (m.numComponents || 1) * (m.numSlots || 1);
-            } else {
-                (m as any).physicalOffset = atomicFaceIndex;
-                atomicFaceIndex += (m.numComponents || 1) * (m.numSlots || 1);
-            }
-        }
 
         // Efficiency
         const totalUsefulSlots = this.totalStandardSlotsPerChunk + this.totalAtomicSlotsPerChunk;

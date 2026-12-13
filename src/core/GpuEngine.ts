@@ -94,15 +94,10 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
             const baseValues = this.paramManager.getValues();
 
             if (typeof paramsOrCount === 'number') {
-                for (let i = 0; i < paramsOrCount; i++) {
-                    const tick = this.parityManager.currentTick;
-                    await this.workflow.executeTick(tick, activeKernels, baseValues);
-                    this.parityManager.increment();
-                }
+                await this.workflow.executeBatch(paramsOrCount, activeKernels, baseValues);
             } else {
                 const mergedParams = { ...baseValues, ...paramsOrCount } as TParams;
-                await this.workflow.executeTick(this.parityManager.currentTick, activeKernels, mergedParams);
-                this.parityManager.increment();
+                await this.workflow.executeBatch(1, activeKernels, mergedParams);
             }
         });
     }
@@ -139,6 +134,10 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         await this.executeWithAudit(async () => {
             await this.dispatcher.dispatchOneShot(source, name, overrides);
         });
+    }
+
+    public setColorLut(rgba256: Uint8Array): void {
+        this.dispatcher.setColorLut(rgba256);
     }
 
     /**

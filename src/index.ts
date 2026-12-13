@@ -28,6 +28,7 @@ export * from './binding/TopologicalMapper.js';
 export * from './memory/MasterBuffer.js';
 export * from './memory/SharedMasterBuffer.js';
 export * from './memory/MemoryLayout.js';
+export { LogicalPartitionMapper } from './memory/LogicalPartitionMapper.js';
 
 export * from './topology/ChunkId.js';
 export * from './topology/VirtualGrid.js';
@@ -35,5 +36,3 @@ export * from './topology/GridAbstractions.js';
 export * from './topology/MapConstructor.js';
 export * from './topology/TopologyResolver.js';
 export * from './topology/GpuBoundarySynchronizer.js';
-
-export * from './rasterization/ObjectRasterizer.js';

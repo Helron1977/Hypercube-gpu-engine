@@ -6,15 +6,19 @@ import { ChunkDispatchMetadata } from '../core/interfaces/IBinding';
 import { PipelineMetadata } from '../core/interfaces/ICommon';
 
 /**
- * Implementation of the IPhysicalMapper that bridges Conceptual and Physical topologies.
- * It uses the topological UID of chunks to provide O(1) access to GPU resources.
+ * Implementation of IPhysicalMapper that bridges Conceptual and Physical topologies.
+ * Provides O(1) GPUBindGroup resolution per (paritySlot, ruleIndex, chunk.uid)
+ * and dirty-checked parity ring synchronization for multi-tick batching.
  */
 export class TopologicalMapper implements IPhysicalMapper {
-    private bindGroupMatrix: GPUBindGroup[][] = [];
+    private bindGroupMatrix: GPUBindGroup[][][] = [];
     private rules: PipelineMetadata[] = [];
     private metadata: ChunkDispatchMetadata[] = [];
     private globalBindGroup: GPUBindGroup | null = null;
     private bytesPerChunkAligned: number = 0;
+    private bytesPerParityFrame: number = 0;
+    private ringSynced: boolean = false;
+    private lastStateSignature: string = '';
 
     constructor(
         private device: GPUDevice,
@@ -24,83 +28,89 @@ export class TopologicalMapper implements IPhysicalMapper {
         this.refreshMetadata();
     }
 
-    /**
-     * Refreshes the local cache of physical metadata.
-     */
     private refreshMetadata(): void {
         this.metadata = this.staging.getMetadata();
         this.bytesPerChunkAligned = this.staging.getBytesPerChunkAligned();
+        this.bytesPerParityFrame = this.staging.getBytesPerParityFrame();
     }
 
-    /**
-     * @inheritdoc
-     */
+    public getParityPeriod(): number {
+        return this.staging.getParityPeriod();
+    }
+
     public sync(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): void {
-        this.staging.ensureBuffers(this.device);
+        const prevMaxRules = this.staging.getMaxRules();
         this.staging.updateStaging(t, rules, faceMappings, overrides);
-        this.device.queue.writeBuffer(this.staging.uniformBuffer!, 0, this.staging.stagingBuffer!.buffer);
+        if (this.staging.getMaxRules() !== prevMaxRules) {
+            this.invalidate();
+        }
+        this.staging.ensureBuffers(this.device);
+        const frameBytes = this.staging.getBytesPerParityFrame();
+        this.device.queue.writeBuffer(this.staging.uniformBuffer!, 0, this.staging.stagingBuffer!.buffer, 0, frameBytes);
+        this.ringSynced = false;
     }
 
     /**
-     * @inheritdoc
+     * Pre-stages all parity frames once and skips GPU upload when parameters/objects are unchanged.
      */
+    public syncParityRing(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): boolean {
+        const prevMaxRules = this.staging.getMaxRules();
+        const signature = this.staging.computeStateSignature(rules, overrides);
+
+        if (this.ringSynced && signature === this.lastStateSignature && this.staging.uniformBuffer) {
+            return false;
+        }
+
+        this.staging.updateAllParities(t, rules, faceMappings, overrides);
+        if (this.staging.getMaxRules() !== prevMaxRules) {
+            this.invalidate();
+        }
+        this.staging.ensureBuffers(this.device);
+        this.device.queue.writeBuffer(this.staging.uniformBuffer!, 0, this.staging.stagingBuffer!.buffer);
+
+        this.lastStateSignature = signature;
+        this.ringSynced = true;
+        return true;
+    }
+
     public setRules(rules: PipelineMetadata[]): void {
         this.rules = rules;
     }
 
-    /**
-     * @inheritdoc
-     */
-    public resolve(chunk: VirtualChunk, ruleIndex: number): GPUBindGroup {
-        if (!this.bindGroupMatrix[ruleIndex]) {
-            this.bindGroupMatrix[ruleIndex] = [];
+    public resolve(chunk: VirtualChunk, ruleIndex: number, paritySlot: number = 0): GPUBindGroup {
+        if (!this.bindGroupMatrix[paritySlot]) {
+            this.bindGroupMatrix[paritySlot] = [];
+        }
+        if (!this.bindGroupMatrix[paritySlot][ruleIndex]) {
+            this.bindGroupMatrix[paritySlot][ruleIndex] = [];
         }
 
-        // Use the topological UID as the direct index for O(1) resolution
-        let bg = this.bindGroupMatrix[ruleIndex][chunk.uid!];
+        const bg = this.bindGroupMatrix[paritySlot][ruleIndex][chunk.uid!];
         if (bg) return bg;
 
-        return this.createBindGroup(chunk, ruleIndex);
+        return this.createBindGroup(chunk, ruleIndex, paritySlot);
     }
 
-    /**
-     * @inheritdoc
-     */
     public getUniformBuffer(): GPUBuffer | undefined {
         return this.staging.uniformBuffer;
     }
 
-    /**
-     * @inheritdoc
-     */
     public getMetadata(): any[] {
         return this.staging.getMetadata();
     }
 
-    /**
-     * @inheritdoc
-     */
     public getStagingBuffer(): Uint32Array | undefined {
         return this.staging.stagingBuffer;
     }
 
-    /**
-     * @inheritdoc
-     */
     public getRequiredParamNames(): string[] {
         return this.staging.paramNames;
     }
 
-    /**
-     * @inheritdoc
-     */
     public getLayout(): any {
         return this.staging.getLayout();
     }
 
-    /**
-     * @inheritdoc
-     */
     public resolveGlobal(): GPUBindGroup {
         if (this.globalBindGroup) return this.globalBindGroup;
 
@@ -111,11 +121,11 @@ export class TopologicalMapper implements IPhysicalMapper {
         const entries: GPUBindGroupEntry[] = [];
         if (this.buffer.gpuGlobalBuffer) {
             entries.push({
-                binding: 3, // Moved to slot 3 for Pipe 3 (Global)
-                resource: { 
-                    buffer: this.buffer.gpuGlobalBuffer, 
-                    offset: this.buffer.globalOffset, 
-                    size: this.buffer.globalBufferSize 
+                binding: 3,
+                resource: {
+                    buffer: this.buffer.gpuGlobalBuffer,
+                    offset: this.buffer.globalOffset,
+                    size: this.buffer.globalBufferSize
                 }
             });
         }
@@ -128,62 +138,56 @@ export class TopologicalMapper implements IPhysicalMapper {
         return this.globalBindGroup;
     }
 
-    /**
-     * @inheritdoc
-     */
     public invalidate(): void {
         this.bindGroupMatrix = [];
         this.globalBindGroup = null;
+        this.ringSynced = false;
+        this.lastStateSignature = '';
         this.refreshMetadata();
     }
 
-    private createBindGroup(vChunk: VirtualChunk, ruleIndex: number): GPUBindGroup {
+    private createBindGroup(vChunk: VirtualChunk, ruleIndex: number, paritySlot: number): GPUBindGroup {
         const pipeline = this.rules[ruleIndex];
         if (!pipeline) {
-            // Rule exists in contract but no pipeline metadata is available yet.
-            // We return a dummy bindgroup or throw a more descriptive error.
             throw new Error(`[TopologicalMapper] No pipeline metadata for rule index ${ruleIndex}. Ensure engine.use() has been called for this rule.`);
         }
 
-        // Get physical metadata for this chunk
         const chunk = this.metadata[vChunk.uid];
         if (!chunk) throw new Error(`Physical metadata for chunk uid ${vChunk.uid} not found.`);
 
         const ruleOffset = ruleIndex * this.bytesPerChunkAligned;
-        
-        // PHYSICAL TOPOLOGY LOGIC (The "Rangement")
+        const parityOffset = paritySlot * this.bytesPerParityFrame;
+
         const dataOffset = this.buffer.byteOffset + chunk.dataOffset;
-        const uniformOffset = chunk.uniformOffset + ruleOffset;
+        const uniformOffset = parityOffset + chunk.uniformOffset + ruleOffset;
 
         const entries: GPUBindGroupEntry[] = [
             { binding: 4, resource: { buffer: this.staging.uniformBuffer!, offset: uniformOffset, size: this.bytesPerChunkAligned } }
         ];
 
-        if (chunk.dataSize > 0) {
-            entries.push({ binding: 0, resource: { buffer: this.buffer.gpuBuffer!, offset: dataOffset, size: chunk.dataSize } });
+        if (chunk.dataSize > 0 && this.buffer.gpuBuffer) {
+            entries.push({ binding: 0, resource: { buffer: this.buffer.gpuBuffer, offset: dataOffset, size: chunk.dataSize } });
         }
-        
-        // ADD ATOMICS (Physical Bridge 3) -> Move to PIPE 1 (Binding 1)
+
         if (pipeline.usesAtomics && this.buffer.gpuAtomicBuffer && chunk.atomicDataSize > 0) {
             entries.push({
-                binding: 1, 
-                resource: { 
-                    buffer: this.buffer.gpuAtomicBuffer, 
-                    offset: this.buffer.atomicOffset + chunk.atomicDataOffset, 
-                    size: chunk.atomicDataSize 
+                binding: 1,
+                resource: {
+                    buffer: this.buffer.gpuAtomicBuffer,
+                    offset: this.buffer.atomicOffset + chunk.atomicDataOffset,
+                    size: chunk.atomicDataSize
                 }
             });
         }
 
-        // ADD GLOBALS (Physical Bridge 4) -> Move to PIPE 3 (Binding 3)
         if (pipeline.usesGlobals && this.buffer.gpuGlobalBuffer && this.buffer.globalBufferSize > 0) {
             entries.push({
-                binding: 3, 
-                resource: { 
-                    buffer: this.buffer.gpuGlobalBuffer, 
-                    offset: this.buffer.globalOffset, 
+                binding: 3,
+                resource: {
+                    buffer: this.buffer.gpuGlobalBuffer,
+                    offset: this.buffer.globalOffset,
                     size: this.buffer.globalBufferSize
-                } 
+                }
             });
         }
 
@@ -192,7 +196,7 @@ export class TopologicalMapper implements IPhysicalMapper {
             entries
         });
 
-        this.bindGroupMatrix[ruleIndex][vChunk.uid] = bg;
+        this.bindGroupMatrix[paritySlot][ruleIndex][vChunk.uid] = bg;
         return bg;
     }
 }

@@ -35,6 +35,7 @@ ensureGlobalEnums();
 export class HypercubeGPUContext implements IGpuContext {
     private _device: GPUDevice | null = null;
     private _adapter: GPUAdapter | null = null;
+    private _nativeGpu: any = null;
     private _isMock: boolean = false;
     private _isNative: boolean = false;
     private _debug: boolean = false;
@@ -143,6 +144,7 @@ export class HypercubeGPUContext implements IGpuContext {
 
         const gpu = webgpu.create([]);
         if (!gpu) throw new Error("Failed to create native WebGPU interface.");
+        this._nativeGpu = gpu;
 
         ensureGlobalEnums();
         
@@ -252,6 +254,7 @@ export class HypercubeGPUContext implements IGpuContext {
         this._device?.destroy();
         this._device = null;
         this._adapter = null;
+        this._nativeGpu = null;
         this._isMock = false;
     }
 

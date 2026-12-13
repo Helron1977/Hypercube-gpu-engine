@@ -7,9 +7,9 @@ import { PipelineMetadata } from './ICommon';
  */
 export interface IPhysicalMapper {
     /**
-     * Resolves a VirtualChunk into its physical GPUBindGroup for a specific rule.
+     * Resolves a VirtualChunk into its physical GPUBindGroup for a specific rule and parity frame.
      */
-    resolve(chunk: VirtualChunk, ruleIndex: number): GPUBindGroup;
+    resolve(chunk: VirtualChunk, ruleIndex: number, paritySlot?: number): GPUBindGroup;
 
     /**
      * Access to the underlying uniform staging engine.
@@ -30,6 +30,16 @@ export interface IPhysicalMapper {
      * Synchronizes host-side data (uniforms/params) to the physical GPU buffers.
      */
     sync(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): void;
+
+    /**
+     * Pre-stages all parity frames into VRAM once per parameter change for multi-tick batching.
+     */
+    syncParityRing?(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): boolean;
+
+    /**
+     * Returns the LCM parity period across all faces.
+     */
+    getParityPeriod?(): number;
 
     /**
      * Priming the mapper with the current pipeline metadata.
@@ -60,6 +70,5 @@ export interface IPhysicalMapper {
      * Invalidates the internal cache, forcing re-creation of BindGroups.
      * Call this when pipeline rules or environment staging changes.
      */
-    getLayout(): any;
     invalidate(): void;
 }

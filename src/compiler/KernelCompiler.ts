@@ -1,16 +1,30 @@
 import { FaceMapping, GlobalMapping } from '../infrastructure/DataContract';
 import { UniformLayout } from '../binding/UniformLayout';
 import { WgslComposer } from '../infrastructure/wgsl/WgslComposer';
-import { WgslConstantsBlock, WgslUniformBlock, WgslResourceBlock, WgslAccessorBlock, WgslAtomicBlock, WgslGlobalBlock, ShaderResourceMapping, WgslReductionBlock } from '../infrastructure/wgsl/WgslBlocks';
-import { WgslAudit } from '../infrastructure/wgsl/WgslAudit';
-import { WorkgroupSize, PipelineMetadata } from '../core/interfaces/ICommon';
-
+import {
+    WgslConstantsBlock,
+    WgslResourceBlock,
+    WgslAccessorBlock,
+    WgslAtomicBlock,
+    WgslGlobalBlock,
+    ShaderResourceMapping,
+    WgslReductionBlock,
+    WgslVec4AccessorBlock,
+    WgslTileBlock
+} from '../infrastructure/wgsl/WgslBlocks';
+import { WorkgroupSize } from '../core/interfaces/ICommon';
 import { DirectiveScanner } from './DirectiveScanner';
 
+export interface FastAuditResult {
+    valid: boolean;
+    errors: string[];
+    warnings: string[];
+}
+
 /**
- * COMPILER: KernelCompiler [V9 SOVEREIGN]
- * Unified engine for shader assembly and validation.
- * Optimized for Sovereign V7.2 architecture.
+ * COMPILER: KernelCompiler
+ * Zero-dependency shader assembler with fast built-in structural validation,
+ * on-demand vec4 accessors, and workgroup SRAM tiling helpers.
  */
 export class KernelCompiler {
     private readonly scanner: DirectiveScanner;
@@ -19,11 +33,6 @@ export class KernelCompiler {
         this.scanner = new DirectiveScanner();
     }
 
-
-    /**
-     * UNIFIED COMPILATION ENGINE [V9]
-     * The single source of truth for all shader generation.
-     */
     public compile(
         id: string,
         source: string,
@@ -37,7 +46,6 @@ export class KernelCompiler {
         mode: 'Simulation' | 'Reduction' = 'Simulation',
         entryPoint: string = 'main'
     ): any {
-
         const report = this.scanner.scan(source);
         const composer = new WgslComposer();
 
@@ -61,9 +69,7 @@ export class KernelCompiler {
         composer.add(this.getIndexingBlock());
         if (paramNames.length > 0) composer.add(this.getParamsBlock(paramNames, layout));
 
-        // FACE MAPPING (Pass metadata to WgslAccessorBlock)
         const resourceMappings: ShaderResourceMapping[] = faces.map(f => {
-            // SECURITY SCAN: Check if the source code explicitly uses parity accessors
             const usesParity = source.includes(`_${f.name}_Now`) || source.includes(`_${f.name}_Next`);
             const needsRotation = (f as any).isPingPong || (f as any).requiresSync || (f as any).numSlots > 1 || usesParity;
 
@@ -75,11 +81,33 @@ export class KernelCompiler {
                 numComponents: (f as any).numComponents || 1
             };
             if (debug) {
-                console.log(`[KernelCompiler V9] MAP FACE: ${m.name}, Slots: ${m.numSlots} (Auto-detected Parity: ${usesParity})`);
+                console.log(`[KernelCompiler] MAP FACE: ${m.name}, Slots: ${m.numSlots}`);
             }
             return m;
         });
         composer.add(new WgslAccessorBlock(resourceMappings, is3D));
+
+        // P3: On-demand vectorized vec4<f32> accessors
+        const vec4Faces = resourceMappings.filter(
+            m => source.includes(`read4_${m.name}`) || source.includes(`write4_${m.name}`)
+        );
+        if (vec4Faces.length > 0) {
+            composer.add(new WgslVec4AccessorBlock(vec4Faces, is3D));
+        }
+
+        // P3: Workgroup SRAM tiling block (2D stencils via @tile)
+        if (!is3D && report.directives.tiles.length > 0) {
+            const tileSpecs: { face: string; halo: number; pointerOffset: number }[] = [];
+            for (const tile of report.directives.tiles) {
+                const mapping = resourceMappings.find(m => m.name === tile.face);
+                if (mapping && !mapping.type.startsWith('atomic') && (mapping.numComponents || 1) === 1) {
+                    tileSpecs.push({ face: tile.face, halo: tile.halo, pointerOffset: mapping.pointerOffset });
+                }
+            }
+            if (tileSpecs.length > 0) {
+                composer.add(new WgslTileBlock(tileSpecs, workgroupSize.x, workgroupSize.y));
+            }
+        }
 
         if (usesGlobals && globals.length > 0) {
             const globalMappings: ShaderResourceMapping[] = globals.map(g => ({
@@ -96,26 +124,24 @@ export class KernelCompiler {
 
         const headerCode = composer.render();
 
-        // 2. ROBUST RENAMING
-        // We use split/join for absolute replacement of the function declaration
+        // 2. ENTRY POINT RENAMING
         const targetDecl = `fn ${entryPoint}(`;
         let renamedSource = source;
         if (source.includes(targetDecl)) {
             renamedSource = source.split(targetDecl).join('fn hypercube_main(');
         } else {
-            // Fallback for cases with extra spaces
             renamedSource = source.replace(new RegExp(`fn\\s+${entryPoint}\\s*\\(`, 'g'), 'fn hypercube_main(');
         }
 
         const fullCode = headerCode + renamedSource;
 
-        if (debug || id.includes('Identity')) {
-            console.log(`\n--- [KernelCompiler V10 SOURCE REVEAL: ${id}] ---\n${fullCode}\n--- END SOURCE ---\n`);
+        if (debug) {
+            console.log(`\n--- [KernelCompiler SOURCE: ${id}] ---\n${fullCode}\n--- END SOURCE ---\n`);
         }
 
-        const audit = WgslAudit.audit(fullCode);
+        // P6: Fast zero-dependency structural audit (bindings + duplicate functions)
+        const audit = this.fastAudit(fullCode);
         if (!audit.valid) {
-            console.error(`[KernelCompiler V9] Audit Failed for ${id}:`, audit.errors);
             throw new Error(`WGSL Audit Failed: ${audit.errors.join(', ')}`);
         }
 
@@ -135,6 +161,48 @@ export class KernelCompiler {
                 entryPoint: 'hypercube_main'
             }
         };
+    }
+
+    /**
+     * Lightweight, zero-dependency structural validator for bindings and function declarations.
+     */
+    private fastAudit(code: string): FastAuditResult {
+        const errors: string[] = [];
+        const warnings: string[] = [];
+
+        const stripped = code
+            .replace(/\/\*[\s\S]*?\*\//g, '')
+            .replace(/\/\/[^\n]*/g, '');
+
+        if (!/\bstruct\s+Uniforms\b/.test(stripped)) {
+            errors.push("Missing 'Uniforms' struct definition.");
+        }
+
+        // Check @group(G) @binding(B) collisions
+        const bindingRegex = /@group\s*\(\s*(\d+)\s*\)\s*@binding\s*\(\s*(\d+)\s*\)\s*var(?:<[^>]+>)?\s+([a-zA-Z_]\w*)/g;
+        const seenBindings = new Set<string>();
+        let bMatch: RegExpExecArray | null;
+        while ((bMatch = bindingRegex.exec(stripped)) !== null) {
+            const key = `${bMatch[1]}_${bMatch[2]}`;
+            if (seenBindings.has(key)) {
+                errors.push(`Binding collision at group(${bMatch[1]}) binding(${bMatch[2]}) for '${bMatch[3]}'.`);
+            }
+            seenBindings.add(key);
+        }
+
+        // Check duplicate function declarations
+        const fnRegex = /\bfn\s+([a-zA-Z_]\w*)\s*\(/g;
+        const seenFns = new Set<string>();
+        let fMatch: RegExpExecArray | null;
+        while ((fMatch = fnRegex.exec(stripped)) !== null) {
+            const fnName = fMatch[1];
+            if (seenFns.has(fnName)) {
+                errors.push(`Duplicate function declaration: '${fnName}'.`);
+            }
+            seenFns.add(fnName);
+        }
+
+        return { valid: errors.length === 0, errors, warnings };
     }
 
     private getParamsBlock(names: string[], layout: UniformLayout): { id: string, code: string } {
@@ -159,7 +227,7 @@ fn getIndex(x: u32, y: u32) -> u32 {
     return (y + uniforms.ghosts) * uniforms.strideRow + (x + uniforms.ghosts);
 }
 fn getIndex3D(x: u32, y: u32, z: u32) -> u32 {
-    return (z + uniforms.ghosts) * (uniforms.strideRow * uniforms.physicalNy) + (y + uniforms.ghosts) * uniforms.strideRow + (x + uniforms.ghosts);
+    return (z + uniforms.ghosts) * uniforms.sliceSize + (y + uniforms.ghosts) * uniforms.strideRow + (x + uniforms.ghosts);
 }`
         };
     }
