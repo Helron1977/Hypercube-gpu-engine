@@ -22,7 +22,7 @@ export interface ShaderReport {
     errors: string[];
 }
 
-const FACE_MODS = new Set(['sync', 'synced', 'pingpong']);
+const FACE_MODS = new Set(['sync', 'synced', 'pingpong', 'triple']);
 const FACE_TYPES: Record<string, string> = {
     scalar: 'scalar', f16: 'f16x2', f16x2: 'f16x2', f16x4: 'f16x4',
     vec2: 'vec2', vec3: 'vec3', vec4: 'vec4', vector: 'vector',
@@ -53,13 +53,20 @@ export class DirectiveScanner {
 
             if (cmd === 'face' && parts.length >= 2) {
                 let type = 'scalar', modIdx = 2;
-                if (parts.length >= 3 && !FACE_MODS.has(parts[2].toLowerCase())) {
-                    type = FACE_TYPES[parts[2].toLowerCase()] || parts[2].toLowerCase();
+                const cand = parts[2]?.toLowerCase();
+                if (parts.length >= 3 && !FACE_MODS.has(cand) && !/^slots=\d+$/.test(cand)) {
+                    type = FACE_TYPES[cand] || cand;
                     modIdx = 3;
                 }
                 const mods = parts.slice(modIdx).map(s => s.toLowerCase());
-                const isPP = mods.includes('pingpong') || mods.includes('sync') || mods.includes('synced');
-                report.directives.faces.push({ name: parts[1], type: type as any, isSynchronized: isPP, isPingPong: isPP });
+                let numSlots: number | undefined;
+                if (mods.includes('triple')) numSlots = 3;
+                for (const mod of mods) {
+                    const sm = mod.match(/^slots=(\d+)$/);
+                    if (sm) numSlots = Math.max(1, parseInt(sm[1], 10));
+                }
+                const isPP = mods.includes('pingpong') || mods.includes('sync') || mods.includes('synced') || (numSlots !== undefined && numSlots > 1);
+                report.directives.faces.push({ name: parts[1], type: type as any, isSynchronized: isPP, isPingPong: isPP, ...(numSlots ? { numSlots } : {}) });
             } else if (cmd === 'global' && parts.length >= 3) {
                 const count = parts[3] ? parseInt(parts[3], 10) : 1;
                 report.directives.globals.push({ name: parts[1], type: parts[2].toLowerCase() as any, count: Number.isNaN(count) ? 1 : count });

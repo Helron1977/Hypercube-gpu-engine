@@ -121,24 +121,6 @@ export interface EngineDescriptor<TFaces = any> {
     };
 }
 
-export interface VirtualObject {
-    id: string;
-    type: 'circle' | 'rect' | 'stencil' | 'ellipse' | 'polygon';
-    position: { x: number; y: number; z?: number };
-    dimensions: { w: number; h: number; d?: number };
-    points?: { x: number; y: number }[];
-    properties: Record<string, number>;
-    influence?: {
-        falloff: 'step' | 'linear' | 'gaussian' | 'inverse-square';
-        radius: number;
-    };
-    rasterMode?: 'replace' | 'add' | 'multiply' | 'max' | 'min';
-    animation?: {
-        velocity?: { x: number; y: number; z?: number };
-    };
-    isBaked?: boolean;
-}
-
 export type StorageMode = 'auto' | 'packed' | 'sharded';
 
 export interface HypercubeConfig<TParams = any> {
@@ -153,7 +135,6 @@ export interface HypercubeConfig<TParams = any> {
     params: TParams;
     storageMode?: StorageMode;
     maxRules?: number;
-    objects?: VirtualObject[];
 }
 
 export interface IGpuContext {

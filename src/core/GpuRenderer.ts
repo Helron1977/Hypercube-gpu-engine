@@ -5,7 +5,7 @@ import { ParityManager } from '../infrastructure/ParityManager';
 const RASTERIZE_WGSL = `
 struct Uniforms {
     chunkNx: u32, chunkNy: u32, chunksX: u32, chunksY: u32,
-    ghosts: u32, strideRow: u32, faceOffset: u32, colormapType: u32,
+    ghostsAndFmt: u32, strideRow: u32, faceOffset: u32, colormapType: u32,
     strideChunk: u32, sliceZ: u32, sliceSize: u32, chunkNz: u32
 };
 @group(0) @binding(0) var<storage, read> data: array<f32>;
@@ -15,14 +15,33 @@ struct Uniforms {
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= u.chunkNx * u.chunksX || id.y >= u.chunkNy * u.chunksY) { return; }
-    let chunkX = id.x / u.chunkNx; let chunkY = id.y / u.chunkNy;
-    let chunkZ = select(0u, u.sliceZ / max(1u, u.chunkNz), u.chunkNz > 1u);
-    let chunkId = (chunkZ * u.chunksY + chunkY) * u.chunksX + chunkX;
-    let localX = id.x % u.chunkNx; let localY = id.y % u.chunkNy;
+    let isSharded = u.strideChunk == 0u;
+    let ghosts = u.ghostsAndFmt & 0xFFFFu;
+    let fmt = u.ghostsAndFmt >> 16u;
+
+    var localX: u32; var localY: u32; var chunkId: u32;
+    var outX: u32; var outY: u32;
+    if (isSharded) {
+        if (id.x >= u.chunkNx || id.y >= u.chunkNy) { return; }
+        localX = id.x; localY = id.y; chunkId = 0u;
+        outX = u.chunksX + id.x; outY = u.chunksY + id.y;
+    } else {
+        if (id.x >= u.chunkNx * u.chunksX || id.y >= u.chunkNy * u.chunksY) { return; }
+        let chunkX = id.x / u.chunkNx; let chunkY = id.y / u.chunkNy;
+        let chunkZ = select(0u, u.sliceZ / max(1u, u.chunkNz), u.chunkNz > 1u);
+        chunkId = (chunkZ * u.chunksY + chunkY) * u.chunksX + chunkX;
+        localX = id.x % u.chunkNx; localY = id.y % u.chunkNy;
+        outX = id.x; outY = id.y;
+    }
     let localZ = select(0u, u.sliceZ % max(1u, u.chunkNz), u.chunkNz > 1u);
-    let zOff = select(0u, (localZ + u.ghosts) * u.sliceSize, u.sliceSize > 0u && (u.chunkNz > 1u || u.sliceZ > 0u));
-    let val = data[(chunkId * u.strideChunk) + u.faceOffset + zOff + (localY + u.ghosts) * u.strideRow + (localX + u.ghosts)];
+    let zOff = select(0u, (localZ + ghosts) * u.sliceSize, u.sliceSize > 0u && (u.chunkNz > 1u || u.sliceZ > 0u));
+    let raw = data[(chunkId * u.strideChunk) + u.faceOffset + zOff + (localY + ghosts) * u.strideRow + (localX + ghosts)];
+
+    var val = raw;
+    if (fmt == 1u) { val = unpack2x16float(bitcast<u32>(raw)).x; }
+    else if (fmt == 2u) { val = unpack2x16float(bitcast<u32>(raw)).y; }
+    else if (fmt == 3u) { val = f32(bitcast<u32>(raw)); }
+    else if (fmt == 4u) { val = f32(bitcast<i32>(raw)); }
 
     var color = vec4f(0.0, 0.0, 0.0, 1.0);
     if (u.colormapType == 4u) { color = lut[u32(clamp(val, 0.0, 1.0) * 255.0)]; }
@@ -30,7 +49,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     else if (u.colormapType == 2u) { color = mix(vec4f(0.02, 0.05, 0.1, 1.0), vec4f(0.0, 1.0, 0.4, 1.0), select(0.0, 1.0, val > 0.1)); }
     else if (u.colormapType == 3u) { let g = clamp(val, 0.0, 1.0); color = vec4f(g, g, g, 1.0); }
     else { let i = clamp(1.0 - val, 0.0, 1.0); color = vec4f(i * 0.2, i * 0.8, i, 1.0); }
-    textureStore(out, vec2i(i32(id.x), i32(id.y)), color);
+    textureStore(out, vec2i(i32(outX), i32(outY)), color);
 }`;
 
 const BLIT_VERT_WGSL = `
@@ -49,6 +68,7 @@ const BLIT_FRAG_WGSL = `
 export class GpuRenderer {
     private rasterPipeline: GPUComputePipeline | null = null;
     private rasterUniformBuffer: GPUBuffer | null = null;
+    private rasterUniformCapacity = 0;
     private readonly rasterUniformData = new Uint32Array(12);
     private lutBuffer: GPUBuffer | null = null;
     private readonly lutFloatData = new Float32Array(1024);
@@ -87,13 +107,13 @@ export class GpuRenderer {
         }
     }
 
-    private makeRasterBindGroup(buf: GPUBuffer, size: number, tex: GPUTexture): GPUBindGroup {
+    private makeRasterBindGroup(buf: GPUBuffer, size: number, tex: GPUTexture, uniformOffset: number = 0): GPUBindGroup {
         return this.device.createBindGroup({
             layout: this.rasterPipeline!.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: buf, offset: 0, size } },
                 { binding: 1, resource: tex.createView() },
-                { binding: 2, resource: { buffer: this.rasterUniformBuffer!, offset: 0, size: 64 } },
+                { binding: 2, resource: { buffer: this.rasterUniformBuffer!, offset: uniformOffset, size: 64 } },
                 { binding: 3, resource: { buffer: this.lutBuffer!, offset: 0, size: 4096 } }
             ]
         });
@@ -110,15 +130,38 @@ export class GpuRenderer {
                 compute: { module: this.device.createShaderModule({ code: RASTERIZE_WGSL }), entryPoint: 'main' }
             });
         }
-        if (!this.rasterUniformBuffer) {
-            this.rasterUniformBuffer = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, label: 'raster_uniform_buffer' });
+        const isSharded = this.buffer.storageMode === 'sharded';
+        const neededUniformBytes = isSharded ? Math.max(1, this.vGrid.chunks.length) * 256 : 64;
+        if (!this.rasterUniformBuffer || this.rasterUniformCapacity < neededUniformBytes) {
+            this.rasterUniformBuffer?.destroy();
+            this.rasterUniformBuffer = this.device.createBuffer({ size: neededUniformBytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, label: 'raster_uniform_buffer' });
+            this.rasterUniformCapacity = neededUniformBytes;
+            this.shardedRasterBindGroups.clear();
+            this.rasterBindGroup = null;
         }
         this.ensureLutBuffer();
 
         const dims = this.vGrid.config.dimensions;
         const chunks = this.vGrid.config.chunks;
-        const comp = Math.max(0, Math.min(options?.component ?? 0, (faces[faceIdx].numComponents || 1) - 1));
-        const faceOffset = this.buffer.getFaceOffset(0, faceIdx, this.parityManager.getFaceIndices(faceName).slotRead) + comp * this.buffer.layout.strideFace;
+        const fm = faces[faceIdx];
+        const reqComp = options?.component ?? 0;
+
+        let storageComp = 0;
+        let dataFmt = 0; // 0=f32, 1=f16_lo, 2=f16_hi, 3=u32, 4=i32
+        if (fm.type === 'f16' || fm.type === 'f16x2') {
+            dataFmt = (reqComp & 1) === 1 ? 2 : 1;
+        } else if (fm.type === 'f16x4') {
+            storageComp = Math.min(1, reqComp >> 1);
+            dataFmt = (reqComp & 1) === 1 ? 2 : 1;
+        } else if (fm.type === 'u32') {
+            dataFmt = 3;
+        } else if (fm.type === 'i32') {
+            dataFmt = 4;
+        } else {
+            storageComp = Math.max(0, Math.min(reqComp, (fm.numComponents || 1) - 1));
+        }
+
+        const faceOffset = this.buffer.getFaceOffset(0, faceIdx, this.parityManager.getFaceIndices(faceName).slotRead) + storageComp * this.buffer.layout.strideFace;
         const cm = (this.vGrid.dataContract.colormap || 'default').toLowerCase();
         const colormapType = this.hasCustomLut ? 4
             : (cm === 'heatmap' || cm === 'inferno') ? 1
@@ -128,13 +171,8 @@ export class GpuRenderer {
         const cx = chunks?.x || 1, cy = chunks?.y || 1, cz = chunks?.z || 1;
         const nz = dims.nz || 1, chunkNz = nz > 1 ? Math.floor(nz / cz) : 1;
         const sliceZ = nz > 1 ? Math.max(0, Math.min(options?.sliceZ ?? 0, nz - 1)) : 0;
-
-        const u = this.rasterUniformData;
-        u[0] = Math.floor(dims.nx / cx); u[1] = Math.floor(dims.ny / cy); u[2] = cx; u[3] = cy;
-        u[4] = this.vGrid.dataContract.requirements.ghosts || 0; u[5] = this.buffer.layout.strideRow;
-        u[6] = faceOffset; u[7] = colormapType; u[8] = this.buffer.layout.strideChunkStandard;
-        u[9] = sliceZ; u[10] = nz > 1 ? this.buffer.layout.sliceSize : 0; u[11] = chunkNz;
-        this.device.queue.writeBuffer(this.rasterUniformBuffer, 0, u);
+        const ghosts = this.vGrid.dataContract.requirements.ghosts || 0;
+        const ghostsAndFmt = (ghosts & 0xFFFF) | ((dataFmt & 0xFFFF) << 16);
 
         const tex = this.buffer.gpuOutputTexture;
         const stale = this.rasterCachedBuffer !== this.buffer.gpuBuffer || this.rasterCachedTexture !== tex;
@@ -145,33 +183,46 @@ export class GpuRenderer {
             this.rasterCachedTexture = tex;
         }
 
-        const runPass = (bg: GPUBindGroup, nx: number, ny: number, label: string) => {
-            const enc = encoder || this.device.createCommandEncoder({ label });
-            const pass = enc.beginComputePass();
-            pass.setPipeline(this.rasterPipeline!);
-            pass.setBindGroup(0, bg);
-            pass.dispatchWorkgroups(Math.ceil(nx / 8), Math.ceil(ny / 8));
-            pass.end();
-            if (!encoder) this.device.queue.submit([enc.finish()]);
-        };
+        const u = this.rasterUniformData;
+        u[4] = ghostsAndFmt; u[5] = this.buffer.layout.strideRow;
+        u[6] = faceOffset; u[7] = colormapType;
+        u[9] = sliceZ; u[10] = nz > 1 ? this.buffer.layout.sliceSize : 0; u[11] = chunkNz;
 
-        if (this.buffer.storageMode === 'sharded') {
+        if (isSharded) {
             const activeZ = nz > 1 ? Math.floor(sliceZ / Math.max(1, chunkNz)) : 0;
+            const enc = encoder || this.device.createCommandEncoder({ label: 'raster_sharded_encoder' });
+            const pass = enc.beginComputePass();
+            pass.setPipeline(this.rasterPipeline);
             for (let i = 0; i < this.vGrid.chunks.length; i++) {
                 const vc = this.vGrid.chunks[i];
                 if (nz > 1 && vc.z !== activeZ) continue;
+                const origin = this.vGrid.getChunkOrigin(vc);
                 const slice = this.buffer.getChunkBuffer(i);
+                const uOff = i * 256;
                 let bg = this.shardedRasterBindGroups.get(i);
-                if (!bg) { bg = this.makeRasterBindGroup(slice.buffer, slice.size, tex); this.shardedRasterBindGroups.set(i, bg); }
-                u[0] = vc.localDimensions.nx; u[1] = vc.localDimensions.ny; u[2] = 1; u[3] = 1; u[8] = 0;
-                this.device.queue.writeBuffer(this.rasterUniformBuffer, 0, u);
-                runPass(bg, vc.localDimensions.nx, vc.localDimensions.ny, `raster_sharded_${i}`);
+                if (!bg) { bg = this.makeRasterBindGroup(slice.buffer, slice.size, tex, uOff); this.shardedRasterBindGroups.set(i, bg); }
+                u[0] = vc.localDimensions.nx; u[1] = vc.localDimensions.ny; u[2] = origin.x; u[3] = origin.y; u[8] = 0;
+                this.device.queue.writeBuffer(this.rasterUniformBuffer, uOff, u);
+                pass.setBindGroup(0, bg);
+                pass.dispatchWorkgroups(Math.ceil(vc.localDimensions.nx / 8), Math.ceil(vc.localDimensions.ny / 8));
             }
+            pass.end();
+            if (!encoder) this.device.queue.submit([enc.finish()]);
             return;
         }
 
-        if (!this.rasterBindGroup) this.rasterBindGroup = this.makeRasterBindGroup(this.buffer.gpuBuffer, this.buffer.gpuBuffer.size, tex);
-        runPass(this.rasterBindGroup, dims.nx, dims.ny, 'raster_encoder');
+        u[0] = Math.floor(dims.nx / cx); u[1] = Math.floor(dims.ny / cy); u[2] = cx; u[3] = cy;
+        u[8] = this.buffer.layout.strideChunkStandard;
+        this.device.queue.writeBuffer(this.rasterUniformBuffer, 0, u);
+        if (!this.rasterBindGroup) this.rasterBindGroup = this.makeRasterBindGroup(this.buffer.gpuBuffer, this.buffer.gpuBuffer.size, tex, 0);
+
+        const enc = encoder || this.device.createCommandEncoder({ label: 'raster_encoder' });
+        const pass = enc.beginComputePass();
+        pass.setPipeline(this.rasterPipeline);
+        pass.setBindGroup(0, this.rasterBindGroup);
+        pass.dispatchWorkgroups(Math.ceil(dims.nx / 8), Math.ceil(dims.ny / 8));
+        pass.end();
+        if (!encoder) this.device.queue.submit([enc.finish()]);
     }
 
     public async render(canvas: HTMLCanvasElement, encoder?: GPUCommandEncoder): Promise<void> {
@@ -213,7 +264,7 @@ export class GpuRenderer {
     }
 
     public destroy(): void {
-        this.rasterUniformBuffer?.destroy(); this.rasterUniformBuffer = null;
+        this.rasterUniformBuffer?.destroy(); this.rasterUniformBuffer = null; this.rasterUniformCapacity = 0;
         this.lutBuffer?.destroy(); this.lutBuffer = null; this.hasCustomLut = false;
         this.rasterPipeline = null; this.rasterBindGroup = null; this.shardedRasterBindGroups.clear();
         this.rasterCachedBuffer = null; this.rasterCachedTexture = null;

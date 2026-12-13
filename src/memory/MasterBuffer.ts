@@ -111,10 +111,16 @@ export class MasterBuffer implements IMasterBuffer {
     public get hostMemory(): HostMemory { return this.ensureHostMirror(); }
     public get hasStagingBuffer(): boolean { return this._stagingBuffer !== undefined; }
     public get stagingBuffer(): GPUBuffer {
-        if (!this._stagingBuffer) {
+        return this._stagingBuffer || this.ensureStagingBuffer(Math.max(this.layout.standardByteLength + this.layout.atomicByteLength, 65536));
+    }
+
+    private ensureStagingBuffer(minBytes: number): GPUBuffer {
+        const size = Math.max(minBytes, 16);
+        if (!this._stagingBuffer || this._stagingBuffer.size < size) {
+            this._stagingBuffer?.destroy();
             this._stagingBuffer = this.context.device.createBuffer({
                 label: 'hypercube_unified_staging',
-                size: Math.max(this.layout.standardByteLength + this.layout.atomicByteLength, 65536),
+                size,
                 usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
             });
         }
@@ -160,7 +166,7 @@ export class MasterBuffer implements IMasterBuffer {
                 label: 'hypercube_output_texture',
                 size: [dims.nx, dims.ny, dims.nz || 1],
                 format: 'rgba8unorm',
-                usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
+                usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC
             });
         }
         return this._outputTexture;
@@ -213,59 +219,52 @@ export class MasterBuffer implements IMasterBuffer {
     }
 
     public async syncFacesToHost(faces: (string | number)[]): Promise<void> {
-        const device = this.context.device;
-        const mappings = this.layout.getFaceMappingsSnapshot();
-        const chunks = this.vGrid.chunks;
-        const staging = this.stagingBuffer;
-        const enc = device.createCommandEncoder();
-
-        const resolved: number[] = [];
-        for (const ref of faces) {
-            const idx = typeof ref === 'string' ? mappings.findIndex(f => f.name === ref) : ref;
-            if (idx !== -1) resolved.push(idx);
-        }
-
-        for (const faceIdx of resolved) {
-            const binding = this.layout.getBinding(faceIdx);
-            const m = mappings[faceIdx];
-            const bytesPerSlot = m.numComponents * this.layout.strideFace * 4;
-            for (let s = 0; s < m.numSlots; s++) {
-                for (let c = 0; c < chunks.length; c++) {
-                    const cpuOff = this.layout.getLogicalFaceOffset(c, faceIdx, s) * 4;
-                    let src: GPUBuffer | undefined;
-                    let gpuOff: number;
-                    if (binding === 0 && this.storageMode === 'sharded') {
-                        src = this.getChunkBuffer(c).buffer;
-                        gpuOff = this.layout.getFaceOffset(0, faceIdx, s) * 4;
-                    } else {
-                        src = binding === 0 ? this._gpuBuffer : this._gpuAtomicBuffer;
-                        gpuOff = this.layout.getPhysicalFaceOffset(c, faceIdx, s) * 4;
-                    }
-                    if (src) enc.copyBufferToBuffer(src, gpuOff, staging, cpuOff, bytesPerSlot);
-                }
-            }
-        }
-        device.queue.submit([enc.finish()]);
-        await device.queue.onSubmittedWorkDone();
-
         while (this.stagingLock) await this.stagingLock;
         let release!: () => void;
         this.stagingLock = new Promise(r => { release = r; });
+
+        const device = this.context.device;
+        const mappings = this.layout.getFaceMappingsSnapshot();
+        const chunks = this.vGrid.chunks;
+
+        const copies: { src: GPUBuffer; gpuOff: number; stageOff: number; hostOff: number; bytes: number; isStd: boolean }[] = [];
+        let stageCursor = 0;
+        for (const ref of faces) {
+            const faceIdx = typeof ref === 'string' ? mappings.findIndex(f => f.name === ref) : ref;
+            if (faceIdx === -1) continue;
+            const binding = this.layout.getBinding(faceIdx);
+            const m = mappings[faceIdx];
+            const bytes = m.numComponents * this.layout.strideFace * 4;
+            for (let s = 0; s < m.numSlots; s++) {
+                for (let c = 0; c < chunks.length; c++) {
+                    const src = (binding === 0 && this.storageMode === 'sharded')
+                        ? this.getChunkBuffer(c).buffer
+                        : (binding === 0 ? this._gpuBuffer : this._gpuAtomicBuffer);
+                    if (!src) continue;
+                    const gpuOff = (binding === 0 && this.storageMode === 'sharded')
+                        ? this.layout.getFaceOffset(0, faceIdx, s) * 4
+                        : this.layout.getPhysicalFaceOffset(c, faceIdx, s) * 4;
+                    copies.push({ src, gpuOff, stageOff: stageCursor, hostOff: this.layout.getFaceOffset(c, faceIdx, s) * 4, bytes, isStd: binding === 0 });
+                    stageCursor += bytes;
+                }
+            }
+        }
+
+        if (copies.length === 0) { this.stagingLock = null; release(); return; }
+        const staging = this.ensureStagingBuffer(stageCursor);
+        const enc = device.createCommandEncoder();
+        for (const op of copies) enc.copyBufferToBuffer(op.src, op.gpuOff, staging, op.stageOff, op.bytes);
+        device.queue.submit([enc.finish()]);
+        await device.queue.onSubmittedWorkDone();
+
         try {
-            if ((device as any).isNative || device.label === 'native_node_device') await new Promise(r => setTimeout(r, 50));
             await staging.mapAsync(GPUMapMode.READ);
             const view = new Uint8Array(staging.getMappedRange());
             const mem = this.ensureHostMirror();
-            for (const faceIdx of resolved) {
-                const m = mappings[faceIdx];
-                const dst = new Uint8Array(this.layout.getBinding(faceIdx) === 0 ? mem.standard : mem.atomic);
-                const bytesPerSlot = m.numComponents * this.layout.strideFace * 4;
-                for (let s = 0; s < m.numSlots; s++) {
-                    for (let c = 0; c < chunks.length; c++) {
-                        const stOff = this.layout.getLogicalFaceOffset(c, faceIdx, s) * 4;
-                        dst.set(view.subarray(stOff, stOff + bytesPerSlot), this.layout.getFaceOffset(c, faceIdx, s) * 4);
-                    }
-                }
+            const stdDst = new Uint8Array(mem.standard);
+            const atomDst = new Uint8Array(mem.atomic);
+            for (const op of copies) {
+                (op.isStd ? stdDst : atomDst).set(view.subarray(op.stageOff, op.stageOff + op.bytes), op.hostOff);
             }
         } finally {
             staging.unmap();

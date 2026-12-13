@@ -586,4 +586,94 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
 
         eng.destroy();
     });
+
+    it('should execute 3-slot triple-buffered recurrence (read_u_Old, read_u_Now, write_u_Next) on real GPU hardware', async () => {
+        const wgsl = `
+            // @grid 4x4
+            // @face u scalar slots=3
+            // @rule fib fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let curr = read_u_Now(id.x, id.y);
+                let prev = read_u_Old(id.x, id.y);
+                write_u_Next(id.x, id.y, curr + prev);
+            }
+        `;
+        const eng = await GpuCoreFactory.build('TripleBufferFibE2E', wgsl, {}, false, context);
+        expect(eng.vGrid.dataContract.getFace('u')!.numSlots).toBe(3);
+
+        // At tick=0: slotRead=0 (Now), slotWrite=1 (Next), slotOld=2 (Old)
+        // Set u(0) = 1.0 in slot 0 (Now) and u(-1) = 1.0 in slot 2 (Old) -> Fibonacci: 1, 1 -> 2, 3, 5, 8
+        await eng.io.writeInnerFace('chunk_0_0_0', 'u', new Float32Array(16).fill(1.0), 0, false);
+        await eng.io.writeInnerFace('chunk_0_0_0', 'u', new Float32Array(16).fill(1.0), 2, false);
+        eng.io.syncToDevice();
+
+        await eng.step(4); // tick 0->1 (2), 1->2 (3), 2->3 (5), 3->4 (8)
+        const out = await eng.readFace('u');
+        expect(out[0]).toBe(8.0);
+        expect(out[15]).toBe(8.0);
+        eng.destroy();
+    });
+
+    it('should rasterize sharded 2x2 f16x2 field into exact RGBA quadrants on real GPU hardware', async () => {
+        const wgsl = `
+            // @grid 16x16
+            // @chunks 2x2
+            // @colormap grayscale
+            // @face ab f16x2 pingpong
+            // @rule noop fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
+        `;
+        const { packF16x2 } = await import('../../src/index');
+        const eng = await GpuCoreFactory.build('ShardedF16RasterE2E', wgsl, { storageMode: 'sharded' }, false, context);
+        expect(eng.buffer.storageMode).toBe('sharded');
+
+        // Encode 4 distinct values in the 4 quadrants:
+        // top-left (0..7, 0..7): 0.25 | top-right (8..15, 0..7): 0.50
+        // bottom-left (0..7, 8..15): 0.75 | bottom-right (8..15, 8..15): 1.00
+        // Put the quadrant value in component 1 (high f16) and 0.0 in component 0 (low f16)
+        const data = new Float32Array(16 * 16);
+        for (let y = 0; y < 16; y++) {
+            for (let x = 0; x < 16; x++) {
+                const q = (y >= 8 ? 2 : 0) + (x >= 8 ? 1 : 0);
+                const v = (q + 1) * 0.25;
+                data[y * 16 + x] = packF16x2(0.0, v);
+            }
+        }
+        await eng.writeFace('ab', data, undefined, true);
+        await eng.rasterize('ab', undefined, { component: 1 });
+
+        // Read back 16x16 rgba8unorm gpuOutputTexture (bytesPerRow must be multiple of 256)
+        const device = context.device;
+        const bytesPerRow = 256;
+        const readBuf = device.createBuffer({
+            size: bytesPerRow * 16,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+        const enc = device.createCommandEncoder();
+        enc.copyTextureToBuffer(
+            { texture: eng.buffer.gpuOutputTexture },
+            { buffer: readBuf, bytesPerRow },
+            [16, 16, 1]
+        );
+        device.queue.submit([enc.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        await readBuf.mapAsync(GPUMapMode.READ);
+        const pixels = new Uint8Array(readBuf.getMappedRange());
+
+        const sampleR = (x: number, y: number) => pixels[y * bytesPerRow + x * 4];
+        expect(sampleR(2, 2)).toBeGreaterThanOrEqual(62);   // ~64 (0.25 * 255)
+        expect(sampleR(2, 2)).toBeLessThanOrEqual(66);
+        expect(sampleR(12, 2)).toBeGreaterThanOrEqual(126); // ~128 (0.50 * 255)
+        expect(sampleR(12, 2)).toBeLessThanOrEqual(130);
+        expect(sampleR(2, 12)).toBeGreaterThanOrEqual(189); // ~191 (0.75 * 255)
+        expect(sampleR(2, 12)).toBeLessThanOrEqual(193);
+        expect(sampleR(12, 12)).toBe(255);                  // 255 (1.00 * 255)
+
+        readBuf.unmap();
+        readBuf.destroy();
+        eng.destroy();
+    });
 });

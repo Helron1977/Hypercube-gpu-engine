@@ -14,17 +14,24 @@ export interface GpuShape {
 }
 
 export class ShapeSubsystem {
-    private shapeBuffer: GPUBuffer;
+    private shapeBuffer: GPUBuffer | null = null;
     private readonly maxShapes = 1024;
     private readonly shapeSize = 128;
     private shapes: GpuShape[] = [];
 
-    constructor(private device: GPUDevice, _context?: IGpuContext) {
-        this.shapeBuffer = device.createBuffer({
-            size: this.maxShapes * this.shapeSize,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-            label: 'sovereign_shape_buffer'
-        });
+    constructor(private device: GPUDevice, _context?: IGpuContext) {}
+
+    public get hasBuffer(): boolean { return this.shapeBuffer !== null; }
+
+    private ensureBuffer(): GPUBuffer {
+        if (!this.shapeBuffer) {
+            this.shapeBuffer = this.device.createBuffer({
+                size: this.maxShapes * this.shapeSize,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                label: 'sovereign_shape_buffer'
+            });
+        }
+        return this.shapeBuffer;
     }
 
     public add(shape: Partial<GpuShape>): void {
@@ -41,6 +48,7 @@ export class ShapeSubsystem {
     }
 
     public update(): void {
+        const buf = this.ensureBuffer();
         const data = new ArrayBuffer(this.maxShapes * this.shapeSize);
         const v = new DataView(data);
         this.shapes.slice(0, this.maxShapes).forEach((s, i) => {
@@ -58,12 +66,12 @@ export class ShapeSubsystem {
                 v.setFloat32(o + 44 + p * 8, pt.y, true);
             }
         });
-        this.device.queue.writeBuffer(this.shapeBuffer, 0, data);
+        this.device.queue.writeBuffer(buf, 0, data);
     }
 
-    public get gpuBuffer(): GPUBuffer { return this.shapeBuffer; }
+    public get gpuBuffer(): GPUBuffer { return this.ensureBuffer(); }
     public get count(): number { return this.shapes.length; }
-    public destroy(): void { this.shapeBuffer.destroy(); }
+    public destroy(): void { this.shapeBuffer?.destroy(); this.shapeBuffer = null; }
 }
 
 const SEED_WGSL = `

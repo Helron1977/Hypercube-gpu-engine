@@ -48,8 +48,9 @@ export class GpuCoreFactory {
         }
 
         const engineFaces: any[] = report.directives.faces.map(f => {
-            const isPP = !!(f.isPingPong || f.isSynchronized);
-            return { name: f.name, type: f.type || 'scalar', isSynchronized: isPP, isPingPong: isPP, numSlots: isPP ? 2 : 1 };
+            const numSlots = f.numSlots || ((f.isPingPong || f.isSynchronized) ? 2 : 1);
+            const isPP = !!(f.isPingPong || f.isSynchronized || numSlots > 1);
+            return { name: f.name, type: f.type || 'scalar', isSynchronized: isPP, isPingPong: isPP, numSlots };
         });
 
         const rules: any[] = [];

@@ -1,7 +1,7 @@
 {
   "name": "hypercube-gpu-core",
-  "version": "7.0.0-core",
-  "description": "Deterministic WebGPU compute core framework (v7-core clean).",
+  "version": "8.0.0-core",
+  "description": "Deterministic WebGPU compute core framework (v8-core).",
   "type": "module",
   "main": "./dist/hypercube-gpu-core.js",
   "types": "./dist/src/index.d.ts",

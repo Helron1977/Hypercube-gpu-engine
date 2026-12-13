@@ -65,9 +65,11 @@ fn getIndex3D(x: u32, y: u32, z: u32) -> u32 { return (z + ${g}) * ${ss} + (y + 
         }
 
         const mappings: ShaderResourceMapping[] = faces.map(f => {
-            const needsRot = (f as any).isPingPong || (f as any).requiresSync || (f as any).numSlots > 1
-                || source.includes(`_${f.name}_Now`) || source.includes(`_${f.name}_Next`);
-            return { name: f.name, type: f.type || 'f32', pointerOffset: f.pointerOffset, numSlots: needsRot ? 2 : 1, numComponents: (f as any).numComponents || 1 };
+            const declaredSlots = (f as any).numSlots || 0;
+            const needsRot = (f as any).isPingPong || (f as any).requiresSync || declaredSlots > 1
+                || source.includes(`_${f.name}_Now`) || source.includes(`_${f.name}_Next`) || source.includes(`_${f.name}_Old`);
+            const numSlots = Math.max(declaredSlots, needsRot ? 2 : 1);
+            return { name: f.name, type: f.type || 'f32', pointerOffset: f.pointerOffset, numSlots, numComponents: (f as any).numComponents || 1 };
         });
         composer.add(new WgslAccessorBlock(mappings, is3D, hasGeom));
 

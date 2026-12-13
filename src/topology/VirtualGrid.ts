@@ -1,4 +1,4 @@
-import { BoundaryRole, GridBoundaries, Dimension3D, VirtualObject, HypercubeConfig, EngineDescriptor } from '../infrastructure/types';
+import { BoundaryRole, GridBoundaries, Dimension3D, HypercubeConfig, EngineDescriptor } from '../infrastructure/types';
 import { DataContract } from '../infrastructure/DataContract';
 
 export class ChunkId {
@@ -68,7 +68,6 @@ export interface IVirtualGrid<TParams = any> {
     readonly chunks: VirtualChunk[];
     findChunkAt(x: number, y: number, z?: number): VirtualChunk | undefined;
     getChunkOrigin(chunk: VirtualChunk): { x: number; y: number; z: number };
-    getObjectsInChunk(chunk: VirtualChunk, t?: number): VirtualObject[];
 }
 
 export interface IMasterBuffer {
@@ -229,21 +228,5 @@ export class VirtualGrid implements IVirtualGrid {
             if (c.x === chunk.x && c.y === chunk.y && c.z < chunk.z) z += c.localDimensions.nz || 1;
         }
         return { x, y, z };
-    }
-
-    getObjectsInChunk(chunk: VirtualChunk, t: number = 0): VirtualObject[] {
-        if (!this.config.objects) return [];
-        const { x: x0, y: y0, z: z0 } = this.getChunkOrigin(chunk);
-        const x1 = x0 + chunk.localDimensions.nx, y1 = y0 + chunk.localDimensions.ny, z1 = z0 + (chunk.localDimensions.nz || 1);
-        return this.config.objects.filter(obj => {
-            const vel = obj.animation?.velocity;
-            const px = obj.position.x + (vel?.x || 0) * t;
-            const py = obj.position.y + (vel?.y || 0) * t;
-            const pz = (obj.position.z || 0) + (vel?.z || 0) * t;
-            const r = obj.influence?.radius || 0;
-            return !(px + obj.dimensions.w + r < x0 || px - r > x1
-                  || py + obj.dimensions.h + r < y0 || py - r > y1
-                  || pz + (obj.dimensions.d || 0) + r < z0 || pz - r > z1);
-        });
     }
 }
