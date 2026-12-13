@@ -10,7 +10,7 @@ import { ParityManager } from '../../../src/infrastructure/ParityManager';
 import { MasterBuffer } from '../../../src/memory/MasterBuffer';
 import { HypercubeGPUContext } from '../../../src/gpu/HypercubeGPUContext';
 import { GpuBoundarySynchronizer } from '../../../src/topology/GpuBoundarySynchronizer';
-import { ShapeSubsystem } from '../../../src/core/ShapeSubsystem';
+import { ShapeSubsystem } from '../../../src/index';
 import { SessionManager } from '../../../mcp/SessionManager';
 import { ChunkId } from '../../../src/index';
 

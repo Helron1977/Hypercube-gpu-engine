@@ -5,7 +5,7 @@ import { GpuDispatcher } from './GpuDispatcher';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { GpuIoSubsystem } from './GpuIoSubsystem';
 import { ComputeGraph } from './ComputeGraph';
-import { ShapeSubsystem } from './ShapeSubsystem';
+import { ShapeSubsystem } from './GpuSeeder';
 
 interface ParamMeta { value: number; min?: number; max?: number; }
 

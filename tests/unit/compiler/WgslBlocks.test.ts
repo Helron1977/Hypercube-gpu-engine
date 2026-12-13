@@ -5,9 +5,9 @@ import {
     WgslAccessorBlock,
     WgslAtomicBlock,
     WgslGlobalBlock,
-    WgslReductionBlock
+    WgslReductionBlock,
+    WgslComposer
 } from '../../../src/infrastructure/wgsl/WgslBlocks';
-import { WgslComposer } from '../../../src/infrastructure/wgsl/WgslComposer';
 
 describe('WgslBlocks Certification (Canonical 4-Pipe)', () => {
 

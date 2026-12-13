@@ -8,9 +8,8 @@ import { PipelineCache } from '../compiler/PipelineCache';
 import { CompileGeometrySpec } from '../infrastructure/wgsl/WgslBlocks';
 import { GpuBoundarySynchronizer } from '../topology/GpuBoundarySynchronizer';
 import { DataContract } from '../infrastructure/DataContract';
-import { ShapeSubsystem } from './ShapeSubsystem';
 import { GpuRenderer } from './GpuRenderer';
-import { GpuSeeder } from './GpuSeeder';
+import { GpuSeeder, ShapeSubsystem } from './GpuSeeder';
 
 export class GpuDispatcher {
     public readonly dataContract: DataContract;

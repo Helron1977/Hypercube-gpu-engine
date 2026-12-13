@@ -1,9 +1,6 @@
 import { EngineFace, EngineGlobal, HypercubeParameter } from '../infrastructure/types';
 
-export interface TileDirective {
-    face: string;
-    halo: number;
-}
+export interface TileDirective { face: string; halo: number; }
 
 export interface ShaderReport {
     usesAtomics: boolean;
@@ -25,354 +22,145 @@ export interface ShaderReport {
     errors: string[];
 }
 
-const KNOWN_FACE_MODIFIERS = new Set(['sync', 'synced', 'pingpong']);
-const FACE_TYPE_NORMALIZATION: Record<string, string> = {
-    scalar: 'scalar',
-    f16: 'f16x2',
-    f16x2: 'f16x2',
-    f16x4: 'f16x4',
-    vec2: 'vec2',
-    vec3: 'vec3',
-    vec4: 'vec4',
-    vector: 'vector',
-    tensor: 'tensor',
-    tensor3d: 'tensor3D',
-    field: 'field',
-    atomic_i32: 'atomic_i32',
-    atomic_f32: 'atomic_f32',
-    f32: 'f32',
-    i32: 'i32',
-    u32: 'u32'
+const FACE_MODS = new Set(['sync', 'synced', 'pingpong']);
+const FACE_TYPES: Record<string, string> = {
+    scalar: 'scalar', f16: 'f16x2', f16x2: 'f16x2', f16x4: 'f16x4',
+    vec2: 'vec2', vec3: 'vec3', vec4: 'vec4', vector: 'vector',
+    tensor: 'tensor', tensor3d: 'tensor3D', field: 'field',
+    atomic_i32: 'atomic_i32', atomic_f32: 'atomic_f32', f32: 'f32', i32: 'i32', u32: 'u32'
 };
+const VALID_SIDES = new Set(['all', 'left', 'right', 'top', 'bottom', 'front', 'back']);
+const VALID_ROLES = new Set(['joint', 'wall', 'periodic', 'absorbing', 'clamped', 'dirichlet', 'neumann', 'symmetry', 'inflow', 'outflow', 'moving_wall']);
+const NUM_RE = '[+-]?\\d*\\.?\\d+(?:[eE][+-]?\\d+)?';
 
-/**
- * Zero-dependency WGSL directive parser and lexical dependency scanner.
- */
 export class DirectiveScanner {
     public scan(source: string): ShaderReport {
-        const report = this.createEmptyReport();
-        if (!source || source.trim() === '') return report;
+        const report: ShaderReport = {
+            usesAtomics: false, usesGlobals: false, usedFaces: new Set(), usedGlobals: new Set(),
+            directives: { faces: [], globals: [], params: {}, grid: { x: 1, y: 1, z: 1 }, chunks: { x: 1, y: 1, z: 1 }, boundaries: {}, ghosts: 0, rules: [], tiles: [] },
+            errors: []
+        };
+        if (!source || !source.trim()) return report;
 
-        // 1. Lexical isolation: mask block comments and string literals before directive scanning
-        const withoutBlockCommentsAndStrings = this.stripBlockCommentsAndStrings(source);
-        const lines = withoutBlockCommentsAndStrings.split('\n');
-
-        for (const line of lines) {
-            const match = line.match(/^\s*\/\/\s*@(.*)$/);
-            if (!match) continue;
-
-            const content = match[1].trim();
+        const masked = this.maskBlockCommentsAndStrings(source);
+        for (const line of masked.split('\n')) {
+            const m = line.match(/^\s*\/\/\s*@(.*)$/);
+            if (!m) continue;
+            const content = m[1].trim();
             if (!content) continue;
-
             const parts = content.split(/\s+/);
             const cmd = parts[0].toLowerCase();
 
-            switch (cmd) {
-                case 'face':
-                    this.parseFaceDirective(parts, report);
-                    break;
-                case 'global':
-                    this.parseGlobalDirective(parts, report);
-                    break;
-                case 'param':
-                    this.parseParamDirective(content, report);
-                    break;
-                case 'colormap':
-                    report.directives.colormap = parts[1] || 'default';
-                    break;
-                case 'grid':
-                case 'chunks':
-                    this.parseGridDirective(content, cmd, report);
-                    break;
-                case 'rule':
-                    this.parseRuleDirective(parts, report);
-                    break;
-                case 'tile':
-                    this.parseTileDirective(parts, report);
-                    break;
-                case 'boundary':
-                    this.parseBoundaryDirective(content, report);
-                    break;
-                case 'ghosts': {
-                    const parsed = parseInt(parts[1], 10);
-                    if (!Number.isNaN(parsed)) report.directives.ghosts = parsed;
-                    break;
+            if (cmd === 'face' && parts.length >= 2) {
+                let type = 'scalar', modIdx = 2;
+                if (parts.length >= 3 && !FACE_MODS.has(parts[2].toLowerCase())) {
+                    type = FACE_TYPES[parts[2].toLowerCase()] || parts[2].toLowerCase();
+                    modIdx = 3;
                 }
+                const mods = parts.slice(modIdx).map(s => s.toLowerCase());
+                const isPP = mods.includes('pingpong') || mods.includes('sync') || mods.includes('synced');
+                report.directives.faces.push({ name: parts[1], type: type as any, isSynchronized: isPP, isPingPong: isPP });
+            } else if (cmd === 'global' && parts.length >= 3) {
+                const count = parts[3] ? parseInt(parts[3], 10) : 1;
+                report.directives.globals.push({ name: parts[1], type: parts[2].toLowerCase() as any, count: Number.isNaN(count) ? 1 : count });
+            } else if (cmd === 'param') {
+                this.parseParam(content, report);
+            } else if (cmd === 'colormap') {
+                report.directives.colormap = parts[1] || 'default';
+            } else if (cmd === 'grid' || cmd === 'chunks') {
+                const gm = content.match(/(\d+)\s*x\s*(\d+)(?:\s*x\s*(\d+))?/i);
+                if (gm) report.directives[cmd] = { x: +gm[1], y: +gm[2], z: +(gm[3] || 1) };
+            } else if (cmd === 'rule' && parts.length >= 4 && parts[2].toLowerCase() === 'fn') {
+                report.directives.rules.push({ name: parts[1], entryPoint: parts[3] });
+            } else if (cmd === 'tile' && parts.length >= 2) {
+                const h = parts[2] ? parseInt(parts[2], 10) : 1;
+                report.directives.tiles.push({ face: parts[1], halo: Number.isNaN(h) || h < 1 ? 1 : h });
+            } else if (cmd === 'boundary') {
+                this.parseBoundary(content, report);
+            } else if (cmd === 'ghosts') {
+                const g = parseInt(parts[1], 10);
+                if (!Number.isNaN(g)) report.directives.ghosts = g;
             }
         }
 
-        // 2. Fast lexical dependency analysis on comment-free, string-free WGSL code
-        const codeOnly = this.stripAllComments(source);
-        if (codeOnly.trim().length > 0) {
-            this.scanDependencies(codeOnly, report);
-        }
-
+        const codeOnly = masked.replace(/\/\/[^\n]*/g, '');
+        if (codeOnly.trim().length > 0) this.scanDependencies(codeOnly, report);
         return report;
     }
 
-    /**
-     * Strips block comments (preserving line count) and string literals so directives
-     * embedded in comments or strings cannot leak. Line comments (// ...) are kept intact.
-     */
-    private stripBlockCommentsAndStrings(source: string): string {
-        let out = '';
-        let i = 0;
-        const len = source.length;
-
+    private maskBlockCommentsAndStrings(src: string): string {
+        let out = '', i = 0, len = src.length;
         while (i < len) {
-            const ch = source[i];
-            const next = source[i + 1];
-
-            if (ch === '/' && next === '/') {
-                while (i < len && source[i] !== '\n') {
-                    out += source[i++];
-                }
-                continue;
-            }
-
-            if (ch === '/' && next === '*') {
+            const c = src[i], n = src[i + 1];
+            if (c === '/' && n === '/') { while (i < len && src[i] !== '\n') out += src[i++]; continue; }
+            if (c === '/' && n === '*') {
                 i += 2;
-                while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-                    out += source[i] === '\n' ? '\n' : ' ';
-                    i++;
-                }
+                while (i < len && !(src[i] === '*' && src[i + 1] === '/')) { out += src[i] === '\n' ? '\n' : ' '; i++; }
                 if (i < len) i += 2;
                 continue;
             }
-
-            if (ch === '"' || ch === "'") {
-                const quote = ch;
-                out += ' ';
-                i++;
-                while (i < len && source[i] !== quote) {
-                    if (source[i] === '\\' && i + 1 < len) {
-                        i += 2;
-                        out += '  ';
-                    } else {
-                        out += source[i] === '\n' ? '\n' : ' ';
-                        i++;
-                    }
+            if (c === '"' || c === "'") {
+                const q = c; out += ' '; i++;
+                while (i < len && src[i] !== q) {
+                    if (src[i] === '\\' && i + 1 < len) { i += 2; out += '  '; }
+                    else { out += src[i] === '\n' ? '\n' : ' '; i++; }
                 }
-                if (i < len) {
-                    out += ' ';
-                    i++;
-                }
+                if (i < len) { out += ' '; i++; }
                 continue;
             }
-
-            out += ch;
-            i++;
+            out += c; i++;
         }
-
         return out;
     }
 
-    private stripAllComments(source: string): string {
-        return this.stripBlockCommentsAndStrings(source).replace(/\/\/[^\n]*/g, '');
-    }
-
-    private scanDependencies(codeOnly: string, report: ShaderReport): void {
-        const tokenRegex = /\b[a-zA-Z_]\w*\b/g;
-        let match: RegExpExecArray | null;
-
-        while ((match = tokenRegex.exec(codeOnly)) !== null) {
-            const name = match[0];
-
-            if (name === 'sync_pipe' || name.startsWith('atomic') || name.includes('atomic')) {
-                report.usesAtomics = true;
-            }
-
-            if (
-                name === 'control_pipe' ||
-                name.startsWith('read_global_') ||
-                name.startsWith('write_global_') ||
-                name.startsWith('atomicAdd_global_')
-            ) {
+    private scanDependencies(code: string, report: ShaderReport): void {
+        const re = /\b[a-zA-Z_]\w*\b/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(code)) !== null) {
+            const name = m[0];
+            if (name === 'sync_pipe' || name.includes('atomic')) report.usesAtomics = true;
+            if (name === 'control_pipe' || /^(?:read|write|atomicAdd)_global_/.test(name)) {
                 report.usesGlobals = true;
-                const globalMatch = name.match(/^(?:read|write|atomicAdd)_global_(.+)$/);
-                if (globalMatch && globalMatch[1]) {
-                    report.usedGlobals.add(globalMatch[1]);
-                }
+                const gm = name.match(/^(?:read|write|atomicAdd)_global_(.+)$/);
+                if (gm?.[1]) report.usedGlobals.add(gm[1]);
             }
-
-            if (
-                (name.startsWith('read_') ||
-                    name.startsWith('write_') ||
-                    name.startsWith('read4_') ||
-                    name.startsWith('write4_') ||
-                    name.startsWith('atomicAdd_')) &&
-                !name.includes('_global_') &&
-                !name.startsWith('read_tile_')
-            ) {
-                const faceMatch = name.match(/^(?:read|write|read4|write4|atomicAdd)_([a-zA-Z0-9]+)(?:_.*)?$/);
-                if (faceMatch && faceMatch[1]) {
-                    report.usedFaces.add(faceMatch[1]);
-                }
+            if (/^(?:read|write|read4|write4|atomicAdd)_/.test(name) && !name.includes('_global_') && !name.startsWith('read_tile_')) {
+                const fm = name.match(/^(?:read|write|read4|write4|atomicAdd)_([a-zA-Z0-9]+)(?:_.*)?$/);
+                if (fm?.[1]) report.usedFaces.add(fm[1]);
             }
         }
     }
 
-    private createEmptyReport(): ShaderReport {
-        return {
-            usesAtomics: false,
-            usesGlobals: false,
-            usedFaces: new Set(),
-            usedGlobals: new Set(),
-            directives: {
-                faces: [],
-                globals: [],
-                params: {},
-                grid: { x: 1, y: 1, z: 1 },
-                chunks: { x: 1, y: 1, z: 1 },
-                boundaries: {},
-                ghosts: 0,
-                rules: [],
-                tiles: []
-            },
-            errors: []
-        };
-    }
-
-    private parseFaceDirective(parts: string[], report: ShaderReport): void {
-        if (parts.length < 2) return;
-        const name = parts[1];
-        let type = 'scalar';
-        let modStartIndex = 2;
-
-        if (parts.length >= 3) {
-            const candidate = parts[2].toLowerCase();
-            if (!KNOWN_FACE_MODIFIERS.has(candidate)) {
-                type = FACE_TYPE_NORMALIZATION[candidate] || candidate;
-                modStartIndex = 3;
-            }
-        }
-
-        const modifiers = parts.slice(modStartIndex).map(m => m.toLowerCase());
-        const hasSync = modifiers.includes('sync') || modifiers.includes('synced');
-        const hasPP = modifiers.includes('pingpong');
-        const isPP = hasPP || hasSync;
-
-        report.directives.faces.push({
-            name,
-            type: type as any,
-            isSynchronized: isPP,
-            isPingPong: isPP
-        });
-    }
-
-    private parseGlobalDirective(parts: string[], report: ShaderReport): void {
-        if (parts.length < 3) return;
-        const name = parts[1];
-        const type = parts[2].toLowerCase();
-        const count = parts[3] ? parseInt(parts[3], 10) : 1;
-        report.directives.globals.push({
-            name,
-            type: type as any,
-            count: Number.isNaN(count) ? 1 : count
-        });
-    }
-
-    private parseGridDirective(args: string, cmd: string, report: ShaderReport): void {
-        const match = args.match(/(\d+)\s*x\s*(\d+)(?:\s*x\s*(\d+))?/i);
-        if (match) {
-            const dims = {
-                x: parseInt(match[1], 10),
-                y: parseInt(match[2], 10),
-                z: parseInt(match[3] || '1', 10)
-            };
-            if (cmd === 'grid') report.directives.grid = dims;
-            else report.directives.chunks = dims;
-        }
-    }
-
-    private parseRuleDirective(parts: string[], report: ShaderReport): void {
-        if (parts.length >= 4 && parts[2].toLowerCase() === 'fn') {
-            report.directives.rules.push({ name: parts[1], entryPoint: parts[3] });
-        }
-    }
-
-    private parseTileDirective(parts: string[], report: ShaderReport): void {
-        if (parts.length < 2) return;
-        const face = parts[1];
-        const parsedHalo = parts[2] ? parseInt(parts[2], 10) : 1;
-        const halo = Number.isNaN(parsedHalo) || parsedHalo < 1 ? 1 : parsedHalo;
-        report.directives.tiles.push({ face, halo });
-    }
-
-    private parseBoundaryDirective(content: string, report: ShaderReport): void {
-        // Syntax: // @boundary <all|left|right|top|bottom|front|back> <role> [val1, val2 | factor=x | value=y]
-        const validSides = new Set(['all', 'left', 'right', 'top', 'bottom', 'front', 'back']);
-        const validRoles = new Set([
-            'joint', 'wall', 'periodic', 'absorbing', 'clamped',
-            'dirichlet', 'neumann', 'symmetry', 'inflow', 'outflow', 'moving_wall'
-        ]);
-        const match = content.match(/^boundary\s+(\w+)\s+(\w+)(.*)$/i);
-        if (!match) return;
-
-        const side = match[1].toLowerCase();
-        const role = match[2].toLowerCase();
-        if (!validSides.has(side) || !validRoles.has(role)) return;
+    private parseBoundary(content: string, report: ShaderReport): void {
+        const m = content.match(/^boundary\s+(\w+)\s+(\w+)(.*)$/i);
+        if (!m) return;
+        const side = m[1].toLowerCase(), role = m[2].toLowerCase();
+        if (!VALID_SIDES.has(side) || !VALID_ROLES.has(role)) return;
 
         const entry: any = { role };
-        const rest = (match[3] || '').trim();
-        if (rest.length > 0) {
-            const tokens = rest.split(/[\s,]+/).filter(Boolean);
-            const numericValues: number[] = [];
-
-            for (const tok of tokens) {
-                const kv = tok.match(/^(factor|value)=(.+)$/i);
-                if (kv) {
-                    const key = kv[1].toLowerCase();
-                    const parsed = parseFloat(kv[2]);
-                    if (!Number.isNaN(parsed)) entry[key] = parsed;
-                } else {
-                    const parsed = parseFloat(tok);
-                    if (!Number.isNaN(parsed)) numericValues.push(parsed);
-                }
-            }
-
-            if (numericValues.length > 0) {
-                if ((role === 'absorbing' || role === 'wall') && numericValues.length === 1 && entry.factor === undefined) {
-                    entry.factor = numericValues[0];
-                } else {
-                    entry.value = numericValues.length === 1 ? numericValues[0] : numericValues;
-                }
-            }
+        const nums: number[] = [];
+        for (const tok of (m[3] || '').trim().split(/[\s,]+/).filter(Boolean)) {
+            const kv = tok.match(/^(factor|value)=(.+)$/i);
+            if (kv) { const v = parseFloat(kv[2]); if (!Number.isNaN(v)) entry[kv[1].toLowerCase()] = v; }
+            else { const v = parseFloat(tok); if (!Number.isNaN(v)) nums.push(v); }
         }
-
+        if (nums.length > 0) {
+            if ((role === 'absorbing' || role === 'wall') && nums.length === 1 && entry.factor === undefined) entry.factor = nums[0];
+            else entry.value = nums.length === 1 ? nums[0] : nums;
+        }
         report.directives.boundaries[side] = entry;
     }
 
-    private parseParamDirective(content: string, report: ShaderReport): void {
-        const num = '[+-]?\\d*\\.?\\d+(?:[eE][+-]?\\d+)?';
-        const baseMatch = content.match(new RegExp(`^param\\s+([a-zA-Z_]\\w*)\\s+(${num})(.*)$`, 'i'));
-        if (!baseMatch) return;
-
-        const name = baseMatch[1];
-        const value = parseFloat(baseMatch[2]);
-        const rest = baseMatch[3] || '';
-
-        const bracketMatch = rest.match(new RegExp(`^\\s*\\[\\s*(${num})\\s*,\\s*(${num})(?:\\s*,\\s*(${num}))?\\s*\\]`));
-        if (bracketMatch) {
-            report.directives.params[name] = {
-                value,
-                min: parseFloat(bracketMatch[1]),
-                max: parseFloat(bracketMatch[2]),
-                step: bracketMatch[3] !== undefined ? parseFloat(bracketMatch[3]) : undefined
-            };
+    private parseParam(content: string, report: ShaderReport): void {
+        const bm = content.match(new RegExp(`^param\\s+([a-zA-Z_]\\w*)\\s+(${NUM_RE})(.*)$`, 'i'));
+        if (!bm) return;
+        const name = bm[1], value = parseFloat(bm[2]), rest = bm[3] || '';
+        const br = rest.match(new RegExp(`^\\s*\\[\\s*(${NUM_RE})\\s*,\\s*(${NUM_RE})(?:\\s*,\\s*(${NUM_RE}))?\\s*\\]`));
+        if (br) {
+            report.directives.params[name] = { value, min: parseFloat(br[1]), max: parseFloat(br[2]), step: br[3] !== undefined ? parseFloat(br[3]) : undefined };
             return;
         }
-
-        const rangeMatch = rest.match(new RegExp(`^\\s*(${num})\\.\\.(${num})`));
-        if (rangeMatch) {
-            report.directives.params[name] = {
-                value,
-                min: parseFloat(rangeMatch[1]),
-                max: parseFloat(rangeMatch[2])
-            };
-            return;
-        }
-
-        report.directives.params[name] = value;
+        const rg = rest.match(new RegExp(`^\\s*(${NUM_RE})\\.\\.(${NUM_RE})`));
+        report.directives.params[name] = rg ? { value, min: parseFloat(rg[1]), max: parseFloat(rg[2]) } : value;
     }
 }
