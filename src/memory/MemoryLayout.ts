@@ -37,7 +37,7 @@ export class MemoryLayout {
     public readonly standardByteLength: number;
     public readonly atomicByteLength: number;
     public readonly basePhysicalOffset: number; // Base offset for aliasing (physical slots)
-    
+
     public get globalByteLength(): number { return this.vGrid.dataContract.calculateGlobalBytes(); }
 
     public get totalSlotsPerChunk(): number {
@@ -104,11 +104,18 @@ export class MemoryLayout {
         this.atomicByteLength = this.vGrid.chunks.length * bytesAtomicAligned;
         this.byteLength = this.standardByteLength + this.atomicByteLength;
 
-        // Indexing: faceIndex corresponds to the cumulative slot count before this face in the chunk.faces array.
-        let currentFaceIndex = 0;
+        // Indexing: physicalOffset corresponds to the cumulative slot count before this face in the chunk.faces array.
+        let standardFaceIndex = 0;
+        let atomicFaceIndex = 0;
         for (const m of this.faceMappings) {
-            (m as any).faceIndex = currentFaceIndex;
-            currentFaceIndex += (m.numComponents || 1) * (m.numSlots || 1);
+            const binding = (m.type || 'scalar').startsWith('atomic') ? 1 : 0;
+            if (binding === 0) {
+                (m as any).physicalOffset = standardFaceIndex;
+                standardFaceIndex += (m.numComponents || 1) * (m.numSlots || 1);
+            } else {
+                (m as any).physicalOffset = atomicFaceIndex;
+                atomicFaceIndex += (m.numComponents || 1) * (m.numSlots || 1);
+            }
         }
 
         // Efficiency
@@ -126,7 +133,7 @@ export class MemoryLayout {
         if (faceIdx < 0 || faceIdx >= this.faceMappings.length) throw new Error(`Out of bounds Face Index: ${faceIdx}`);
         const fm = this.faceMappings[faceIdx];
         const type = fm.type || 'scalar';
-        
+
         if (type.startsWith('atomic')) return 1;
         // Future: add check for 'isShared' or similar for Binding 2
         return 0;
@@ -141,7 +148,7 @@ export class MemoryLayout {
         const strideChunk = (binding === 0) ? this.strideChunkStandard : this.strideChunkAtomic;
 
         let offset = chunkIdx * strideChunk;
-        
+
         // Aliasing adjustment (Pipe 0 only)
         if (binding === 0) {
             offset += this.basePhysicalOffset * this.strideFace;
@@ -185,7 +192,7 @@ export class MemoryLayout {
         const faceIdx = this.getFaceIdx(name);
         const binding = this.getBinding(faceIdx);
         if (binding !== 0) throw new Error(`getFaceBaseOffset only supported for Pipe 0 (Standard).`);
-        
+
         let slotOffset = this.basePhysicalOffset;
         for (let i = 0; i < faceIdx; i++) {
             if (this.getBinding(i) === 0) {
@@ -211,13 +218,13 @@ export class MemoryLayout {
     public getLogicalFaceOffset(chunkIdx: number, faceIdx: number, slotIdx: number = 0): number {
         const binding = this.getBinding(faceIdx);
         const bufferOffset = (binding === 0) ? 0 : this.standardByteLength / 4;
-        
+
         // Use relative offset (by subtracting basePhysicalOffset)
         let offset = this.getFaceOffset(chunkIdx, faceIdx, slotIdx);
         if (binding === 0) {
             offset -= (this.basePhysicalOffset * this.strideFace);
         }
-        
+
         return bufferOffset + offset;
     }
 
@@ -234,7 +241,7 @@ export class MemoryLayout {
     public getMappingContext(chunkId: string): MappingContext {
         const chunk = this.vGrid.chunks.find(c => c.id === chunkId);
         if (!chunk) throw new Error(`[MemoryLayout] Unknown chunk ID: ${chunkId}`);
-        
+
         const { nx, ny, nz } = chunk.localDimensions;
         const ghosts = (this.vGrid.dataContract.requirements?.ghosts ?? (this.vGrid.dataContract as any).descriptor?.requirements?.ghostCells) ?? 0;
 

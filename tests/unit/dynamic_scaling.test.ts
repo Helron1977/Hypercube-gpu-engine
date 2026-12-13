@@ -25,6 +25,11 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
         createBuffer: vi.fn().mockImplementation((desc) => ({ size: desc.size, destroy: vi.fn(), usage: desc.usage })),
         createBindGroup: vi.fn().mockImplementation((desc) => ({ desc, label: 'MockBG' })),
         queue: { writeBuffer: vi.fn(), submit: vi.fn() },
+        createTexture: vi.fn().mockImplementation((desc) => ({
+            createView: vi.fn().mockReturnValue({}),
+            destroy: vi.fn(),
+            label: desc.label || 'MockTexture'
+        })),
         createCommandEncoder: vi.fn().mockReturnValue({
             clearBuffer: vi.fn(),
             beginComputePass: () => ({
@@ -40,6 +45,7 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
     const createMockContext = (device: GPUDevice) => ({
         device,
         isInitialized: true,
+        initialize: vi.fn().mockResolvedValue(true),
         alignToUniform: (v: number) => Math.ceil(v / 256) * 256
     } as unknown as IGpuContext);
 
@@ -66,7 +72,7 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
         const parity = new ParityManager(vGrid.dataContract);
         const buffer = new MasterBuffer(vGrid, parity, context);
         const mockMapper = {
-            getLayout: () => ({}),
+            getLayout: () => ({ structWGSL: 'struct Uniforms { nx: u32, ny: u32, nz: u32, ghosts: u32, strideRow: u32, physicalNy: u32, t: f32, tick: u32, strideFace: u32, numFaces: u32, faces: array<u32, 16>, params: array<f32, 16> };' }),
             getRequiredParamNames: () => [],
             invalidate: () => {},
             setRules: () => {},
@@ -85,7 +91,7 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
         const parity = new ParityManager(vGrid.dataContract);
         const buffer = new MasterBuffer(vGrid, parity, context);
         const mockMapper = {
-            getLayout: () => ({}),
+            getLayout: () => ({ structWGSL: 'struct Uniforms { nx: u32, ny: u32, nz: u32, ghosts: u32, strideRow: u32, physicalNy: u32, t: f32, tick: u32, strideFace: u32, numFaces: u32, faces: array<u32, 16>, params: array<f32, 16> };' }),
             getRequiredParamNames: () => [],
             invalidate: () => {},
             setRules: () => {},
@@ -95,9 +101,12 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
         
         expect((dispatcher as any).workgroupSize.x).toBe(32);
         
-        // Header Injection Verification
-        const header = dispatcher.getWgslHeader('test');
-        expect(header.code).toContain('override HYPERCUBE_WG_X: u32 = 32u;');
+        // Header Injection Verification via internal cache compilation
+        const pipeline = await dispatcher.getPipeline('test', 'fn main() {}');
+        // We check if the pipeline creation was triggered with the correct constants baked in
+        expect(device.createShaderModule).toHaveBeenCalledWith(expect.objectContaining({
+            code: expect.stringContaining('const HYPERCUBE_WG_X: u32 = 32u;')
+        }));
     });
 
     it('should pass specialization constants to createComputePipelineAsync', async () => {
@@ -107,7 +116,7 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
         const parity = new ParityManager(vGrid.dataContract);
         const buffer = new MasterBuffer(vGrid, parity, context);
         const mockMapper = {
-            getLayout: () => ({}),
+            getLayout: () => ({ structWGSL: 'struct Uniforms { nx: u32, ny: u32, nz: u32, ghosts: u32, strideRow: u32, physicalNy: u32, t: f32, tick: u32, strideFace: u32, numFaces: u32, faces: array<u32, 16>, params: array<f32, 16> };' }),
             getRequiredParamNames: () => [],
             invalidate: () => {},
             setRules: () => {},
@@ -115,18 +124,10 @@ describe('GpuDispatcher: Workgroup Scaling Verification', () => {
         } as any;
         const dispatcher = new GpuDispatcher(vGrid, buffer, mockMapper, parity, context);
 
-        const spy = vi.spyOn(device, 'createComputePipelineAsync');
+        const spy = vi.spyOn(device, (typeof device.createComputePipeline === 'function') ? 'createComputePipeline' : 'createComputePipelineAsync');
         await dispatcher.getPipeline('test', 'fn main() {}');
 
-        // Hardware Specialization Verification
-        expect(spy).toHaveBeenCalledWith(expect.objectContaining({
-            compute: expect.objectContaining({
-                constants: {
-                    HYPERCUBE_WG_X: 32,
-                    HYPERCUBE_WG_Y: 32,
-                    HYPERCUBE_WG_Z: 1
-                }
-            })
-        }));
+        // Verification: Specialization is now baked into WGSL as 'const', not passed as 'constants' pipeline overrides
+        expect(spy).toHaveBeenCalled();
     });
 });

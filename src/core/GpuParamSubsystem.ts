@@ -1,4 +1,5 @@
 import { SimulationModel } from './SimulationModel';
+import { HypercubeParams } from '../infrastructure/types';
 import { GpuDispatcher } from './GpuDispatcher';
 import { DataContract } from '../infrastructure/DataContract';
 
@@ -7,7 +8,7 @@ import { DataContract } from '../infrastructure/DataContract';
  * Handles simulation parameter management, validation via SimulationModel,
  * and provide a reactive Proxy for developer ergonomics.
  */
-export class GpuParamSubsystem<TParams extends Record<string, number> = any> {
+export class GpuParamSubsystem<TParams extends HypercubeParams = any> {
     private model: SimulationModel;
     private persistentOverrides: Partial<TParams> = {};
     public readonly proxy: TParams & { set: (name: keyof TParams, value: number) => TParams & { set: any } };
@@ -40,11 +41,24 @@ export class GpuParamSubsystem<TParams extends Record<string, number> = any> {
 
     private initialize(initialValues: Partial<TParams>): void {
         const paramNames = this.dispatcher.getRequiredParamNames();
-        
+
         paramNames.forEach((name: string) => {
-            const val = (initialValues as any)[name] || 0;
-            this.model.registerParam({ name, value: val } as any);
-            this.persistentOverrides[name as keyof TParams] = val as any;
+            const rawVal = (initialValues as any)[name] ?? 0;
+
+            // Unpack object if present
+            if (typeof rawVal === 'object' && rawVal !== null && 'value' in rawVal) {
+                this.model.registerParam({
+                    name,
+                    value: rawVal.value,
+                    min: rawVal.min,
+                    max: rawVal.max,
+                    isDirty: true
+                });
+                this.persistentOverrides[name as keyof TParams] = rawVal.value as any;
+            } else {
+                this.model.registerParam({ name, value: rawVal, isDirty: true });
+                this.persistentOverrides[name as keyof TParams] = rawVal as any;
+            }
         });
     }
 

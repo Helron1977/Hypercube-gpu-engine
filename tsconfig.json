@@ -19,5 +19,5 @@
     "noEmit": false
   },
   "include": ["src/**/*", "tests/**/*", "scripts/**/*", "env.d.ts"],
-  "exclude": ["tests/renders/tensor-cp/assets/**/*"]
+  "exclude": ["tests/renders/tensor-cp/assets/**/*", "src/archive/**/*"]
 }

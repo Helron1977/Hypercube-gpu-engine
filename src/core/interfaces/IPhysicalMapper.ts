@@ -1,4 +1,5 @@
 import { VirtualChunk } from '../../topology/GridAbstractions';
+import { HypercubeParams } from '../../infrastructure/types';
 import { PipelineMetadata } from './ICommon';
 
 /**
@@ -28,7 +29,7 @@ export interface IPhysicalMapper {
     /**
      * Synchronizes host-side data (uniforms/params) to the physical GPU buffers.
      */
-    sync(t: number, rules: any[], faceMappings: any[], overrides?: Record<string, number>): void;
+    sync(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): void;
 
     /**
      * Priming the mapper with the current pipeline metadata.
@@ -59,5 +60,6 @@ export interface IPhysicalMapper {
      * Invalidates the internal cache, forcing re-creation of BindGroups.
      * Call this when pipeline rules or environment staging changes.
      */
+    getLayout(): any;
     invalidate(): void;
 }

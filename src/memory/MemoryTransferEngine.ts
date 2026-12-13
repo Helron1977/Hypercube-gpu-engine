@@ -26,13 +26,15 @@ export class MemoryTransferEngine {
         const physicalOffsetBytes = (this.layout.basePhysicalOffset * this.layout.strideFace * 4);
 
         // Standard buffer
-        queue.writeBuffer(
-            this.storage.gpuBuffer,
-            physicalOffsetBytes,
-            new Uint8Array(this.memory.standard),
-            0,
-            this.layout.standardByteLength
-        );
+        if (this.storage.gpuBuffer && this.layout.standardByteLength > 0) {
+            queue.writeBuffer(
+                this.storage.gpuBuffer,
+                physicalOffsetBytes,
+                new Uint8Array(this.memory.standard),
+                0,
+                this.layout.standardByteLength
+            );
+        }
 
         // Atomic buffer (Currently assumes atomic aliasing is 1:1 or not offset)
         if (this.storage.gpuAtomicBuffer && this.layout.atomicByteLength > 0) {
@@ -105,11 +107,16 @@ export class MemoryTransferEngine {
         this.stagingMappingPromise = new Promise(resolve => { resolveMapping = resolve; });
 
         try {
+            if ((this.device as any).isNative || this.device.label === 'native_node_device') {
+                await new Promise(r => setTimeout(r, 50));
+            }
             await staging.mapAsync(GPUMapMode.READ);
-            const mappedArray = new Uint8ClampedArray(staging.getMappedRange());
+
+            const mappedRange = staging.getMappedRange();
+            const mappedView = new Uint8Array(mappedRange);
 
             for (const faceRef of faces) {
-                const faceIdx = typeof faceRef === 'string' 
+                const faceIdx = typeof faceRef === 'string'
                     ? faceMappings.findIndex(f => f.name === faceRef)
                     : faceRef;
 
@@ -123,9 +130,9 @@ export class MemoryTransferEngine {
                         const bytesPerSlot = mapping.numComponents * this.layout.strideFace * 4;
                         const gpuCpuStagingOffset = this.layout.getLogicalFaceOffset(chunkIdx, faceIdx, sIdx) * 4;
                         const hostBufferOffset = this.layout.getFaceOffset(chunkIdx, faceIdx, sIdx) * 4;
-                        
+
                         new Uint8Array(destinationBuffer).set(
-                            new Uint8Array(mappedArray.buffer, mappedArray.byteOffset + gpuCpuStagingOffset, bytesPerSlot),
+                            mappedView.subarray(gpuCpuStagingOffset, gpuCpuStagingOffset + bytesPerSlot),
                             hostBufferOffset
                         );
                     }

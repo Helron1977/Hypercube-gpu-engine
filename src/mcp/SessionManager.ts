@@ -2,12 +2,15 @@ import { GpuEngine } from '../core/GpuEngine.js';
 import { GpuCoreFactory } from '../core/GpuCoreFactory.js';
 import * as crypto from 'node:crypto';
 
+/**
+ * SOVEREIGN SESSION [V9]
+ * Represents an active simulation instance managed by an AI/MCP session.
+ */
 export interface EngineSession {
     id: string;
     engine: GpuEngine;
-    manifest: any;
-    kernels: Record<string, string>;
     createdAt: number;
+    source: string;
 }
 
 export class SessionManager {
@@ -15,26 +18,54 @@ export class SessionManager {
     private factory = new GpuCoreFactory();
 
     /**
-     * Creates a new simulation session.
+     * Spawns a new simulation session from WGSL source.
+     * Everything (topology, rules, params) is inferred from the source directives.
      */
-    async create(manifest: any): Promise<EngineSession> {
+    async spawn(source: string, configOverrides: any = {}): Promise<EngineSession> {
         const id = crypto.randomUUID();
-        
-        // Build engine using the factory
-        // Note: manifest.config matches config: ISimulationConfig
-        // manifest.engine matches descriptor: ISimulationDescriptor
-        const engine = await this.factory.build(manifest.config, manifest.engine);
-        
+        const normalizedOverrides = this.normalizeOverrides(configOverrides);
+
+        // Build engine using the sovereign factory
+        const engine = await this.factory.build(`session-${id.substring(0, 8)}`, source, normalizedOverrides);
+
         const session: EngineSession = {
             id,
             engine,
-            manifest,
-            kernels: {},
+            source,
             createdAt: Date.now()
         };
-        
+
         this.sessions.set(id, session);
         return session;
+    }
+
+    async step(id: string, steps: number = 1, params?: Record<string, any>): Promise<void> {
+        const session = this.sessions.get(id);
+        if (!session) throw new Error(`Engine not found: ${id}`);
+
+        const count = Math.max(1, Math.floor(steps));
+        if (params && Object.keys(params).length > 0) {
+            for (let i = 0; i < count; i++) {
+                await session.engine.step(params);
+            }
+        } else {
+            await session.engine.step(count);
+        }
+    }
+
+    private normalizeOverrides(overrides: any): any {
+        if (!overrides || typeof overrides !== 'object') return {};
+        if (!overrides.dimensions && (overrides.nx !== undefined || overrides.ny !== undefined || overrides.nz !== undefined)) {
+            return {
+                ...overrides,
+                dimensions: {
+                    nx: overrides.nx,
+                    ny: overrides.ny,
+                    nz: overrides.nz ?? 1
+                }
+            };
+        }
+        return overrides;
     }
 
     /**
@@ -45,15 +76,18 @@ export class SessionManager {
     }
 
     /**
-     * Lists all active session IDs and their metadata.
+     * Lists all active sessions with their inferred metadata.
      */
     list() {
-        return Array.from(this.sessions.values()).map(s => ({
-            id: s.id,
-            label: s.manifest.engine.label || 'No Label',
-            dimensions: s.manifest.config.dimensions,
-            createdAt: s.createdAt
-        }));
+        return Array.from(this.sessions.values()).map(s => {
+            const report = s.engine.sourceReport;
+            return {
+                id: s.id,
+                name: report?.directives?.name || 'Unnamed',
+                dimensions: report?.directives?.grid || 'Dynamic',
+                createdAt: s.createdAt
+            };
+        });
     }
 
     /**

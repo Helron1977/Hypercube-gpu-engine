@@ -63,8 +63,9 @@ export class MasterBuffer implements IMasterBuffer {
 
         this.hostMemory = { standard, atomic, global };
 
-        this.byteOffset = options?.byteOffset || 0;
-        this.atomicOffset = options?.atomicOffset || 0;
+        const strideFaceBytes = this.layout.strideFace * 4;
+        this.byteOffset = options?.byteOffset !== undefined ? options.byteOffset : (basePhysicalOffset * strideFaceBytes);
+        this.atomicOffset = options?.atomicOffset !== undefined ? options.atomicOffset : (basePhysicalOffset * strideFaceBytes);
         this.globalOffset = options?.globalOffset || 0;
 
         // 1. Initialize specialized engines
@@ -76,9 +77,11 @@ export class MasterBuffer implements IMasterBuffer {
         // 2. Perform initial physical/virtual mapping
         this.chunks = this.mapper.map();
 
-        // 3. Cache face mappings for O(1) host-side access
+        // 3. Cache face mappings and host view offsets (matching LogicalPartitionMapper push order)
+        let hostViewOffset = 0;
         for (const mapping of this.layout.getFaceMappingsSnapshot()) {
-            this.faceMappingCache.set(mapping.name, mapping);
+            this.faceMappingCache.set(mapping.name, { mapping, hostViewOffset });
+            hostViewOffset += (mapping.numSlots || 1) * (mapping.numComponents || 1);
         }
     }
 
@@ -95,9 +98,10 @@ export class MasterBuffer implements IMasterBuffer {
     public get byteLength(): number { return this.layout.byteLength; }
     public get totalSlotsPerChunk(): number { return this.layout.totalSlotsPerChunk; }
     public get strideFace(): number { return this.layout.strideFace; }
-    public get gpuBuffer(): GPUBuffer { return this.storage.gpuBuffer; }
+    public get gpuBuffer(): GPUBuffer { return this.storage.gpuBuffer!; }
     public get gpuAtomicBuffer(): GPUBuffer | undefined { return this.storage.gpuAtomicBuffer; }
     public get gpuGlobalBuffer(): GPUBuffer | undefined { return this.storage.gpuGlobalBuffer; }
+    public get gpuOutputTexture(): GPUTexture { return this.storage.outputTexture; }
 
     // Offset properties for GpuDispatcher (removed duplicate getters, using readonly properties)
 
@@ -112,6 +116,13 @@ export class MasterBuffer implements IMasterBuffer {
      */
     public getChunkViews(chunkId: string): IPhysicalChunk {
         return this.getChunk(chunkId).physical;
+    }
+
+    /**
+     * Returns the absolute float32 offset for a specific face and slot in the GPU buffer.
+     */
+    public getFaceOffset(chunkIdx: number, faceIdx: number, slotIdx: number = 0): number {
+        return this.layout.getFaceOffset(chunkIdx, faceIdx, slotIdx);
     }
 
     public syncToDevice(): void {
@@ -139,36 +150,34 @@ export class MasterBuffer implements IMasterBuffer {
         const encoder = this.context.device.createCommandEncoder();
         this.transferEngine.syncFacesToHost(faces, encoder);
         this.context.device.queue.submit([encoder.finish()]);
-
-        // Explicit wait for queue completion before mapping
         await this.context.device.queue.onSubmittedWorkDone();
-
-        // Delegate D2H mapping to the specialized transfer engine
         await this.transferEngine.pullFromStaging(faces);
     }
 
     public setFaceData(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, parity?: number): void {
         const chunk = this.getChunk(chunkId);
-        const mapping = this.faceMappingCache.get(faceName);
-        if (!mapping) throw new Error(`Face '${faceName}' not found in contract.`);
+        const entry = this.faceMappingCache.get(faceName);
+        if (!entry) throw new Error(`Face '${faceName}' not found in contract.`);
+        const { mapping, hostViewOffset } = entry;
 
         if (fillAllPingPong) {
             for (let s = 0; s < mapping.numSlots; s++) {
-                chunk.physical.faces[mapping.faceIndex + s].set(data);
+                chunk.physical.faces[hostViewOffset + (s * mapping.numComponents)].set(data);
             }
         } else {
             const slot = parity !== undefined ? parity : this.parity.getFaceIndices(faceName).slotWrite;
-            chunk.physical.faces[mapping.faceIndex + slot].set(data);
+            chunk.physical.faces[hostViewOffset + (slot * mapping.numComponents)].set(data);
         }
     }
 
     public getFaceData(chunkId: string, faceName: string, parity?: number): Float32Array {
         const chunk = this.getChunk(chunkId);
-        const mapping = this.faceMappingCache.get(faceName);
-        if (!mapping) throw new Error(`Face '${faceName}' not found in contract.`);
+        const entry = this.faceMappingCache.get(faceName);
+        if (!entry) throw new Error(`Face '${faceName}' not found in contract.`);
+        const { mapping, hostViewOffset } = entry;
 
         const slot = parity !== undefined ? parity : this.parity.getFaceIndices(faceName).slotRead;
-        return chunk.physical.faces[mapping.faceIndex + slot];
+        return chunk.physical.faces[hostViewOffset + (slot * mapping.numComponents)];
     }
 
     public destroy(): void {

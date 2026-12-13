@@ -9,29 +9,33 @@ export interface GpuStorageOptions {
 }
 
 /**
- * GPU buffer storage.
+ * GPU buffer storage (4-Pipe physical allocation).
+ * Allocates buffers conditionally (0 bytes => no allocation) and outputTexture lazily on first display use.
  */
 export class GpuStorage {
-    public readonly gpuBuffer: GPUBuffer;
+    public readonly gpuBuffer?: GPUBuffer;
     public readonly gpuAtomicBuffer?: GPUBuffer;
     public readonly gpuGlobalBuffer?: GPUBuffer;
     public readonly gpuGlobalStagingBuffer?: GPUBuffer;
     public readonly stagingBuffer: GPUBuffer;
+    private _outputTexture?: GPUTexture;
 
     constructor(
         private device: GPUDevice,
         private layout: MemoryLayout,
         options: GpuStorageOptions = {}
     ) {
-        // Standard buffer
-        this.gpuBuffer = options.gpuBuffer || device.createBuffer({
-            label: 'hypercube_master_buffer',
-            size: layout.standardByteLength,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-        });
+        // Pipe 0: Standard buffer (conditional allocation)
+        if (options.gpuBuffer || layout.standardByteLength > 0) {
+            this.gpuBuffer = options.gpuBuffer || device.createBuffer({
+                label: 'hypercube_master_buffer',
+                size: layout.standardByteLength,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+            });
+        }
 
-        // Atomic buffer
-        if (layout.atomicByteLength > 0) {
+        // Pipe 1: Atomic buffer
+        if (options.gpuAtomicBuffer || layout.atomicByteLength > 0) {
             this.gpuAtomicBuffer = options.gpuAtomicBuffer || device.createBuffer({
                 label: 'hypercube_atomic_buffer',
                 size: layout.atomicByteLength,
@@ -39,12 +43,12 @@ export class GpuStorage {
             });
         }
 
-        // Global buffer
+        // Pipe 3: Global buffer
         const globalSize = layout.globalByteLength;
-        if (globalSize > 0) {
+        if (options.gpuGlobalBuffer || globalSize > 0) {
             this.gpuGlobalBuffer = options.gpuGlobalBuffer || device.createBuffer({
                 label: 'hypercube_global_buffer',
-                size: Math.max(globalSize, 16), // WGSL alignment (16 bytes)
+                size: Math.max(globalSize, 16),
                 usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
             });
 
@@ -55,22 +59,40 @@ export class GpuStorage {
             });
         }
 
-        // Unified staging buffer for all faces
+        // Unified staging buffer for D2H readback
         this.stagingBuffer = options.stagingBuffer || device.createBuffer({
             label: 'hypercube_unified_staging',
-            size: Math.max(layout.standardByteLength + layout.atomicByteLength, 1024),
+            size: Math.max(layout.standardByteLength + layout.atomicByteLength, 65536),
             usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
         });
     }
 
     /**
-     * Destroy resources.
+     * Lazy display texture allocation (allocated only when rendering is requested).
+     */
+    public get outputTexture(): GPUTexture {
+        if (!this._outputTexture) {
+            const dims = this.layout.vGrid.config.dimensions;
+            this._outputTexture = this.device.createTexture({
+                label: 'hypercube_output_texture',
+                size: [dims.nx, dims.ny, dims.nz || 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
+            });
+        }
+        return this._outputTexture;
+    }
+
+    /**
+     * Destroy all allocated GPU resources.
      */
     public destroy(): void {
-        this.gpuBuffer.destroy();
+        this.gpuBuffer?.destroy();
         this.gpuAtomicBuffer?.destroy();
         this.gpuGlobalBuffer?.destroy();
         this.gpuGlobalStagingBuffer?.destroy();
         this.stagingBuffer.destroy();
+        this._outputTexture?.destroy();
+        this._outputTexture = undefined;
     }
 }

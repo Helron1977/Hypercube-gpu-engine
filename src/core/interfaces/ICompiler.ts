@@ -26,13 +26,24 @@ export interface IWgslGenerator {
 export interface IPipelineCache {
     getPipeline(
         device: GPUDevice,
-        ruleType: string,
+        ruleName: string,
         source: string,
-        getWgslHeader: (type: string, source: string, usesAtomics?: boolean, usesGlobals?: boolean) => WgslHeaderResult,
-        entryPoint?: string,
-        usesAtomics?: boolean,
-        usesGlobals?: boolean,
-        workgroupSize?: WorkgroupSize
+        faces: FaceMapping[],
+        layout: IUniformLayout,
+        globals: GlobalMapping[],
+        paramNames?: string[],
+        workgroupSize?: WorkgroupSize,
+        is3D?: boolean,
+        mode?: 'Simulation' | 'Reduction',
+        entryPoint?: string
     ): Promise<PipelineMetadata>;
+    getPipelineSync(
+        ruleName: string,
+        source: string,
+        workgroupSize: WorkgroupSize,
+        mode: string,
+        entryPoint: string,
+        is3D?: boolean
+    ): PipelineMetadata | undefined;
     clear(): void;
 }

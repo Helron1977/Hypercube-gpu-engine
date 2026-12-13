@@ -2,6 +2,9 @@
  * Core type definitions for Hypercube GPU Core.
  */
 
+export type HypercubeParameter = number | { value: number; min?: number; max?: number; step?: number };
+export type HypercubeParams = Record<string, HypercubeParameter>;
+
 export interface Dimension3D {
     nx: number;
     ny: number;
@@ -27,7 +30,7 @@ export const BoundaryCode: Record<BoundaryRole, number> = {
 export interface BoundarySide {
     role: BoundaryRole;
     factor?: number;
-    value?: number | number[]; 
+    value?: number | number[];
 }
 
 export interface GridBoundaries {
@@ -40,7 +43,7 @@ export interface GridBoundaries {
     all?: BoundarySide;
 }
 
-export type FaceType = 'scalar' | 'vector' | 'tensor' | 'macro' | 'field' | 'mask' | 'tensor3D' | 'atomic_u32' | 'atomic_f32';
+export type FaceType = 'scalar' | 'vector' | 'tensor' | 'macro' | 'field' | 'mask' | 'tensor3D' | 'atomic_i32' | 'atomic_u32' | 'atomic_f32';
 
 export interface EngineFace {
     name: string;
@@ -72,12 +75,45 @@ export interface NumericalScheme {
     usesGlobals?: boolean;
 }
 
+/**
+ * WORKFLOW: Step Definitions (V8.5+)
+ */
+export type WorkflowStepType = 'compute' | 'sync' | 'reduce' | 'boundary' | 'custom';
+
+export interface BaseStep {
+    type: WorkflowStepType;
+    name: string;
+    frequency?: number; // Execute every N ticks
+    active?: boolean;
+}
+
+export interface ComputeStep extends BaseStep {
+    type: 'compute';
+    kernel: string;
+}
+
+export interface SyncStep extends BaseStep {
+    type: 'sync';
+    faces?: string[]; // If empty, sync all synchronized faces
+}
+
+export interface ReduceStep extends BaseStep {
+    type: 'reduce';
+    face: string;
+    targetGlobal: string;
+    kernel?: string;
+}
+
+export type WorkflowStep = ComputeStep | SyncStep | ReduceStep | BaseStep;
+
 export interface EngineDescriptor<TFaces = any> {
     name: string;
     version: string;
     faces: EngineFace[];
     globals?: EngineGlobal[];
+    colormap?: string;
     rules: NumericalScheme[];
+    workflow?: WorkflowStep[];
     requirements: {
         ghostCells: number;
         pingPong: boolean;
@@ -100,7 +136,7 @@ export interface VirtualObject {
     animation?: {
         velocity?: { x: number; y: number; z?: number };
     };
-    isBaked?: boolean; 
+    isBaked?: boolean;
 }
 
 export interface HypercubeConfig<TParams = any> {
@@ -115,11 +151,4 @@ export interface HypercubeConfig<TParams = any> {
     params: TParams;
     maxRules?: number;
     objects?: VirtualObject[];
-}
-
-export interface HypercubeManifest<TParams = any, TFaces = any> {
-    name: string;
-    version: string;
-    engine: EngineDescriptor<TFaces>;
-    config: HypercubeConfig<TParams>;
 }

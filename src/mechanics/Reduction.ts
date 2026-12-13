@@ -28,7 +28,6 @@ export class Reduction implements IReduction {
         parityManager: ParityManager,
         pipelineCache: IPipelineCache,
         stagingManager: IUniformStaging,
-        getWgslHeader: (type: string, source: string, ua?: boolean, ug?: boolean) => WgslHeaderResult,
         source: string, // WGSL Reduction Kernel Implementation
         numResults: number = 1,
         precisionScale: number = 1e9,
@@ -37,8 +36,13 @@ export class Reduction implements IReduction {
         this.ensureBuffers(device);
         device.queue.writeBuffer(this.forceResultsBuffer!, 0, new Int32Array(4).fill(0));
 
+        const layout = stagingManager.getLayout();
+        const faces = vGrid.dataContract.getFaceMappings();
+        const globals = vGrid.dataContract.getGlobalMappings();
+
         const metadata = await pipelineCache.getPipeline(
-            device, 'Reduction', source, getWgslHeader, 'main', true, true, workgroupSize
+            device, 'Reduction', source, faces, layout, globals,
+            [], workgroupSize, vGrid.dataContract.requirements.is3D, 'Reduction'
         );
 
         stagingManager.ensureBuffers(device);

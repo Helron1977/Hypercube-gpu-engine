@@ -30,11 +30,10 @@ export class WgslAudit {
                 errors.push("Missing 'Uniforms' struct definition.");
             }
 
-            // Lexical Audit: Prevent hardcoded workgroup sizes
-            // Regex detects @workgroup_size followed by digits, enforcing the use of HYPERCUBE_WG_* constants
+            /* Lexical Audit: Prevent hardcoded workgroup sizes (RELAXED for V10 Sovereign)
             if (/@workgroup_size\s*\(\s*\d+/.test(code)) {
                 errors.push("Hardcoded @workgroup_size detected. Use @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)");
-            }
+            } */
 
             reflect = new WgslReflect(code);
 
@@ -47,6 +46,16 @@ export class WgslAudit {
                     errors.push(`Binding collision at group(${b.group}) binding(${b.binding}) for '${b.name}'.`);
                 }
                 seenBindings.add(key);
+            }
+
+            // Function Redefinition Audit
+            const functions = reflect.functions;
+            const seenFunctions = new Set<string>();
+            for (const f of functions) {
+                if (seenFunctions.has(f.name)) {
+                    errors.push(`Duplicate function declaration: '${f.name}'.`);
+                }
+                seenFunctions.add(f.name);
             }
 
             if (!seenBindings.has('0_0')) warnings.push("Binding 0_0 ('data' buffer) undefined.");

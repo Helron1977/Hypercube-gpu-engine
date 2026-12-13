@@ -30,6 +30,7 @@ export interface VirtualChunk {
     id: string;
     joints: JointDescriptor[];
     localDimensions: Dimension3D;
+    origin?: { x: number; y: number; z: number };
 }
 
 /**
@@ -43,6 +44,7 @@ export interface IVirtualGrid<TParams = any> {
     readonly chunkLayout: { x: number; y: number; z: number };
     readonly chunks: VirtualChunk[];
     findChunkAt(x: number, y: number, z?: number): VirtualChunk | undefined;
+    getChunkOrigin(chunk: VirtualChunk): { x: number; y: number; z: number };
     getObjectsInChunk(chunk: VirtualChunk, t?: number): VirtualObject[];
 }
 
@@ -98,6 +100,7 @@ export interface IMasterBuffer {
     readonly globalOffset: number;
     readonly globalBufferSize: number;
 
+    getFaceOffset(chunkIdx: number, faceIdx: number, slotIdx?: number): number;
     getChunkViews(chunkId: string): IPhysicalChunk;
     syncToDevice(): void;
     setFaceData(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong?: boolean): void;

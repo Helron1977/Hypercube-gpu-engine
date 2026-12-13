@@ -23,6 +23,14 @@ export class ParityManager {
         this.updateCache();
         this.trace();
     }
+    
+    /**
+     * Refreshes the internal cache of face indices.
+     * Useful when the DataContract has been updated with physical offsets.
+     */
+    public refresh(): void {
+        this.updateCache();
+    }
 
     public increment(): void {
         this.currentTick++;

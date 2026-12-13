@@ -1,5 +1,6 @@
 import { IPhysicalMapper } from '../core/interfaces/IPhysicalMapper';
 import { VirtualChunk, IMasterBuffer } from '../topology/GridAbstractions';
+import { HypercubeParams } from '../infrastructure/types';
 import { UniformStaging } from './UniformStaging';
 import { ChunkDispatchMetadata } from '../core/interfaces/IBinding';
 import { PipelineMetadata } from '../core/interfaces/ICommon';
@@ -34,7 +35,7 @@ export class TopologicalMapper implements IPhysicalMapper {
     /**
      * @inheritdoc
      */
-    public sync(t: number, rules: any[], faceMappings: any[], overrides?: Record<string, number>): void {
+    public sync(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): void {
         this.staging.ensureBuffers(this.device);
         this.staging.updateStaging(t, rules, faceMappings, overrides);
         this.device.queue.writeBuffer(this.staging.uniformBuffer!, 0, this.staging.stagingBuffer!.buffer);
@@ -138,7 +139,11 @@ export class TopologicalMapper implements IPhysicalMapper {
 
     private createBindGroup(vChunk: VirtualChunk, ruleIndex: number): GPUBindGroup {
         const pipeline = this.rules[ruleIndex];
-        if (!pipeline) throw new Error(`Pipeline for rule index ${ruleIndex} not found in Mapper.`);
+        if (!pipeline) {
+            // Rule exists in contract but no pipeline metadata is available yet.
+            // We return a dummy bindgroup or throw a more descriptive error.
+            throw new Error(`[TopologicalMapper] No pipeline metadata for rule index ${ruleIndex}. Ensure engine.use() has been called for this rule.`);
+        }
 
         // Get physical metadata for this chunk
         const chunk = this.metadata[vChunk.uid];
@@ -151,21 +156,27 @@ export class TopologicalMapper implements IPhysicalMapper {
         const uniformOffset = chunk.uniformOffset + ruleOffset;
 
         const entries: GPUBindGroupEntry[] = [
-            { binding: 0, resource: { buffer: this.buffer.gpuBuffer!, offset: dataOffset, size: chunk.dataSize } },
             { binding: 4, resource: { buffer: this.staging.uniformBuffer!, offset: uniformOffset, size: this.bytesPerChunkAligned } }
         ];
 
+        if (chunk.dataSize > 0) {
+            entries.push({ binding: 0, resource: { buffer: this.buffer.gpuBuffer!, offset: dataOffset, size: chunk.dataSize } });
+        }
+        
         // ADD ATOMICS (Physical Bridge 3) -> Move to PIPE 1 (Binding 1)
-        if (pipeline.usesAtomics && this.buffer.gpuAtomicBuffer) {
-            const atomicSize = chunk.dataSize;
+        if (pipeline.usesAtomics && this.buffer.gpuAtomicBuffer && chunk.atomicDataSize > 0) {
             entries.push({
                 binding: 1, 
-                resource: { buffer: this.buffer.gpuAtomicBuffer, offset: this.buffer.atomicOffset + chunk.dataOffset, size: atomicSize }
+                resource: { 
+                    buffer: this.buffer.gpuAtomicBuffer, 
+                    offset: this.buffer.atomicOffset + chunk.atomicDataOffset, 
+                    size: chunk.atomicDataSize 
+                }
             });
         }
 
         // ADD GLOBALS (Physical Bridge 4) -> Move to PIPE 3 (Binding 3)
-        if (pipeline.usesGlobals && this.buffer.gpuGlobalBuffer) {
+        if (pipeline.usesGlobals && this.buffer.gpuGlobalBuffer && this.buffer.globalBufferSize > 0) {
             entries.push({
                 binding: 3, 
                 resource: { 

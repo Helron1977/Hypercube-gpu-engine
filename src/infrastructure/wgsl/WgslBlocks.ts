@@ -20,9 +20,21 @@ export class WgslConstantsBlock implements WgslBlock {
     readonly code: string;
 
     constructor(x: number = 8, y: number = 8, z: number = 1) {
-        this.code = `override HYPERCUBE_WG_X: u32 = ${x}u;\n` +
-            `override HYPERCUBE_WG_Y: u32 = ${y}u;\n` +
-            `override HYPERCUBE_WG_Z: u32 = ${z}u;`;
+        this.code = `const HYPERCUBE_WG_X: u32 = ${x}u;\n` +
+            `const HYPERCUBE_WG_Y: u32 = ${y}u;\n` +
+            `const HYPERCUBE_WG_Z: u32 = ${z}u;`;
+    }
+}
+
+/**
+ * Managed resource bindings for Group 0.
+ */
+export class WgslUniformBlock implements WgslBlock {
+    readonly id = 'uniform_struct';
+    readonly code: string;
+
+    constructor(layout: any) {
+        this.code = layout.structWGSL;
     }
 }
 
@@ -33,9 +45,11 @@ export class WgslResourceBlock implements WgslBlock {
     readonly id = 'resources';
     private lines: string[] = [];
 
-    constructor(usesAtomics: boolean, usesGlobals: boolean, globalAtomic: boolean = false) {
-        this.add(0, 0, 'storage, read_write', 'array<f32>', 'main_pipe');
-        this.add(0, 4, 'uniform', 'Uniforms', 'uniforms');
+    constructor(usesAtomics: boolean, usesGlobals: boolean, usesStandard: boolean = true, globalAtomic: boolean = false) {
+        if (usesStandard) {
+            this.add(0, 0, 'storage, read_write', 'array<f32>', 'main_pipe');
+        }
+        this.add(0, 4, 'storage, read', 'Uniforms', 'uniforms');
 
         if (usesAtomics) {
             this.add(0, 1, 'storage, read_write', 'array<atomic<i32>>', 'sync_pipe');
@@ -45,6 +59,10 @@ export class WgslResourceBlock implements WgslBlock {
             const type = globalAtomic ? 'array<atomic<i32>>' : 'array<f32>';
             this.add(0, 3, 'storage, read_write', type, 'control_pipe');
         }
+
+        this.lines.push(`var<private> x: u32;`);
+        this.lines.push(`var<private> y: u32;`);
+        this.lines.push(`var<private> z: u32;`);
     }
 
     private add(g: number, b: number, s: string, t: string, name: string) {
@@ -65,28 +83,69 @@ export class WgslAccessorBlock implements WgslBlock {
         const sig = is3D ? `x: u32, y: u32, z: u32` : `x: u32, y: u32`;
         const indexCall = is3D ? `getIndex3D(x, y, z)` : `getIndex(x, y)`;
         const lines: string[] = [];
-        const suffixes = ['Now', 'Next', 'Old', 'Base'];
-
         faces.forEach(f => {
             const isAtomic = f.type?.startsWith('atomic');
             const comp = f.numComponents || 1;
 
+            // 1. Static Accessors (Suffix-based)
             for (let sIdx = 0; sIdx < f.numSlots; sIdx++) {
-                const s = suffixes[sIdx];
-                const ptrIdx = `uniforms.faces[${f.pointerOffset + sIdx}u]`;
-                const fullPtr = `${ptrIdx} * uniforms.strideFace + ${indexCall}`;
+                const availableSuffixes = [`T${sIdx}`];
 
-                if (isAtomic) {
-                    lines.push(`fn read_${f.name}_${s}(${sig}) -> f32 { return bitcast<f32>(atomicLoad(&sync_pipe[${fullPtr}])); }`);
-                    lines.push(`fn atomicAdd_${f.name}_${s}(${sig}, val: f32) { atomicAdd(&sync_pipe[${fullPtr}], i32(val)); }`);
-                } else if (comp > 1) {
-                    const offset = `(${ptrIdx} + d) * uniforms.strideFace + ${indexCall}`;
-                    lines.push(`fn read_${f.name}_${s}(${sig}, d: u32) -> f32 { return main_pipe[${offset}]; }`);
-                    lines.push(`fn write_${f.name}_${s}(${sig}, d: u32, val: f32) { main_pipe[${offset}] = val; }`);
-                } else {
-                    lines.push(`fn read_${f.name}_${s}(${sig}) -> f32 { return main_pipe[${fullPtr}]; }`);
-                    lines.push(`fn write_${f.name}_${s}(${sig}, val: f32) { main_pipe[${fullPtr}] = val; }`);
+                // Compatibility Layer for V7
+                if (f.numSlots === 2) {
+                    if (sIdx === 0) availableSuffixes.push('Now');
+                    if (sIdx === 1) availableSuffixes.push('Next');
+                } else if (f.numSlots === 3) {
+                    if (sIdx === 0) availableSuffixes.push('Now');
+                    if (sIdx === 1) availableSuffixes.push('Next');
+                    if (sIdx === 2) availableSuffixes.push('Old');
                 }
+
+                availableSuffixes.forEach(s => {
+                    const ptrIdx = `uniforms.faces[${f.pointerOffset + sIdx}u]`;
+                    const fullPtr = `${ptrIdx} * uniforms.strideFace + ${indexCall}`;
+
+                    if (isAtomic) {
+                        lines.push(`fn read_${f.name}_${s}(${sig}) -> f32 { return bitcast<f32>(atomicLoad(&sync_pipe[${fullPtr}])); }`);
+                        if (f.type === 'atomic_f32') {
+                            lines.push(`fn atomicAdd_${f.name}_${s}(${sig}, val: f32) { _hypercube_atomicAddF32(${fullPtr}, val); }`);
+                        } else {
+                            lines.push(`fn atomicAdd_${f.name}_${s}(${sig}, val: f32) { atomicAdd(&sync_pipe[${fullPtr}], i32(val)); }`);
+                        }
+                    } else if (comp > 1) {
+                        const offset = `(${ptrIdx} + d) * uniforms.strideFace + ${indexCall}`;
+                        lines.push(`fn read_${f.name}_${s}(${sig}, d: u32) -> f32 { return main_pipe[${offset}]; }`);
+                        lines.push(`fn write_${f.name}_${s}(${sig}, d: u32, val: f32) { main_pipe[${offset}] = val; }`);
+                    } else {
+                        lines.push(`fn read_${f.name}_${s}(${sig}) -> f32 { return main_pipe[${fullPtr}]; }`);
+                        lines.push(`fn write_${f.name}_${s}(${sig}, val: f32) { main_pipe[${fullPtr}] = val; }`);
+                    }
+                });
+            }
+
+            // 3. Unified API (Suffix-less, CPU-driven parity)
+            const ptrRead = `uniforms.faces[${f.pointerOffset}u]`;
+            const writeOffset = (f.numSlots > 1) ? '1u' : '0u';
+            const ptrWrite = `uniforms.faces[${f.pointerOffset}u + ${writeOffset}]`;
+
+            const fullPtrRead = `${ptrRead} * uniforms.strideFace + ${indexCall}`;
+            const fullPtrWrite = `${ptrWrite} * uniforms.strideFace + ${indexCall}`;
+
+            if (isAtomic) {
+                lines.push(`fn read_${f.name}(${sig}) -> f32 { return bitcast<f32>(atomicLoad(&sync_pipe[${fullPtrRead}])); }`);
+                if (f.type === 'atomic_f32') {
+                    lines.push(`fn atomicAdd_${f.name}(${sig}, val: f32) { _hypercube_atomicAddF32(${fullPtrRead}, val); }`);
+                } else {
+                    lines.push(`fn atomicAdd_${f.name}(${sig}, val: f32) { atomicAdd(&sync_pipe[${fullPtrRead}], i32(val)); }`);
+                }
+            } else if (comp > 1) {
+                const offsetR = `(${ptrRead} + d) * uniforms.strideFace + ${indexCall}`;
+                const offsetW = `(${ptrWrite} + d) * uniforms.strideFace + ${indexCall}`;
+                lines.push(`fn read_${f.name}(${sig}, d: u32) -> f32 { return main_pipe[${offsetR}]; }`);
+                lines.push(`fn write_${f.name}(${sig}, d: u32, val: f32) { main_pipe[${offsetW}] = val; }`);
+            } else {
+                lines.push(`fn read_${f.name}(${sig}) -> f32 { return main_pipe[${fullPtrRead}]; }`);
+                lines.push(`fn write_${f.name}(${sig}, val: f32) { main_pipe[${fullPtrWrite}] = val; }`);
             }
         });
         this.code = lines.join('\n');
@@ -160,4 +219,19 @@ export class WgslGlobalBlock implements WgslBlock {
         this.code = lines.join('\n');
     }
 }
+
+/**
+ * Specialized block for Reduction mechanics.
+ */
+export class WgslReductionBlock implements WgslBlock {
+    readonly id = 'reduction';
+    readonly code = `
+@group(0) @binding(1) var<storage, read_write> reduction_results: array<atomic<i32>>;
+
+fn atomicAdd_reduction(idx: u32, val: f32, scale: f32) {
+    atomicAdd(&reduction_results[idx], i32(val * scale));
+}
+    `;
+}
+
 

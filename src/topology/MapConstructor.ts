@@ -17,10 +17,13 @@ export class MapConstructor implements IMapConstructor {
             return index < remainder ? base + 1 : base;
         };
 
+        let offsetZ = 0;
         for (let cz = 0; cz < numZ; cz++) {
             const localNz = getLocalSize(dims.nz || 1, numZ, cz);
+            let offsetY = 0;
             for (let cy = 0; cy < chunks.y; cy++) {
                 const localNy = getLocalSize(dims.ny, chunks.y, cy);
+                let offsetX = 0;
                 for (let cx = 0; cx < chunks.x; cx++) {
                     const localNx = getLocalSize(dims.nx, chunks.x, cx);
                     const chunkId = ChunkId.from(cx, cy, cz);
@@ -43,10 +46,14 @@ export class MapConstructor implements IMapConstructor {
 
                     virtualChunks.push({
                         uid, x: cx, y: cy, z: cz, id: chunkId, joints,
-                        localDimensions: { nx: localNx, ny: localNy, nz: localNz }
+                        localDimensions: { nx: localNx, ny: localNy, nz: localNz },
+                        origin: { x: offsetX, y: offsetY, z: offsetZ }
                     });
+                    offsetX += localNx;
                 }
+                offsetY += localNy;
             }
+            offsetZ += localNz;
         }
         return virtualChunks;
     }

@@ -1,4 +1,4 @@
-import { EngineDescriptor } from './types';
+import { EngineDescriptor, WorkflowStep } from './types';
 
 /**
  * Coordinator for GPU memory mapping and topology.
@@ -35,9 +35,10 @@ export class DataContract {
         if (this._basePhysicalOffset < 0) {
             throw new Error(`[DataContract] basePhysicalOffset must be non-negative. Got: ${this._basePhysicalOffset}`);
         }
-        this.is3D = !!this.descriptor.requirements?.is3D;
-        this.ghosts = this.descriptor.requirements?.ghostCells || 0;
-
+        
+        const requirements = this.descriptor.requirements;
+        this.is3D = !!requirements?.is3D;
+        this.ghosts = requirements?.ghostCells || 0;
         this.faceMappings = this.computeFaceMappings();
         this.globalMappings = this.computeGlobalMappings();
     }
@@ -51,6 +52,10 @@ export class DataContract {
 
     public get name(): string {
         return this.descriptor.name;
+    }
+    
+    public get colormap(): string | undefined {
+        return this.descriptor.colormap;
     }
 
     public get ghostCells(): number {
@@ -98,11 +103,11 @@ export class DataContract {
     }
 
     private computeFaceMappings(): FaceMapping[] {
-        const faces = this.descriptor.faces || [];
+        const facesSource = this.descriptor.faces || [];
         let logicalOffset = 0;
         let physicalOffset = this.basePhysicalOffset;
 
-        return faces.map((face, index) => {
+        return facesSource.map((face, index) => {
             const isSync = !!face.isSynchronized;
             const isPP = !!face.isPingPong;
             const needsRotation = isSync || isPP;
@@ -157,7 +162,11 @@ export class DataContract {
         };
     }
 
-    public get rules() {
+    public get rules(): any[] {
         return this.descriptor.rules || [];
+    }
+
+    public get workflow(): WorkflowStep[] {
+        return this.descriptor.workflow || [];
     }
 }

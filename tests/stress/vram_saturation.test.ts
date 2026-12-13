@@ -1,42 +1,31 @@
 import { describe, it, expect } from 'vitest';
-import { GpuCoreFactory } from '../../src/GpuCoreFactory';
-import { HypercubeConfig, EngineDescriptor } from '../../src/types';
+import { GpuCoreFactory } from '../../src/core/GpuCoreFactory';
+import { GpuEngine } from '../../src/core/GpuEngine';
 
 describe('Hypercube Stress: VRAM Saturation (v7.7)', () => {
 
     it('should detect the VRAM plateau (Multi-Engine Stress)', async () => {
         const factory = new GpuCoreFactory();
-        const config: HypercubeConfig = {
-            dimensions: { nx: 256, ny: 256, nz: 1 },
-            chunks: { x: 1, y: 1 },
-            boundaries: {},
-            engine: "StressNode",
-            params: {}
-        };
-
-        const descriptor: EngineDescriptor = {
-            name: "StressNode",
-            version: "1.0.0",
-            faces: [
-                { name: "f1", type: "vector", isSynchronized: true },
-                { name: "f2", type: "vector", isSynchronized: true }
-            ],
-            rules: [{ type: "dummy", source: "void main() {}", faces: ["f1"] }],
-            requirements: { ghostCells: 0, pingPong: true }
-        };
-
-        const engines = [];
+        const engines: GpuEngine[] = [];
         let totalAllocatedMB = 0;
         const memoryPerEngineMB = (256 * 256 * 32) / (1024 * 1024); // ~2MB VRAM mirrored
 
         console.log(`--- Starting Multi-Engine Stress ---`);
-        
+
         try {
+            const source = `
+                // @grid 256x256
+                // @face f1 vector synced
+                // @face f2 vector synced
+                // @rule dummy fn main
+                @compute @workgroup_size(1) fn main() {}
+            `;
+
             for (let i = 0; i < 300; i++) {
-                const engine = await factory.build(config, descriptor);
+                const engine = await factory.build('StressNode', source, {});
                 engines.push(engine);
                 totalAllocatedMB += memoryPerEngineMB;
-                
+
                 if (i % 20 === 0) {
                     console.log(`[STRESS] Instances: ${i} | Allocated: ~${totalAllocatedMB.toFixed(2)} MB`);
                 }
@@ -50,27 +39,18 @@ describe('Hypercube Stress: VRAM Saturation (v7.7)', () => {
 
     it('should detect Massive Hypercube Failure (OOM Stress)', async () => {
         const factory = new GpuCoreFactory();
-        // Massively oversized grid to trigger OOM early or validation error
-        const config: HypercubeConfig = {
-            dimensions: { nx: 8192, ny: 8192, nz: 1 }, // 67 Million cells
-            chunks: { x: 1, y: 1 },
-            boundaries: {},
-            engine: "TitanNode",
-            params: {}
-        };
 
-        const descriptor: EngineDescriptor = {
-            name: "TitanNode",
-            version: "1.0.0",
-            faces: [{ name: "data", type: "vector", isSynchronized: true }], // ~1GB per slot
-            rules: [{ type: "compute", source: "void main() {}", faces: ["data"] }], 
-            requirements: { ghostCells: 0, pingPong: true }
-        };
+        const source = `
+            // @grid 8192x8192
+            // @face data vector synced
+            // @rule compute fn main
+            @compute @workgroup_size(1) fn main() {}
+        `;
 
         console.log(`--- Starting OOM Stress (Massive Grid) ---`);
-        let engine: any;
+        let engine: GpuEngine | null = null;
         try {
-            engine = await factory.build(config, descriptor);
+            engine = await factory.build('TitanNode', source);
             console.log(`[SUCCESS] GPU handled massive buffer.`);
         } catch (e: any) {
             console.warn(`[OOM EXPECTED] Error caught: ${e.message}`);

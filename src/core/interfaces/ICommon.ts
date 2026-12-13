@@ -11,8 +11,10 @@ export interface WgslHeaderResult {
 
 export interface PipelineMetadata {
     pipeline: GPUComputePipeline;
+    type: string;
     usesAtomics: boolean;
     usesGlobals: boolean;
+    entryPoint: string;
 }
 
 export interface WorkgroupSize {

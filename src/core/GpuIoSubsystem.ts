@@ -20,7 +20,7 @@ export class GpuIoSubsystem {
         private buffer: MasterBuffer,
         private dispatcher: GpuDispatcher,
         private parityManager: ParityManager
-    ) {}
+    ) { }
 
     /**
      * Internal semantic access to the primary chunk.
@@ -55,18 +55,21 @@ export class GpuIoSubsystem {
     }
 
     /**
-     * Injects packed data into a specific face/chunk's read slot and syncs to GPU.
+     * Injects logical data into a specific face/chunk's read slot and syncs to GPU.
+     * Uses writeInnerFace to ensure correct spatial mapping (ghosts/strides).
      */
     public injectData(faceName: string, data: Float32Array | number[], chunkId: string = ChunkId.FIRST): void {
         this.validateFace(faceName);
         this.validateChunk(chunkId);
-        const parity = this.parityManager.getFaceIndices(faceName).read;
-        this.buffer.setFaceData(chunkId, faceName, data, false, parity);
-        this.buffer.syncToDevice();
+        const parity = this.parityManager.getFaceIndices(faceName).slotRead;
+        this.writeInnerFace(chunkId, faceName, data, parity);
+        this.syncToDevice();
     }
 
     /**
-     * Low-level setter for raw physical partitions.
+     * @deprecated Use writeInnerFace for standard simulation work.
+     * @internal Low-level setter for raw physical partitions. 
+     * WARNING: Does not handle ghosts or row strides. Data length must match physical strideFace.
      */
     public writeFaceRaw(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, parity?: number): void {
         this.validateFace(faceName);
@@ -75,7 +78,9 @@ export class GpuIoSubsystem {
     }
 
     /**
-     * Low-level getter for raw physical partitions.
+     * @deprecated Use readFace for standard simulation work.
+     * @internal Low-level getter for raw physical partitions.
+     * WARNING: Returns raw buffer including ghosts and row strides.
      */
     public readFaceRaw(chunkId: string, faceName: string, parity?: number): Float32Array {
         this.validateFace(faceName);
@@ -86,16 +91,25 @@ export class GpuIoSubsystem {
     /**
      * High-level reader: syncs to host and extracts inner data.
      */
+    /**
+     * High-level reader: syncs to host and extracts inner data.
+     * Automatically handles multi-chunk reconstruction.
+     */
     public async readFace(faceName: string, parity?: number): Promise<Float32Array> {
         this.validateFace(faceName);
-        const resolvedParity = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).read;
+        if (this.vGrid.chunks.length > 1) {
+            return await this.readGlobalFace(faceName, parity);
+        }
+
+        const resolvedParity = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).slotRead;
         await this.buffer.syncFacesToHost([faceName]);
-        
+
         const chunk = this.main;
         const fullData = this.buffer.getFaceData(chunk.id, faceName, resolvedParity);
-        const { nx, ny } = this.vGrid.dimensions;
+        const { nx, ny, nz } = this.vGrid.dimensions;
+        const logicalSize = nx * ny * (nz || 1);
 
-        if (fullData.length < nx * ny) {
+        if (fullData.length <= logicalSize) {
             return fullData;
         }
 
@@ -108,11 +122,10 @@ export class GpuIoSubsystem {
     public readInnerFace(chunkId: string, faceName: string, parity?: number): Float32Array {
         this.validateFace(faceName);
         const vChunk = this.validateChunk(chunkId);
-        const resolvedParity = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).read;
+        const resolvedParity = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).slotRead;
         const ghosts = this.vGrid.dataContract.requirements.ghosts || 0;
 
         const fullData = this.buffer.getFaceData(chunkId, faceName, resolvedParity);
-        if (ghosts === 0) return fullData;
 
         const { nx, ny, nz } = vChunk.localDimensions;
         const realNz = nz || 1;
@@ -132,11 +145,12 @@ export class GpuIoSubsystem {
     /**
      * Writes logical "inner" data back to the physical physical buffer.
      */
-    public writeInnerFace(chunkId: string, faceName: string, data: Float32Array | number[], parity?: number): void {
+    public writeInnerFace(chunkId: string, faceName: string, data: Float32Array | number[], parity?: number, fillAllSlots: boolean = true, additive: boolean = false): void {
         this.validateFace(faceName);
-        const resolvedParity = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).write;
-        
-        const fullData = this.buffer.getFaceData(chunkId, faceName, resolvedParity);
+        const mapping = this.vGrid.dataContract.getFace(faceName)!;
+        const slotsToFill = fillAllSlots ? mapping.numSlots : 1;
+        const startSlot = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).slotWrite;
+
         const vChunk = this.validateChunk(chunkId);
         const { nx, ny, nz } = vChunk.localDimensions;
         const realNz = nz || 1;
@@ -146,7 +160,96 @@ export class GpuIoSubsystem {
         }
 
         const context = this.buffer.layout.getMappingContext(chunkId);
-        LogicalPartitionMapper.injectInner(data, fullData, context);
+
+        for (let s = 0; s < slotsToFill; s++) {
+            const resolvedParity = fillAllSlots ? s : startSlot;
+            const physicalFace = this.buffer.getFaceData(chunkId, faceName, resolvedParity);
+            LogicalPartitionMapper.injectInner(data, physicalFace, context, additive);
+        }
+    }
+
+    /**
+     * High-level writer: automatically handles spatial distribution and GPU sync.
+     * Alias for writeGlobalFace to provide a cleaner unified API.
+     */
+    public async writeFace(faceName: string, data: Float32Array | number[], parity?: number, fillAllSlots: boolean = true): Promise<void> {
+        this.writeGlobalFace(faceName, data, parity, fillAllSlots);
+        this.syncToDevice();
+    }
+
+    /**
+     * Writes global logical data across all chunks.
+     * Automatically handles spatial distribution.
+     */
+    public writeGlobalFace(faceName: string, data: Float32Array | number[], parity?: number, fillAllSlots: boolean = false): void {
+        this.validateFace(faceName);
+        const { nx: gNx, ny: gNy, nz: gNz } = this.vGrid.dimensions;
+        const realGNz = gNz || 1;
+
+        if (data.length !== gNx * gNy * realGNz) {
+            throw new Error(`[GpuIo] writeGlobalFace: Global data length mismatch. Expected ${gNx * gNy * realGNz}, got ${data.length}`);
+        }
+
+        // Distribute data to chunks
+        for (const chunk of this.vGrid.chunks) {
+            const { nx: lNx, ny: lNy, nz: lNz } = chunk.localDimensions;
+            const realLNz = lNz || 1;
+            const chunkData = new Float32Array(lNx * lNy * realLNz);
+
+            const { x: chunkX0, y: chunkY0, z: chunkZ0 } = this.vGrid.getChunkOrigin(chunk);
+
+            for (let z = 0; z < realLNz; z++) {
+                for (let y = 0; y < lNy; y++) {
+                    const globalStart = ((z + chunkZ0) * gNy * gNx) + ((y + chunkY0) * gNx) + chunkX0;
+                    const localStart = (z * lNy * lNx) + (y * lNx);
+
+                    for (let x = 0; x < lNx; x++) {
+                        chunkData[localStart + x] = data[globalStart + x];
+                    }
+                }
+            }
+
+            this.writeInnerFace(chunk.id, faceName, chunkData, parity, fillAllSlots);
+        }
+    }
+
+    /**
+     * Reads global face data across all chunks.
+     * Automatically handles spatial reconstruction.
+     */
+    public async readGlobalFace(faceName: string, parity?: number): Promise<Float32Array> {
+        this.validateFace(faceName);
+        const { nx: gNx, ny: gNy, nz: gNz } = this.vGrid.dimensions;
+        const realGNz = gNz || 1;
+
+        // 1. Sync all partitions to host
+        await this.buffer.syncFacesToHost([faceName]);
+
+        const globalData = new Float32Array(gNx * gNy * realGNz);
+
+        // 2. Reconstruct from chunks
+        for (const chunk of this.vGrid.chunks) {
+            const { nx: lNx, ny: lNy, nz: lNz } = chunk.localDimensions;
+            const realLNz = lNz || 1;
+
+            // Read local inner data
+            const localData = this.readInnerFace(chunk.id, faceName, parity);
+
+            const { x: chunkX0, y: chunkY0, z: chunkZ0 } = this.vGrid.getChunkOrigin(chunk);
+
+            for (let z = 0; z < realLNz; z++) {
+                for (let y = 0; y < lNy; y++) {
+                    const globalStart = ((z + chunkZ0) * gNy * gNx) + ((y + chunkY0) * gNx) + chunkX0;
+                    const localStart = (z * lNy * lNx) + (y * lNx);
+
+                    for (let x = 0; x < lNx; x++) {
+                        globalData[globalStart + x] = localData[localStart + x];
+                    }
+                }
+            }
+        }
+
+        return globalData;
     }
 
     /**
@@ -212,6 +315,13 @@ export class GpuIoSubsystem {
      */
     public async syncToHost(): Promise<void> {
         await this.buffer.syncToHost();
+    }
+
+    /**
+     * Syncs selected faces from GPU memory to host.
+     */
+    public async syncFacesToHost(faces: string[]): Promise<void> {
+        await this.buffer.syncFacesToHost(faces);
     }
 
     /**

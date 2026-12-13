@@ -6,7 +6,6 @@ Physics-agnostic GPU compute core. Pruned legacy physics implementations and aud
 
 ### Changed
 - Version alignment: v7.0.0-core.
-- Documentation: Updated directory structure and API index.
 - Verification: Unit test suite narrowed to 40 core files.
 - Standards: Added governance files (CONTRIBUTING, SECURITY).
 

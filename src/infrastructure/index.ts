@@ -13,6 +13,4 @@ export * from '../topology/TopologyResolver';
 export * from '../topology/MapConstructor';
 export * from '../topology/GpuBoundarySynchronizer';
 export * from '../rasterization/ObjectRasterizer';
-export * from './builders/ManifestValidator';
-export * from '../core/createSimulation';
 export * from '../memory/SharedMasterBuffer';

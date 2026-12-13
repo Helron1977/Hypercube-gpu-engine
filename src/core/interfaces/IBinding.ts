@@ -1,6 +1,7 @@
 import { IVirtualGrid, VirtualChunk } from '../../topology/GridAbstractions';
 import { MasterBuffer } from '../../memory/MasterBuffer';
 import { ResolvedTopology } from '../../topology/TopologyResolver';
+import { HypercubeParams } from '../../infrastructure/types';
 
 /**
  * CORE: IBinding
@@ -12,7 +13,12 @@ export interface ChunkDispatchMetadata {
     uniformOffset: number;
     dataOffset: number;
     dataSize: number;
+    atomicDataOffset: number;
+    atomicDataSize: number;
     globalIdx: number;
+    offsetX: number;
+    offsetY: number;
+    offsetZ: number;
     topology: ResolvedTopology;
 }
 
@@ -51,7 +57,7 @@ export interface IUniformStaging {
     refreshMetadata(): void;
     getMetadata(): any[];
     ensureBuffers(device: GPUDevice): void;
-    updateStaging(t: number, rules: any[], faceMappings: any[], overrides?: Record<string, number>): void;
+    updateStaging(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): void;
     getBytesPerChunkAligned(): number;
     getLayout(): IUniformLayout;
     destroy(): void;

@@ -11,11 +11,18 @@ import { vi } from 'vitest';
 };
 (globalThis as any).GPUMapMode = { READ: 0x01, WRITE: 0x02 };
 (globalThis as any).GPUShaderStage = { VERTEX: 0x01, FRAGMENT: 0x02, COMPUTE: 0x04 };
+(globalThis as any).GPUTextureUsage = {
+    COPY_SRC: 0x01, COPY_DST: 0x02, TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08, RENDER_ATTACHMENT: 0x10
+};
 
 // Reinforce visibility for Node context
-(global as any).GPUBufferUsage = (globalThis as any).GPUBufferUsage;
-(global as any).GPUMapMode = (globalThis as any).GPUMapMode;
-(global as any).GPUShaderStage = (globalThis as any).GPUShaderStage;
+Object.assign(globalThis, {
+    GPUBufferUsage: (globalThis as any).GPUBufferUsage,
+    GPUMapMode: (globalThis as any).GPUMapMode,
+    GPUShaderStage: (globalThis as any).GPUShaderStage,
+    GPUTextureUsage: (globalThis as any).GPUTextureUsage
+});
 
 const bufferStore = new Map<any, Uint8Array>();
 
@@ -43,6 +50,11 @@ const mockDevice = {
         return buf;
     },
     createBindGroup: (desc: any) => ({ label: desc.label || 'mock-bind-group' }),
+    createTexture: (desc: any) => ({
+        createView: () => ({}),
+        destroy: () => {},
+        label: desc.label || 'mock-texture'
+    }),
     queue: { 
         writeBuffer: (buffer: any, offset: number, data: any) => {
             const storage = bufferStore.get(buffer);
@@ -57,7 +69,11 @@ const mockDevice = {
     limits: { 
         minUniformBufferOffsetAlignment: 256,
         maxStorageBufferBindingSize: 1073741824,
-        maxBufferSize: 1073741824
+        maxBufferSize: 1073741824,
+        maxComputeInvocationsPerWorkgroup: 256,
+        maxComputeWorkgroupSizeX: 16,
+        maxComputeWorkgroupSizeY: 16,
+        maxComputeWorkgroupSizeZ: 1
     },
     createCommandEncoder: () => ({
         beginComputePass: () => ({ 

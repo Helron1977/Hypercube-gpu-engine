@@ -48,15 +48,18 @@ export class LogicalPartitionMapper {
 
             faceMappings.forEach((m, faceIdx) => {
                 const numSlots = m.numSlots || 1;
+                const numComponents = m.numComponents || 1;
 
                 for (let s = 0; s < numSlots; s++) {
-                    const offset = this.layout.getFaceOffset(chunkIdx, faceIdx, s);
-                    const length = this.layout.strideFace;
-                    const binding = this.layout.getBinding(faceIdx);
-                    // Standard = 0, Atomic = 1
-                    const source = (binding === 0) ? this.standard : this.atomic;
+                    for (let c = 0; c < numComponents; c++) {
+                        const offset = this.layout.getFaceOffset(chunkIdx, faceIdx, s) + (c * this.layout.strideFace);
+                        const length = this.layout.strideFace;
+                        const binding = this.layout.getBinding(faceIdx);
+                        // Standard = 0, Atomic = 1
+                        const source = (binding === 0) ? this.standard : this.atomic;
 
-                    faces.push(new Float32Array(source, offset * 4, length));
+                        faces.push(new Float32Array(source, offset * 4, length));
+                    }
                 }
             });
 
@@ -76,8 +79,8 @@ export class LogicalPartitionMapper {
         context: MappingContext,
         destination?: Float32Array
     ): Float32Array {
-        const { nx, ny, nz, ghosts } = context;
-        if (ghosts === 0) return physicalBuffer;
+        const { nx, ny, nz, ghosts, strideRow } = context;
+        if (ghosts === 0 && strideRow === nx) return physicalBuffer;
 
         const innerData = destination || new Float32Array(nx * ny * nz);
         this.transfer(innerData, physicalBuffer, context, false);
@@ -91,61 +94,49 @@ export class LogicalPartitionMapper {
     public static injectInner(
         logicalData: Float32Array | number[],
         physicalBuffer: Float32Array,
-        context: MappingContext
+        context: MappingContext,
+        additive: boolean = false
     ): void {
-        const { nx, ny, nz, ghosts } = context;
+        const { nx, ny, nz, ghosts, strideRow } = context;
         const input = logicalData instanceof Float32Array ? logicalData : new Float32Array(logicalData);
 
-        if (ghosts === 0) {
-            physicalBuffer.set(input);
+        if (ghosts === 0 && strideRow === nx) {
+            if (additive) {
+                for (let i = 0; i < input.length; i++) physicalBuffer[i] += input[i];
+            } else {
+                physicalBuffer.set(input);
+            }
             return;
         }
 
-        this.transfer(input, physicalBuffer, context, true);
+        this.transfer(input, physicalBuffer, context, true, additive);
     }
 
-    /**
-     * Core spatial transformation engine.
-     * Unifies logical-to-physical and physical-to-logical transfers.
-     * 
-     * SPATIAL MAPPING MECHANISM:
-     * 1. Linearizes the logical space: Index = (z * ny * nx) + (y * nx) + x.
-     * 2. Maps to Physical Space:
-     *    - Z-Offset: (z + ghosts) * sliceSize.
-     *    - Y-Offset: (y + ghosts) * strideRow.
-     *    - X-Offset: ghosts + x.
-     * 3. Alignment: strideRow is typically ceil((nx + 2*ghosts) / 16) * 16.
-     * 
-     * @param logical The logical buffer (nx * ny * nz).
-     * @param physical The physical partition (strideFace).
-     * @param context Mapping metadata (strides, padding).
-     * @param toPhysical If true, copies logical -> physical. Otherwise physical -> logical.
-     */
     private static transfer(
         logical: Float32Array,
         physical: Float32Array,
         context: MappingContext,
-        toPhysical: boolean
+        toPhysical: boolean,
+        additive: boolean = false
     ): void {
         const { nx, ny, nz, ghosts, strideRow, sliceSize } = context;
         let logIdx = 0;
 
         for (let z = 0; z < nz; z++) {
-            // 3D Slicing: If 1D/2D, zOff is always 0.
             const zOff = (nz > 1) ? z + ghosts : 0;
-
             for (let y = 0; y < ny; y++) {
-                // Row Mapping: Skip top/bottom ghost rows.
                 const yOff = y + ghosts;
-
-                // Address Resolution:
                 const physStart = (zOff * sliceSize) + (yOff * strideRow) + ghosts;
 
                 if (toPhysical) {
-                    // Logic -> Physical (Injection)
-                    physical.set(logical.subarray(logIdx, logIdx + nx), physStart);
+                    if (additive) {
+                        for (let x = 0; x < nx; x++) {
+                            physical[physStart + x] += logical[logIdx + x];
+                        }
+                    } else {
+                        physical.set(logical.subarray(logIdx, logIdx + nx), physStart);
+                    }
                 } else {
-                    // Physical -> Logical (Extraction)
                     logical.set(physical.subarray(physStart, physStart + nx), logIdx);
                 }
 

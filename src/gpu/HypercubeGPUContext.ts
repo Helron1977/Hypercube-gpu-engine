@@ -20,6 +20,12 @@ function ensureGlobalEnums() {
         if (!g.GPUShaderStage) {
             g.GPUShaderStage = { VERTEX: 0x01, FRAGMENT: 0x02, COMPUTE: 0x04 };
         }
+        if (!g.GPUTextureUsage) {
+            g.GPUTextureUsage = {
+                COPY_SRC: 0x01, COPY_DST: 0x02, TEXTURE_BINDING: 0x04,
+                STORAGE_BINDING: 0x08, RENDER_ATTACHMENT: 0x10
+            };
+        }
     }
 }
 
@@ -70,27 +76,40 @@ export class HypercubeGPUContext implements IGpuContext {
         return this._device !== null;
     }
 
+    private mockLimits: any = { minUniformBufferOffsetAlignment: 256 };
+
     /**
      * Initializes the GPU context (Browser or Mock).
      */
-    public async initialize(mockDevice?: any, debug: boolean = false): Promise<void> {
+    public async initialize(mockDevice?: any, debug: boolean = false, limits?: any): Promise<void> {
         this._debug = debug;
+        if (this._debug) console.log(`[HypercubeGPUContext] Initializing... navigator: ${typeof navigator !== 'undefined'}, gpu: ${typeof navigator !== 'undefined' ? !!navigator.gpu : 'n/a'}`);
+        if (limits) this.mockLimits = { ...this.mockLimits, ...limits };
         if (mockDevice) {
             this._device = mockDevice;
             this._isMock = true;
             return;
         }
         
-        if (typeof navigator === 'undefined' || !navigator.gpu) {
+        const useNative = typeof process !== 'undefined' && process.env.HYPERCUBE_USE_NATIVE === 'true';
+        
+        if (typeof navigator === 'undefined' || !navigator.gpu || useNative) {
             // Check if we are in Node environments and try native bridge
             if (typeof process !== 'undefined' && process.versions && process.versions.node) {
                 try {
                     await this.initNativeNode();
                     return;
-                } catch (e) {
+                } catch (e: any) {
+                    const errorMsg = e instanceof Error ? e.message : String(e);
+                    if (this._debug) console.warn("[HypercubeGPUContext] Native Node init failed:", errorMsg);
+                    
+                    if (useNative) {
+                        throw new Error(`[HypercubeGPUContext] HYPERCUBE_USE_NATIVE was set but native initialization failed: ${errorMsg}`);
+                    }
                     // Fail silently and proceed to AutoMock
                 }
             }
+
             this.initAutoMock();
             return;
         }
@@ -106,8 +125,6 @@ export class HypercubeGPUContext implements IGpuContext {
                 maxBufferSize: 1_073_741_824 
             }
         });
-        
-        this._isMock = (adapter as any).isMock === true;
         
         this._isMock = (adapter as any).isMock === true;
     }
@@ -142,8 +159,10 @@ export class HypercubeGPUContext implements IGpuContext {
         this._adapter = adapter;
 
         // Use more conservative limits for the native bridge to prevent crashes
-        const maxBuffer = Math.min(adapter.limits.maxBufferSize, 268435456);
-        const maxStorage = Math.min(adapter.limits.maxStorageBufferBindingSize, 268435456);
+        const limits = adapter.limits || {};
+        // Spec defaults: maxStorageBufferBindingSize: 128MB, maxBufferSize: 256MB
+        const maxStorage = Math.min(limits.maxStorageBufferBindingSize || 134217728, 134217728);
+        const maxBuffer = Math.min(limits.maxBufferSize || 268435456, 268435456);
 
         this._device = await adapter.requestDevice({
             label: 'native_node_device',
@@ -189,7 +208,7 @@ export class HypercubeGPUContext implements IGpuContext {
                 submit: () => {},
                 onSubmittedWorkDone: () => Promise.resolve()
             },
-            limits: { minUniformBufferOffsetAlignment: 256 },
+            limits: this.mockLimits,
             createCommandEncoder: () => ({
                 beginComputePass: () => ({ 
                     setPipeline: () => {}, setBindGroup: () => {}, 
