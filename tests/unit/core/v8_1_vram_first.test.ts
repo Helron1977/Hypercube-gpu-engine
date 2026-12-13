@@ -17,7 +17,7 @@ describe('Lot V8.1 — VRAM-First Memory (Lazy HostMirror & Lazy StagingBuffer) 
         const engine = await GpuCoreFactory.build('VramFirstPureGpu', source);
 
         expect(engine.buffer.hasHostMirror).toBe(false);
-        expect((engine.buffer as any).storage.hasStagingBuffer).toBe(false);
+        expect(engine.buffer.hasStagingBuffer).toBe(false);
 
         await engine.seed('u', 16, 16, 4, 1.0);
         await engine.step(4);
@@ -25,7 +25,7 @@ describe('Lot V8.1 — VRAM-First Memory (Lazy HostMirror & Lazy StagingBuffer) 
 
         // Still zero CPU mirror and zero D2H staging buffer!
         expect(engine.buffer.hasHostMirror).toBe(false);
-        expect((engine.buffer as any).storage.hasStagingBuffer).toBe(false);
+        expect(engine.buffer.hasStagingBuffer).toBe(false);
 
         engine.destroy();
     });
@@ -38,20 +38,20 @@ describe('Lot V8.1 — VRAM-First Memory (Lazy HostMirror & Lazy StagingBuffer) 
         await engine.io.writeFace('u', data, undefined, true);
         expect(engine.buffer.hasHostMirror).toBe(true);
         // writeFace uses writeBuffer H2D, should NOT allocate D2H stagingBuffer
-        expect((engine.buffer as any).storage.hasStagingBuffer).toBe(false);
+        expect(engine.buffer.hasStagingBuffer).toBe(false);
 
         // Readback lazily allocates D2H stagingBuffer
         const readBack = await engine.io.readFace('u');
-        expect((engine.buffer as any).storage.hasStagingBuffer).toBe(true);
+        expect(engine.buffer.hasStagingBuffer).toBe(true);
         expect(readBack.length).toBe(32 * 32);
 
-        const stagingBuf = (engine.buffer as any).storage.stagingBuffer;
+        const stagingBuf = engine.buffer.stagingBuffer;
         const destroySpy = vi.spyOn(stagingBuf, 'destroy');
 
         // Reclaim CPU RAM mirror + GPU staging buffer
         engine.buffer.releaseHostMirror();
         expect(engine.buffer.hasHostMirror).toBe(false);
-        expect((engine.buffer as any).storage.hasStagingBuffer).toBe(false);
+        expect(engine.buffer.hasStagingBuffer).toBe(false);
         expect(destroySpy).toHaveBeenCalledTimes(1);
 
         // Subsequent GPU steps continue working seamlessly and future CPU access re-materializes cleanly

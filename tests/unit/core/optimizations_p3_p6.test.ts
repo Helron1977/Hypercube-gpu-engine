@@ -13,9 +13,9 @@ import {
     MasterBuffer,
     UniformStaging,
     GpuCoreFactory,
-    HypercubeGPUContext
+    HypercubeGPUContext,
+    LogicalPartitionMapper
 } from '../../../src/index';
-import { LogicalPartitionMapper } from '../../../src/memory/LogicalPartitionMapper';
 
 describe('Optimizations P3–P6 Certification (TDD)', () => {
 

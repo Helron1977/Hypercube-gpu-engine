@@ -29,7 +29,6 @@ export * from './binding/TopologicalMapper.js';
 export * from './memory/MasterBuffer.js';
 export * from './memory/MemoryLayout.js';
 export * from './memory/Float16Codec.js';
-export { LogicalPartitionMapper } from './memory/LogicalPartitionMapper.js';
 
 export * from './topology/ChunkId.js';
 export * from './topology/VirtualGrid.js';

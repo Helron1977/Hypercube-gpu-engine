@@ -1,18 +1,22 @@
 import { IVirtualGrid, IPhysicalChunk, IMasterBuffer, GpuChunk } from '../topology/GridAbstractions';
-import { MemoryLayout } from './MemoryLayout';
-import { GpuStorage, ChunkBufferSlice } from './GpuStorage';
-import { LogicalPartitionMapper } from './LogicalPartitionMapper';
-import { MemoryTransferEngine } from './MemoryTransferEngine';
+import { MemoryLayout, LogicalPartitionMapper, HostMemory } from './MemoryLayout';
 import { IGpuContext } from '../gpu/IGpuContext';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { StorageMode } from '../infrastructure/types';
 
-export type { ChunkBufferSlice };
+export type { HostMemory };
+
+export interface ChunkBufferSlice {
+    buffer: GPUBuffer;
+    offset: number;
+    size: number;
+}
 
 export interface MemoryAllocationOptions {
     gpuBuffer?: GPUBuffer;
     gpuAtomicBuffer?: GPUBuffer;
     gpuGlobalBuffer?: GPUBuffer;
+    gpuGlobalStagingBuffer?: GPUBuffer;
     stagingBuffer?: GPUBuffer;
     rawBuffer?: ArrayBuffer;
     rawAtomicBuffer?: ArrayBuffer;
@@ -23,61 +27,80 @@ export interface MemoryAllocationOptions {
     storageMode?: StorageMode;
 }
 
-/**
- * Host memory storage for GPU synchronization.
- */
-export interface HostMemory {
-    standard: ArrayBuffer;
-    atomic: ArrayBuffer;
-    global: ArrayBuffer;
-}
-
-/**
- * Coordinator for GPU memory.
- */
 export class MasterBuffer implements IMasterBuffer {
     public readonly layout: MemoryLayout;
-
-    private _hostMemory: HostMemory | null = null;
-    private readonly initialHostOptions?: MemoryAllocationOptions;
-    private storage: GpuStorage;
-    private mapper: LogicalPartitionMapper | null = null;
-    private transferEngine: MemoryTransferEngine;
-    private _chunks: Map<string, GpuChunk> | null = null;
-    private faceMappingCache: Map<string, any> = new Map();
-
+    public readonly storageMode: 'packed' | 'sharded';
     public readonly byteOffset: number = 0;
     public readonly atomicOffset: number = 0;
     public readonly globalOffset: number = 0;
     public readonly globalBufferSize: number = 0;
 
+    private _gpuBuffer?: GPUBuffer;
+    private readonly chunkBuffers: GPUBuffer[] = [];
+    private readonly _gpuAtomicBuffer?: GPUBuffer;
+    private readonly _gpuGlobalBuffer?: GPUBuffer;
+    private readonly _gpuGlobalStagingBuffer?: GPUBuffer;
+    private _stagingBuffer?: GPUBuffer;
+    private _outputTexture?: GPUTexture;
+
+    private _hostMemory: HostMemory | null = null;
+    private _chunks: Map<string, GpuChunk> | null = null;
+    private readonly faceMappingCache: Map<string, { mapping: any; hostViewOffset: number }> = new Map();
+    private stagingLock: Promise<void> | null = null;
+    private globalLock: Promise<void> | null = null;
+
     constructor(
         private vGrid: IVirtualGrid,
         private parity: ParityManager,
         private context: IGpuContext,
-        options?: MemoryAllocationOptions,
+        private readonly options?: MemoryAllocationOptions,
         basePhysicalOffset: number = 0
     ) {
         this.layout = new MemoryLayout(vGrid, basePhysicalOffset);
         this.globalBufferSize = this.layout.globalByteLength;
-        this.initialHostOptions = options;
 
-        // Materialize host memory eagerly ONLY when caller explicitly provides host buffers
         if (options?.rawBuffer || options?.rawAtomicBuffer || options?.rawGlobalBuffer) {
             this.ensureHostMirror();
         }
 
         const strideFaceBytes = this.layout.strideFace * 4;
-        this.byteOffset = options?.byteOffset !== undefined ? options.byteOffset : (basePhysicalOffset * strideFaceBytes);
-        this.atomicOffset = options?.atomicOffset !== undefined ? options.atomicOffset : (basePhysicalOffset * strideFaceBytes);
+        this.byteOffset = options?.byteOffset !== undefined ? options.byteOffset : basePhysicalOffset * strideFaceBytes;
+        this.atomicOffset = options?.atomicOffset !== undefined ? options.atomicOffset : basePhysicalOffset * strideFaceBytes;
         this.globalOffset = options?.globalOffset || 0;
 
-        // 1. Initialize GPU storage and transfer engine (VRAM-first: 0 CPU RAM mirror until needed)
+        // GPU storage allocation (hybrid Packed / Sharded)
         const device = context.device;
-        this.storage = new GpuStorage(device, this.layout, options);
-        this.transferEngine = new MemoryTransferEngine(device, vGrid, this.layout, this.storage, () => this.ensureHostMirror());
+        const numChunks = vGrid.chunks.length;
+        const chunkBytes = this.layout.strideChunkStandard * 4;
+        const reqMode: StorageMode = options?.storageMode || vGrid.config?.storageMode || 'auto';
+        const maxSingle = Math.min(device.limits?.maxBufferSize || 268_435_456, device.limits?.maxStorageBufferBindingSize || 134_217_728);
 
-        // 2. Cache face mappings and host view offsets (matching LogicalPartitionMapper push order)
+        if (options?.gpuBuffer) this.storageMode = 'packed';
+        else if (reqMode === 'sharded' && this.layout.standardByteLength > 0) this.storageMode = 'sharded';
+        else if (reqMode === 'auto' && numChunks > 1 && this.layout.standardByteLength > maxSingle) this.storageMode = 'sharded';
+        else this.storageMode = 'packed';
+
+        const rwUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+        if (options?.gpuBuffer || this.layout.standardByteLength > 0) {
+            if (this.storageMode === 'sharded') {
+                for (let i = 0; i < numChunks; i++) {
+                    this.chunkBuffers.push(device.createBuffer({ label: `hypercube_chunk_buffer_${i}`, size: Math.max(chunkBytes, 16), usage: rwUsage }));
+                }
+                this._gpuBuffer = this.chunkBuffers[0];
+            } else {
+                this._gpuBuffer = options?.gpuBuffer || device.createBuffer({ label: 'hypercube_master_buffer', size: this.layout.standardByteLength, usage: rwUsage });
+            }
+        }
+        if (options?.gpuAtomicBuffer || this.layout.atomicByteLength > 0) {
+            this._gpuAtomicBuffer = options?.gpuAtomicBuffer || device.createBuffer({ label: 'hypercube_atomic_buffer', size: this.layout.atomicByteLength, usage: rwUsage });
+        }
+        if (options?.gpuGlobalBuffer || this.globalBufferSize > 0) {
+            const gSize = Math.max(this.globalBufferSize, 16);
+            this._gpuGlobalBuffer = options?.gpuGlobalBuffer || device.createBuffer({ label: 'hypercube_global_buffer', size: gSize, usage: rwUsage });
+            this._gpuGlobalStagingBuffer = options?.gpuGlobalStagingBuffer || device.createBuffer({ label: 'hypercube_global_staging', size: gSize, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        }
+        if (options?.stagingBuffer) this._stagingBuffer = options.stagingBuffer;
+
         let hostViewOffset = 0;
         for (const mapping of this.layout.getFaceMappingsSnapshot()) {
             this.faceMappingCache.set(mapping.name, { mapping, hostViewOffset });
@@ -85,60 +108,74 @@ export class MasterBuffer implements IMasterBuffer {
         }
     }
 
-    public get hasHostMirror(): boolean {
-        return this._hostMemory !== null;
-    }
-
-    public get hostMemory(): HostMemory {
-        return this.ensureHostMirror();
+    public get hasHostMirror(): boolean { return this._hostMemory !== null; }
+    public get hostMemory(): HostMemory { return this.ensureHostMirror(); }
+    public get hasStagingBuffer(): boolean { return this._stagingBuffer !== undefined; }
+    public get stagingBuffer(): GPUBuffer {
+        if (!this._stagingBuffer) {
+            this._stagingBuffer = this.context.device.createBuffer({
+                label: 'hypercube_unified_staging',
+                size: Math.max(this.layout.standardByteLength + this.layout.atomicByteLength, 65536),
+                usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+            });
+        }
+        return this._stagingBuffer;
     }
 
     private ensureHostMirror(): HostMemory {
         if (!this._hostMemory) {
-            const opts = this.initialHostOptions;
-            const standard = this.allocate(opts?.rawBuffer, this.layout.standardByteLength);
-            const atomic = this.allocate(opts?.rawAtomicBuffer, this.layout.atomicByteLength);
-            const global = this.allocate(opts?.rawGlobalBuffer, this.layout.globalByteLength);
-            this._hostMemory = { standard, atomic, global };
-            this.mapper = new LogicalPartitionMapper(this.layout, this._hostMemory);
-            this._chunks = this.mapper.map();
+            const alloc = (p: ArrayBuffer | undefined, n: number) => (p && p.byteLength >= n) ? p : new ArrayBuffer(n);
+            this._hostMemory = {
+                standard: alloc(this.options?.rawBuffer, this.layout.standardByteLength),
+                atomic: alloc(this.options?.rawAtomicBuffer, this.layout.atomicByteLength),
+                global: alloc(this.options?.rawGlobalBuffer, this.layout.globalByteLength)
+            };
+            this._chunks = new LogicalPartitionMapper(this.layout, this._hostMemory).map();
         }
         return this._hostMemory;
     }
 
-    /**
-     * Releases the CPU RAM mirror and GPU D2H staging buffer to minimize memory footprint
-     * during GPU-only simulation/rendering loops. Re-materializes automatically on next CPU I/O.
-     */
     public releaseHostMirror(): void {
         this._hostMemory = null;
-        this.mapper = null;
         this._chunks = null;
-        this.storage.releaseStagingBuffer();
+        if (this._stagingBuffer) {
+            this._stagingBuffer.destroy();
+            this._stagingBuffer = undefined;
+        }
     }
-
-    private allocate(provided: ArrayBuffer | undefined, required: number): ArrayBuffer {
-        return (provided && provided.byteLength >= required) ? provided : new ArrayBuffer(required);
-    }
-
-    // --- IMasterBuffer Implementation ---
 
     public get rawBuffer(): ArrayBuffer { return this.ensureHostMirror().standard; }
     public get rawAtomicBuffer(): ArrayBuffer { return this.ensureHostMirror().atomic; }
     public get rawGlobalBuffer(): ArrayBuffer { return this.ensureHostMirror().global; }
-
-    public get storageMode(): 'packed' | 'sharded' { return this.storage.storageMode; }
-    public getChunkBuffer(chunkIdx: number): ChunkBufferSlice {
-        return this.storage.getChunkBuffer(chunkIdx, this.byteOffset);
-    }
-
     public get byteLength(): number { return this.layout.byteLength; }
     public get totalSlotsPerChunk(): number { return this.layout.totalSlotsPerChunk; }
     public get strideFace(): number { return this.layout.strideFace; }
-    public get gpuBuffer(): GPUBuffer { return this.storage.gpuBuffer!; }
-    public get gpuAtomicBuffer(): GPUBuffer | undefined { return this.storage.gpuAtomicBuffer; }
-    public get gpuGlobalBuffer(): GPUBuffer | undefined { return this.storage.gpuGlobalBuffer; }
-    public get gpuOutputTexture(): GPUTexture { return this.storage.outputTexture; }
+    public get gpuBuffer(): GPUBuffer { return this._gpuBuffer!; }
+    public get gpuAtomicBuffer(): GPUBuffer | undefined { return this._gpuAtomicBuffer; }
+    public get gpuGlobalBuffer(): GPUBuffer | undefined { return this._gpuGlobalBuffer; }
+
+    public get gpuOutputTexture(): GPUTexture {
+        if (!this._outputTexture) {
+            const dims = this.vGrid.config.dimensions;
+            this._outputTexture = this.context.device.createTexture({
+                label: 'hypercube_output_texture',
+                size: [dims.nx, dims.ny, dims.nz || 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
+            });
+        }
+        return this._outputTexture;
+    }
+
+    public getChunkBuffer(chunkIdx: number): ChunkBufferSlice {
+        const chunkBytes = this.layout.strideChunkStandard * 4;
+        if (this.storageMode === 'sharded') {
+            const buf = this.chunkBuffers[chunkIdx];
+            if (!buf) throw new Error(`[MasterBuffer] Sharded buffer for chunk ${chunkIdx} not found.`);
+            return { buffer: buf, offset: 0, size: chunkBytes };
+        }
+        return { buffer: this._gpuBuffer!, offset: this.byteOffset + chunkIdx * chunkBytes, size: chunkBytes };
+    }
 
     public getChunk(chunkId: string): GpuChunk {
         this.ensureHostMirror();
@@ -147,47 +184,120 @@ export class MasterBuffer implements IMasterBuffer {
         return chunk;
     }
 
-    /**
-     * @deprecated Use getChunk(chunkId).physical
-     */
-    public getChunkViews(chunkId: string): IPhysicalChunk {
-        return this.getChunk(chunkId).physical;
-    }
-
-    /**
-     * Returns the absolute float32 offset for a specific face and slot in the GPU buffer.
-     */
-    public getFaceOffset(chunkIdx: number, faceIdx: number, slotIdx: number = 0): number {
-        return this.layout.getFaceOffset(chunkIdx, faceIdx, slotIdx);
-    }
+    public getChunkViews(chunkId: string): IPhysicalChunk { return this.getChunk(chunkId).physical; }
+    public getFaceOffset(chunkIdx: number, faceIdx: number, slotIdx: number = 0): number { return this.layout.getFaceOffset(chunkIdx, faceIdx, slotIdx); }
 
     public syncToDevice(): void {
-        this.transferEngine.syncToDevice();
+        const queue = this.context.device.queue;
+        const mem = this.ensureHostMirror();
+        if (this._gpuBuffer && this.layout.standardByteLength > 0) {
+            if (this.storageMode === 'sharded') {
+                const chunkBytes = this.layout.strideChunkStandard * 4;
+                for (let c = 0; c < this.vGrid.chunks.length; c++) {
+                    queue.writeBuffer(this.getChunkBuffer(c).buffer, 0, new Uint8Array(mem.standard, c * chunkBytes, chunkBytes), 0, chunkBytes);
+                }
+            } else {
+                queue.writeBuffer(this._gpuBuffer, this.layout.basePhysicalOffset * this.layout.strideFace * 4, new Uint8Array(mem.standard), 0, this.layout.standardByteLength);
+            }
+        }
+        if (this._gpuAtomicBuffer && this.layout.atomicByteLength > 0) {
+            queue.writeBuffer(this._gpuAtomicBuffer, 0, new Uint8Array(mem.atomic), 0, this.layout.atomicByteLength);
+        }
     }
 
     public syncGlobalsToDevice(): void {
-        if (!this.gpuGlobalBuffer) return;
-        this.context.device.queue.writeBuffer(this.gpuGlobalBuffer, 0, this.rawGlobalBuffer);
-    }
-
-    /**
-     * Delegates global data retrieval to the internal transfer engine.
-     */
-    public async readGlobalData(name: string): Promise<Float32Array> {
-        return await this.transferEngine.readGlobalData(name);
+        if (this._gpuGlobalBuffer) this.context.device.queue.writeBuffer(this._gpuGlobalBuffer, 0, this.rawGlobalBuffer);
     }
 
     public async syncToHost(): Promise<void> {
-        const faceNames = this.layout.getFaceMappingsSnapshot().map(f => f.name);
-        await this.syncFacesToHost(faceNames);
+        await this.syncFacesToHost(this.layout.getFaceMappingsSnapshot().map(f => f.name));
     }
 
     public async syncFacesToHost(faces: (string | number)[]): Promise<void> {
-        const encoder = this.context.device.createCommandEncoder();
-        this.transferEngine.syncFacesToHost(faces, encoder);
-        this.context.device.queue.submit([encoder.finish()]);
-        await this.context.device.queue.onSubmittedWorkDone();
-        await this.transferEngine.pullFromStaging(faces);
+        const device = this.context.device;
+        const mappings = this.layout.getFaceMappingsSnapshot();
+        const chunks = this.vGrid.chunks;
+        const staging = this.stagingBuffer;
+        const enc = device.createCommandEncoder();
+
+        const resolved: number[] = [];
+        for (const ref of faces) {
+            const idx = typeof ref === 'string' ? mappings.findIndex(f => f.name === ref) : ref;
+            if (idx !== -1) resolved.push(idx);
+        }
+
+        for (const faceIdx of resolved) {
+            const binding = this.layout.getBinding(faceIdx);
+            const m = mappings[faceIdx];
+            const bytesPerSlot = m.numComponents * this.layout.strideFace * 4;
+            for (let s = 0; s < m.numSlots; s++) {
+                for (let c = 0; c < chunks.length; c++) {
+                    const cpuOff = this.layout.getLogicalFaceOffset(c, faceIdx, s) * 4;
+                    let src: GPUBuffer | undefined;
+                    let gpuOff: number;
+                    if (binding === 0 && this.storageMode === 'sharded') {
+                        src = this.getChunkBuffer(c).buffer;
+                        gpuOff = this.layout.getFaceOffset(0, faceIdx, s) * 4;
+                    } else {
+                        src = binding === 0 ? this._gpuBuffer : this._gpuAtomicBuffer;
+                        gpuOff = this.layout.getPhysicalFaceOffset(c, faceIdx, s) * 4;
+                    }
+                    if (src) enc.copyBufferToBuffer(src, gpuOff, staging, cpuOff, bytesPerSlot);
+                }
+            }
+        }
+        device.queue.submit([enc.finish()]);
+        await device.queue.onSubmittedWorkDone();
+
+        while (this.stagingLock) await this.stagingLock;
+        let release!: () => void;
+        this.stagingLock = new Promise(r => { release = r; });
+        try {
+            if ((device as any).isNative || device.label === 'native_node_device') await new Promise(r => setTimeout(r, 50));
+            await staging.mapAsync(GPUMapMode.READ);
+            const view = new Uint8Array(staging.getMappedRange());
+            const mem = this.ensureHostMirror();
+            for (const faceIdx of resolved) {
+                const m = mappings[faceIdx];
+                const dst = new Uint8Array(this.layout.getBinding(faceIdx) === 0 ? mem.standard : mem.atomic);
+                const bytesPerSlot = m.numComponents * this.layout.strideFace * 4;
+                for (let s = 0; s < m.numSlots; s++) {
+                    for (let c = 0; c < chunks.length; c++) {
+                        const stOff = this.layout.getLogicalFaceOffset(c, faceIdx, s) * 4;
+                        dst.set(view.subarray(stOff, stOff + bytesPerSlot), this.layout.getFaceOffset(c, faceIdx, s) * 4);
+                    }
+                }
+            }
+        } finally {
+            staging.unmap();
+            this.stagingLock = null;
+            release();
+        }
+    }
+
+    public async readGlobalData(name: string): Promise<Float32Array> {
+        while (this.globalLock) await this.globalLock;
+        if (!this._gpuGlobalBuffer || !this._gpuGlobalStagingBuffer) throw new Error('Global storage not initialized.');
+        const mapping = this.vGrid.dataContract.getGlobal(name);
+        if (!mapping) throw new Error(`Global variable '${name}' not found.`);
+
+        let release!: () => void;
+        this.globalLock = new Promise(r => { release = r; });
+        try {
+            const device = this.context.device;
+            const enc = device.createCommandEncoder();
+            enc.copyBufferToBuffer(this._gpuGlobalBuffer, 0, this._gpuGlobalStagingBuffer, 0, this.layout.globalByteLength);
+            device.queue.submit([enc.finish()]);
+            await this._gpuGlobalStagingBuffer.mapAsync(GPUMapMode.READ);
+            const full = this._gpuGlobalStagingBuffer.getMappedRange();
+            const off = mapping.byteOffset / 4;
+            const slice = new Float32Array(full.slice(off * 4, (off + mapping.count) * 4));
+            this._gpuGlobalStagingBuffer.unmap();
+            return slice;
+        } finally {
+            this.globalLock = null;
+            release();
+        }
     }
 
     public setFaceData(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong: boolean = false, parity?: number, component: number = 0): void {
@@ -198,14 +308,11 @@ export class MasterBuffer implements IMasterBuffer {
         if (component < 0 || component >= mapping.numComponents) {
             throw new Error(`Component index ${component} out of bounds for face '${faceName}' (numComponents=${mapping.numComponents}).`);
         }
-
         if (fillAllPingPong) {
-            for (let s = 0; s < mapping.numSlots; s++) {
-                chunk.physical.faces[hostViewOffset + (s * mapping.numComponents) + component].set(data);
-            }
+            for (let s = 0; s < mapping.numSlots; s++) chunk.physical.faces[hostViewOffset + s * mapping.numComponents + component].set(data);
         } else {
             const slot = parity !== undefined ? parity : this.parity.getFaceIndices(faceName).slotWrite;
-            chunk.physical.faces[hostViewOffset + (slot * mapping.numComponents) + component].set(data);
+            chunk.physical.faces[hostViewOffset + slot * mapping.numComponents + component].set(data);
         }
     }
 
@@ -217,15 +324,22 @@ export class MasterBuffer implements IMasterBuffer {
         if (component < 0 || component >= mapping.numComponents) {
             throw new Error(`Component index ${component} out of bounds for face '${faceName}' (numComponents=${mapping.numComponents}).`);
         }
-
         const slot = parity !== undefined ? parity : this.parity.getFaceIndices(faceName).slotRead;
-        return chunk.physical.faces[hostViewOffset + (slot * mapping.numComponents) + component];
+        return chunk.physical.faces[hostViewOffset + slot * mapping.numComponents + component];
     }
 
     public destroy(): void {
-        this._hostMemory = null;
-        this.mapper = null;
-        this._chunks = null;
-        this.storage.destroy();
+        this.releaseHostMirror();
+        if (this.storageMode === 'sharded') {
+            for (const buf of this.chunkBuffers) buf.destroy();
+            this.chunkBuffers.length = 0;
+        } else {
+            this._gpuBuffer?.destroy();
+        }
+        this._gpuAtomicBuffer?.destroy();
+        this._gpuGlobalBuffer?.destroy();
+        this._gpuGlobalStagingBuffer?.destroy();
+        this._outputTexture?.destroy();
+        this._outputTexture = undefined;
     }
 }
