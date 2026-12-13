@@ -11,6 +11,17 @@ export interface Dimension3D {
     nz: number; // 1 for 2D
 }
 
+/**
+ * Boundary condition roles for grid borders and per-face overrides (`@boundary`).
+ * - `wall`: antisymmetric mirror reflection (`ghost = -inner + 2*value`, default `factor = -1`, e.g. no-slip velocity).
+ *   For scalar fields requiring zero normal gradient (e.g. density, pressure), use `neumann` (value `0`) or `symmetry` (`factor = +1`).
+ * - `neumann`: constant normal gradient (`ghost = edge + dist * value`, zero-flux when `value = 0`).
+ * - `symmetry`: symmetric mirror reflection (`ghost = +inner`, default `factor = +1`).
+ * - `dirichlet` / `inflow` / `moving_wall`: fixed value (`ghost = value`).
+ * - `periodic`: toroidal wrap-around across opposite domain faces.
+ * - `outflow` / `clamped`: zero-order edge extrapolation (`ghost = edge`).
+ * - `absorbing`: damped edge extrapolation (`ghost = factor * edge + value`, default `factor = 0`).
+ */
 export type BoundaryRole = 'joint' | 'wall' | 'periodic' | 'absorbing' | 'clamped' | 'dirichlet' | 'neumann' | 'symmetry' | 'inflow' | 'outflow' | 'moving_wall';
 
 export const BoundaryCode: Record<BoundaryRole, number> = {

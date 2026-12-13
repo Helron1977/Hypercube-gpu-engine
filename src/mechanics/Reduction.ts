@@ -39,18 +39,33 @@ struct FinalizeUniforms {
 @group(0) @binding(1) var<storage, read> slices: array<SliceMeta>;
 @group(0) @binding(2) var<storage, read_write> globals: array<f32>;
 @group(0) @binding(3) var<uniform> u: FinalizeUniforms;
+var<workgroup> _hc_fin_sram: array<f32, 256>;
 
-@compute @workgroup_size(1)
-fn main() {
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) lid: u32) {
     for (var r: u32 = 0u; r < u.numResults; r = r + 1u) {
         var acc: f32 = 0.0;
         for (var c: u32 = 0u; c < u.numChunks; c = c + 1u) {
             let sl = slices[c];
-            for (var w: u32 = 0u; w < sl.wgCount; w = w + 1u) {
+            for (var w: u32 = lid; w < sl.wgCount; w = w + 256u) {
                 acc = acc + partials[sl.fBase + w * 4u + r];
             }
         }
-        globals[u.globalBaseIdx + r] = acc;
+        _hc_fin_sram[lid] = acc;
+        workgroupBarrier();
+        var stride: u32 = 128u;
+        loop {
+            if (stride == 0u) { break; }
+            if (lid < stride) {
+                _hc_fin_sram[lid] = _hc_fin_sram[lid] + _hc_fin_sram[lid + stride];
+            }
+            workgroupBarrier();
+            stride = stride >> 1u;
+        }
+        if (lid == 0u) {
+            globals[u.globalBaseIdx + r] = _hc_fin_sram[0u];
+        }
+        workgroupBarrier();
     }
 }
 `;

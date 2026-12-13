@@ -22,6 +22,7 @@ export function resolveBoundarySide(bounds: GridBoundaries | Record<string, any>
 
 /**
  * Pure mapping from declarative BoundarySide to affine mathematical rule (kind, factor, bias, value).
+ * Note: `wall` defaults to antisymmetric reflection (`factor = -1`, no-slip velocity); use `neumann` (0) or `symmetry` (`factor = +1`) for zero-flux scalar fields.
  */
 export function resolveBoundaryRule(side: BoundarySide, component: number = 0): ResolvedBoundaryRule {
     const role = side.role || 'wall';

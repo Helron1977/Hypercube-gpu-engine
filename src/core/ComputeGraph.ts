@@ -51,10 +51,14 @@ export class ComputeGraph {
             return nodes;
         }
 
+        const hasPingPong = this.vGrid.dataContract.getFaceMappings().some(f => (f.numSlots || 1) > 1);
         for (const step of workflow) {
             if (step.active === false) continue;
             if (step.type === 'compute') {
                 const cs = step as ComputeStep;
+                if (hasPingPong && cs.frequency !== undefined && cs.frequency > 1) {
+                    throw new Error(`[ComputeGraph] Step '${cs.name}': frequency=${cs.frequency} is unsupported on compute stages when ping-pong faces are present (would desynchronize slot parity). Use frequency on 'reduce' or 'sync' stages only.`);
+                }
                 const ruleIndex = rules.findIndex(r => r.type === cs.kernel);
                 if (ruleIndex !== -1) {
                     if (this.dispatcher.needsGlobalClear && this.buffer.gpuGlobalBuffer) nodes.push({ type: 'clear_global' });

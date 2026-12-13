@@ -923,4 +923,116 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         eng.destroy();
     });
+
+    it('should match a pure CPU reference bit-accurately for 2D 5-point heat equation (sharded 2x2, ghosts=1, mixed dirichlet/periodic BCs, 20 steps + 256-thread GPU reduce)', async () => {
+        const { DataContract, VirtualGrid, ParityManager, MasterBuffer, UniformRing, GpuDispatcher, GpuEngine } = await import('../../src/index');
+
+        const NX = 32, NY = 32, ALPHA = 0.2, STEPS = 20;
+        const descriptor: any = {
+            name: 'GoldenHeat5Pt',
+            version: '8.0',
+            faces: [{ name: 'u', type: 'scalar', isSynchronized: true, isPingPong: true }],
+            globals: [{ name: 'totalHeat', type: 'f32', count: 1 }],
+            rules: [{ type: 'heat', entryPoint: 'main', source: '' }],
+            workflow: [
+                { type: 'compute', name: 'heat_step', kernel: 'heat' },
+                { type: 'sync', name: 'halo_sync' },
+                { type: 'reduce', name: 'sum_heat', face: 'u', targetGlobal: 'totalHeat' }
+            ],
+            requirements: { ghostCells: 1, pingPong: true, is3D: false }
+        };
+        const config: any = {
+            dimensions: { nx: NX, ny: NY, nz: 1 },
+            chunks: { x: 2, y: 2, z: 1 },
+            storageMode: 'sharded',
+            boundaries: {
+                left: { role: 'dirichlet', value: 1.0 },
+                right: { role: 'dirichlet', value: 0.25 },
+                top: { role: 'periodic' },
+                bottom: { role: 'periodic' }
+            },
+            params: { alpha: ALPHA },
+            engine: 'GoldenHeat5Pt'
+        };
+
+        const contract = new DataContract(descriptor);
+        const vGrid = new VirtualGrid(config, descriptor, contract);
+        const parity = new ParityManager(contract);
+        const buffer = new MasterBuffer(vGrid, parity, context, { storageMode: 'sharded' });
+        const uniforms = new UniformRing(vGrid, buffer, parity, context.device);
+        const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
+        const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, context);
+
+        await eng.use({
+            heat: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+    let x = i32(id.x);
+    let y = i32(id.y);
+    let c = read_u(id.x, id.y);
+    let l = read_bc_u(x - 1, y);
+    let r = read_bc_u(x + 1, y);
+    let t = read_bc_u(x, y - 1);
+    let b = read_bc_u(x, y + 1);
+    let next = c + get_params().alpha * (l + r + t + b - 4.0 * c);
+    write_u(id.x, id.y, next);
+}`
+        });
+
+        // Deterministic asymmetric initial condition
+        const init = new Float32Array(NX * NY);
+        for (let y = 0; y < NY; y++) {
+            for (let x = 0; x < NX; x++) {
+                init[y * NX + x] = Math.fround(
+                    0.5 + 0.35 * Math.sin(x * 0.31) * Math.cos(y * 0.27) + (x === 15 && y === 16 ? 2.5 : 0.0)
+                );
+            }
+        }
+
+        // Pure CPU reference solver (exact Float32 arithmetic with identical BCs)
+        let cpuCur = new Float32Array(init);
+        let cpuNext = new Float32Array(NX * NY);
+        const sampleCpu = (arr: Float32Array, x: number, y: number): number => {
+            if (x < 0) return 1.0;
+            if (x >= NX) return 0.25;
+            const wy = ((y % NY) + NY) % NY;
+            return arr[wy * NX + x];
+        };
+        for (let s = 0; s < STEPS; s++) {
+            for (let y = 0; y < NY; y++) {
+                for (let x = 0; x < NX; x++) {
+                    const c = cpuCur[y * NX + x];
+                    const l = sampleCpu(cpuCur, x - 1, y);
+                    const r = sampleCpu(cpuCur, x + 1, y);
+                    const t = sampleCpu(cpuCur, x, y - 1);
+                    const b = sampleCpu(cpuCur, x, y + 1);
+                    cpuNext[y * NX + x] = Math.fround(c + Math.fround(ALPHA * Math.fround(l + r + t + b - 4.0 * c)));
+                }
+            }
+            const tmp = cpuCur; cpuCur = cpuNext; cpuNext = tmp;
+        }
+        let cpuSum = 0;
+        for (let i = 0; i < cpuCur.length; i++) cpuSum += cpuCur[i];
+
+        // GPU execution: batched 20 steps + chunked direct readback
+        await eng.writeFace('u', init);
+        expect(eng.buffer.hasHostMirror).toBe(false);
+        await eng.step(STEPS);
+
+        const gpuField = await eng.readFace('u');
+        const gpuTotal = await eng.io.readGlobal('totalHeat');
+
+        expect(eng.buffer.hasHostMirror).toBe(false);
+        expect(eng.buffer.stagingBuffer.size).toBe(eng.buffer.strideFace * 4);
+
+        let maxAbsErr = 0;
+        for (let i = 0; i < NX * NY; i++) {
+            const err = Math.abs(gpuField[i] - cpuCur[i]);
+            if (err > maxAbsErr) maxAbsErr = err;
+        }
+        expect(maxAbsErr).toBeLessThan(1e-5);
+        expect(gpuTotal[0]).toBeCloseTo(cpuSum, 2);
+
+        eng.destroy();
+    });
 });

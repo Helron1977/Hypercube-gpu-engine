@@ -1,42 +1,41 @@
-# Hypercube GPU Core (v7.2)
+# Hypercube GPU Core (v8.0)
 
-Deterministic WebGPU compute framework for field-based numerical methods.
+Deterministic WebGPU compute framework for structured-grid numerical simulations in the browser and native Node/Dawn.
 
 ## Architecture
-- **Manifest-Driven**: Simulation defined via JSON descriptor (dimensions, chunks, topology, contracts).
-- **4-Pipe Standard**: Rigid binding protocol (Main, Sync, Topology, Control).
-- **MasterBuffer**: Segmented VRAM (Standard f32 / Atomic i32 / Global f32) with footprint optimization.
-- **GpuDispatcher**: Automated WGSL header generation and CAS-loop atomic emulation.
-- **WGSL Validation**: Systematic syntax and binding audit before pipeline creation.
-- **Kernel Extensibility**: Support for custom kernel injection or registry-based usage.
-- **LogicalPartitionMapper**: Host-side spatial indexing for multi-chunk buffers.
+- **Directive & Manifest Driven**: Declare grids, chunks, ghost cells, faces (`f32`, `f16x2`, `f16x4`, `u32`, `i32`, `vec2/3/4`, `atomic_*`), globals, boundary conditions, and compute workflows directly in WGSL headers or JSON descriptors.
+- **VRAM-First Hybrid Storage (`packed` / `sharded`)**: Zero full-grid CPU host mirror on pure GPU execution or direct per-face I/O (`writeFace` / `readFace` stream chunk-by-chunk with a 1-chunk staging buffer). Automatic sharding per chunk when exceeding single-buffer GPU limits.
+- **Unified `ComputeGraph` & Multi-Parity `UniformRing`**: Pre-compiled parity plans (`tick % period`) replay batched steps in a single `GPUCommandEncoder`, including 2-pass deterministic GPU-only reductions (`@workgroup_size(256)` SRAM tree) directly into `gpuGlobalBuffer`.
+- **Single-Source Boundary Rules**: `resolveBoundarySide` / `resolveBoundaryRule` shared between axial `X -> Y -> Z` GPU halo exchange (`ghosts > 0`) and zero-ghost inline `read_bc_*` accessors (`ghosts === 0`), with per-face overrides.
+- **Exact WGSL Line Remapping**: Compiler header injection preserves user WGSL line/column diagnostics.
+
+## Boundary Roles
+
+| Role | Mathematical Rule | Intended Use |
+| :--- | :--- | :--- |
+| `wall` | Antisymmetric mirror: `ghost = -inner + 2 * value` (default `factor = -1`) | No-slip velocity components. **Do not use for zero-flux scalars (density/pressure)** — use `neumann 0` or `symmetry` instead. |
+| `neumann` | Normal gradient: `ghost = edge + dist * value` (`value = 0` → zero-flux copy) | Scalar fields (density, pressure, concentration) with insulated/zero-flux borders. |
+| `symmetry` | Symmetric mirror: `ghost = +inner` (`factor = +1`) | Reflective symmetry planes for scalar or tangential components. |
+| `dirichlet` / `inflow` / `moving_wall` | Fixed value: `ghost = value` | Prescribed boundary values. |
+| `periodic` | Toroidal wrap across opposite domain boundaries | Periodic domains (global or per-face). |
+| `outflow` / `clamped` | Edge copy: `ghost = edge` | Open outflow / clamped borders. |
+| `absorbing` | Damped edge: `ghost = factor * edge + value` (default `factor = 0`) | Absorbing / sponge borders. |
 
 ## Core API
 
 ```typescript
-import { GpuCoreFactory, HypercubeGPUContext } from 'hypercube-gpu-core';
+import { GpuCoreFactory } from 'hypercube-gpu-core';
 
-const context = new HypercubeGPUContext();
-await context.initialize();
-
-const factory = new GpuCoreFactory();
-const engine = await factory.build(config, descriptor, context);
-
-await engine.use({ "PhysicRule": shaderSource });
-await engine.step(1);
-const data = await engine.io.readFace("field_name");
+const engine = await GpuCoreFactory.build('Heat2D', wgslSource);
+await engine.writeFace('u', initialData);
+await engine.step(64);
+const field = await engine.readFace('u');
+const total = await engine.sumField('u');
+engine.destroy();
 ```
 
 ## Tooling
-- `npm run test`: Vitest unit suite (174 tests).
-- `npm run build:mcp`: esbuild production bundling for MCP server.
-- `npm run start:mcp`: node dist/mcp_bundle.min.js.
-
-## Structure
-- `src/core`: Engine orchestration and dispatch logic.
-- `src/gpu`: WebGPU context abstraction and resource management.
-- `src/memory`: MasterBuffer allocation and pointer mapping.
-- `src/compiler`: WGSL generation and pipeline orchestration.
-
-## Documentation
-- [Interactive Technical Specification](./docs/index.html)
+- `npm run build`: Vite library bundle + TypeScript declarations (`tsc`).
+- `npm run test`: Headless Vitest unit test suite.
+- `npm run test:gpu`: Native Dawn WebGPU E2E certification suite (requires real GPU).
+- `npm run build:mcp`: esbuild production bundle for the MCP server (`dist/mcp_bundle.min.js`).
