@@ -3,18 +3,25 @@ import { MasterBuffer } from '../memory/MasterBuffer';
 import { ShapeSubsystem } from './ShapeSubsystem';
 
 const SEED_WGSL = `
-struct Uniforms { nx: u32, ny: u32, ghosts: u32, strideRow: u32, faceOffset: u32, x: f32, y: f32, r: f32, val: f32 };
+struct Uniforms {
+    nx: u32, ny: u32, nz: u32, ghosts: u32,
+    strideRow: u32, sliceSize: u32, faceOffset: u32, is3D: u32,
+    x: f32, y: f32, z: f32, r: f32,
+    val: f32, _p0: f32, _p1: f32, _p2: f32
+};
 @group(0) @binding(0) var<storage, read_write> data: array<f32>;
 @group(0) @binding(1) var<uniform> u: Uniforms;
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= u.nx || id.y >= u.ny) { return; }
+    if (id.x >= u.nx || id.y >= u.ny || id.z >= u.nz) { return; }
 
     let dx = f32(id.x) - u.x;
     let dy = f32(id.y) - u.y;
-    if (dx*dx + dy*dy <= u.r * u.r) {
-        let idx = u.faceOffset + (id.y + u.ghosts) * u.strideRow + (id.x + u.ghosts);
+    let dz = select(0.0, f32(id.z) - u.z, u.is3D == 1u);
+    if (dx*dx + dy*dy + dz*dz <= u.r * u.r) {
+        let zOff = select(0u, (id.z + u.ghosts) * u.sliceSize, u.is3D == 1u);
+        let idx = u.faceOffset + zOff + (id.y + u.ghosts) * u.strideRow + (id.x + u.ghosts);
         data[idx] += u.val;
     }
 }
@@ -27,7 +34,10 @@ struct GpuShape {
     points: array<vec2f, 8>,
     _pad0: vec2f, _pad1: vec2f, _pad2: vec2f
 };
-struct Uniforms { nx: u32, ny: u32, ghosts: u32, strideRow: u32, faceOffset: u32, numShapes: u32 };
+struct Uniforms {
+    nx: u32, ny: u32, ghosts: u32, strideRow: u32,
+    faceOffset: u32, numShapes: u32, originX: u32, originY: u32
+};
 
 @group(0) @binding(0) var<storage, read_write> grid: array<f32>;
 @group(0) @binding(1) var<storage, read> shapes: array<GpuShape>;
@@ -50,7 +60,7 @@ fn is_inside_polygon(p: vec2f, s: GpuShape) -> bool {
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= u.nx || id.y >= u.ny) { return; }
-    let p = vec2f(f32(id.x), f32(id.y));
+    let p = vec2f(f32(id.x + u.originX), f32(id.y + u.originY));
     let idx = u.faceOffset + (id.y + u.ghosts) * u.strideRow + (id.x + u.ghosts);
 
     var total_injection = 0.0;
@@ -80,8 +90,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
 /**
  * GpuSeeder
- * Handles GPU-native additive field seeding and VRAM shape bank rasterization.
- * Caches per-chunk bind groups to avoid per-call resource allocations.
+ * Handles GPU-native additive field seeding (2D & 3D, multi-chunk) and
+ * multi-chunk VRAM shape bank rasterization.
  */
 export class GpuSeeder {
     private seedPipeline: GPUComputePipeline | null = null;
@@ -91,7 +101,7 @@ export class GpuSeeder {
 
     private shapeRasterPipeline: GPUComputePipeline | null = null;
     private shapeUniformBuffer: GPUBuffer | null = null;
-    private shapeBindGroup: GPUBindGroup | null = null;
+    private shapeBindGroups: Map<number, GPUBindGroup> = new Map();
     private shapeCachedBuffer: GPUBuffer | null = null;
 
     constructor(
@@ -101,7 +111,7 @@ export class GpuSeeder {
         private readonly shapes: ShapeSubsystem
     ) {}
 
-    public async seed(faceName: string, x: number, y: number, radius: number, value: number): Promise<void> {
+    public async seed(faceName: string, x: number, y: number, radius: number, value: number, z: number = 0): Promise<void> {
         const faces = this.vGrid.dataContract.getFaceMappings();
         const faceIdx = faces.findIndex(f => f.name === faceName);
         if (faceIdx === -1) return;
@@ -130,14 +140,17 @@ export class GpuSeeder {
         const mapping = faces[faceIdx];
         const numSlots = mapping.numSlots || (mapping.isPingPong ? 2 : 1);
         const ghosts = this.vGrid.dataContract.requirements.ghosts || 0;
+        const is3D = this.vGrid.dimensions.nz > 1 ? 1 : 0;
         const chunkSizeBytes = this.buffer.layout.strideChunkStandard * 4;
 
         for (let chunkIdx = 0; chunkIdx < this.vGrid.chunks.length; chunkIdx++) {
             const vChunk = this.vGrid.chunks[chunkIdx];
             const origin = this.vGrid.getChunkOrigin(vChunk);
             const { nx, ny } = vChunk.localDimensions;
+            const nz = vChunk.localDimensions.nz || 1;
             const localX = x - origin.x;
             const localY = y - origin.y;
+            const localZ = z - origin.z;
             const chunkOffsetAbsolute = this.buffer.getFaceOffset(chunkIdx, 0, 0);
             const chunkOffsetBytes = chunkOffsetAbsolute * 4;
 
@@ -157,26 +170,29 @@ export class GpuSeeder {
                 const faceOffsetAbsolute = this.buffer.getFaceOffset(chunkIdx, faceIdx, s);
                 const relativeFaceOffset = faceOffsetAbsolute - chunkOffsetAbsolute;
 
-                const header = new Uint32Array(5);
-                header[0] = nx;
-                header[1] = ny;
-                header[2] = ghosts;
-                header[3] = this.buffer.layout.strideRow;
-                header[4] = relativeFaceOffset;
-                this.device.queue.writeBuffer(this.seedUniformBuffer!, 0, header);
-
-                const params = new Float32Array(4);
-                params[0] = localX;
-                params[1] = localY;
-                params[2] = radius;
-                params[3] = value;
-                this.device.queue.writeBuffer(this.seedUniformBuffer!, 20, params);
+                const raw = new ArrayBuffer(64);
+                const u32 = new Uint32Array(raw);
+                const f32 = new Float32Array(raw);
+                u32[0] = nx;
+                u32[1] = ny;
+                u32[2] = nz;
+                u32[3] = ghosts;
+                u32[4] = this.buffer.layout.strideRow;
+                u32[5] = this.buffer.layout.sliceSize;
+                u32[6] = relativeFaceOffset;
+                u32[7] = is3D;
+                f32[8] = localX;
+                f32[9] = localY;
+                f32[10] = localZ;
+                f32[11] = radius;
+                f32[12] = value;
+                this.device.queue.writeBuffer(this.seedUniformBuffer!, 0, u32);
 
                 const commandEncoder = this.device.createCommandEncoder({ label: 'seed_encoder' });
                 const pass = commandEncoder.beginComputePass();
                 pass.setPipeline(this.seedPipeline);
                 pass.setBindGroup(0, bindGroup);
-                pass.dispatchWorkgroups(Math.ceil(nx / 8), Math.ceil(ny / 8));
+                pass.dispatchWorkgroups(Math.ceil(nx / 8), Math.ceil(ny / 8), nz);
                 pass.end();
                 this.device.queue.submit([commandEncoder.finish()]);
             }
@@ -204,40 +220,54 @@ export class GpuSeeder {
             });
         }
 
-        this.shapes.update();
-
-        const dims = this.vGrid.config.dimensions;
-        const numSlots = faces[faceIdx].numSlots || (faces[faceIdx].isPingPong ? 2 : 1);
-        const chunkOffset = this.buffer.getFaceOffset(0, 0, 0);
-
-        if (!this.shapeBindGroup || this.shapeCachedBuffer !== this.buffer.gpuBuffer) {
-            this.shapeBindGroup = this.device.createBindGroup({
-                layout: this.shapeRasterPipeline.getBindGroupLayout(0),
-                entries: [
-                    { binding: 0, resource: { buffer: this.buffer.gpuBuffer, offset: chunkOffset * 4, size: this.buffer.layout.strideChunkStandard * 4 } },
-                    { binding: 1, resource: { buffer: this.shapes.gpuBuffer, offset: 0, size: 1024 * 128 } },
-                    { binding: 2, resource: { buffer: this.shapeUniformBuffer!, offset: 0, size: 64 } }
-                ]
-            });
+        if (this.shapeCachedBuffer !== this.buffer.gpuBuffer) {
+            this.shapeBindGroups.clear();
             this.shapeCachedBuffer = this.buffer.gpuBuffer;
         }
 
-        for (let s = 0; s < numSlots; s++) {
-            const faceOffset = this.buffer.getFaceOffset(0, faceIdx, s);
-            const relativeOffset = faceOffset - chunkOffset;
+        this.shapes.update();
 
-            this.device.queue.writeBuffer(this.shapeUniformBuffer!, 0, new Uint32Array([
-                dims.nx, dims.ny, this.vGrid.dataContract.requirements.ghosts || 0,
-                this.buffer.layout.strideRow, relativeOffset, this.shapes.count
-            ]));
+        const numSlots = faces[faceIdx].numSlots || (faces[faceIdx].isPingPong ? 2 : 1);
+        const ghosts = this.vGrid.dataContract.requirements.ghosts || 0;
+        const chunkSizeBytes = this.buffer.layout.strideChunkStandard * 4;
 
-            const encoder = this.device.createCommandEncoder({ label: 'shape_raster_encoder' });
-            const pass = encoder.beginComputePass();
-            pass.setPipeline(this.shapeRasterPipeline);
-            pass.setBindGroup(0, this.shapeBindGroup);
-            pass.dispatchWorkgroups(Math.ceil(dims.nx / 8), Math.ceil(dims.ny / 8));
-            pass.end();
-            this.device.queue.submit([encoder.finish()]);
+        for (let chunkIdx = 0; chunkIdx < this.vGrid.chunks.length; chunkIdx++) {
+            const vChunk = this.vGrid.chunks[chunkIdx];
+            const origin = this.vGrid.getChunkOrigin(vChunk);
+            const { nx, ny } = vChunk.localDimensions;
+            const chunkOffset = this.buffer.getFaceOffset(chunkIdx, 0, 0);
+
+            let bindGroup = this.shapeBindGroups.get(chunkIdx);
+            if (!bindGroup) {
+                bindGroup = this.device.createBindGroup({
+                    layout: this.shapeRasterPipeline.getBindGroupLayout(0),
+                    entries: [
+                        { binding: 0, resource: { buffer: this.buffer.gpuBuffer, offset: chunkOffset * 4, size: chunkSizeBytes } },
+                        { binding: 1, resource: { buffer: this.shapes.gpuBuffer, offset: 0, size: 1024 * 128 } },
+                        { binding: 2, resource: { buffer: this.shapeUniformBuffer!, offset: 0, size: 64 } }
+                    ]
+                });
+                this.shapeBindGroups.set(chunkIdx, bindGroup);
+            }
+
+            for (let s = 0; s < numSlots; s++) {
+                const faceOffset = this.buffer.getFaceOffset(chunkIdx, faceIdx, s);
+                const relativeOffset = faceOffset - chunkOffset;
+
+                this.device.queue.writeBuffer(this.shapeUniformBuffer!, 0, new Uint32Array([
+                    nx, ny, ghosts,
+                    this.buffer.layout.strideRow, relativeOffset, this.shapes.count,
+                    origin.x, origin.y
+                ]));
+
+                const encoder = this.device.createCommandEncoder({ label: 'shape_raster_encoder' });
+                const pass = encoder.beginComputePass();
+                pass.setPipeline(this.shapeRasterPipeline);
+                pass.setBindGroup(0, bindGroup);
+                pass.dispatchWorkgroups(Math.ceil(nx / 8), Math.ceil(ny / 8));
+                pass.end();
+                this.device.queue.submit([encoder.finish()]);
+            }
         }
     }
 
@@ -251,7 +281,7 @@ export class GpuSeeder {
         this.shapeUniformBuffer?.destroy();
         this.shapeUniformBuffer = null;
         this.shapeRasterPipeline = null;
-        this.shapeBindGroup = null;
+        this.shapeBindGroups.clear();
         this.shapeCachedBuffer = null;
     }
 }

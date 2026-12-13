@@ -307,6 +307,7 @@ export class GpuIoSubsystem {
      */
     public syncToDevice(): void {
         this.buffer.syncToDevice();
+        this.dispatcher.ghostsDirty = true;
     }
 
     /**

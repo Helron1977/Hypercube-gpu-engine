@@ -300,4 +300,98 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
         expect(outVy[2 * 8 + 4]).toBe(-7.0);
         engVec2.destroy();
     });
+
+    it('should execute automatic GPU boundary conditions (1-chunk periodic, dirichlet, outflow, wall bounce, symmetry, absorbing) on real GPU hardware', async () => {
+        // 1. 1-chunk periodic self-wrapping in engine.step() without manual syncAll!
+        const periodic1D = `
+            // @grid 8x4
+            // @chunks 1x1
+            // @ghosts 1
+            // @boundary all periodic
+            // @face u scalar pingpong sync
+            // @rule advect fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let gx = u32(i32(id.x) + i32(uniforms.ghosts) - 1);
+                let gy = id.y + uniforms.ghosts;
+                let leftVal = main_pipe[uniforms.faces[0u] * uniforms.strideFace + gy * uniforms.strideRow + gx];
+                write_u(id.x, id.y, leftVal);
+            }
+        `;
+        const pEng = await GpuCoreFactory.build('Periodic1ChunkE2E', periodic1D, {}, false, context);
+        const pInit = new Float32Array(8 * 4).fill(0);
+        pInit[1 * 8 + 7] = 55.0; // Rightmost cell wraps to x=0 in 1 step, x=1 in 2 steps!
+        await pEng.io.writeFace('u', pInit, undefined, true);
+        await pEng.step(2);
+        const pOut = await pEng.io.readFace('u');
+        expect(pOut[1 * 8 + 1]).toBe(55.0);
+        pEng.destroy();
+
+        // 2. Mixed physical BCs on a single grid:
+        //    left = dirichlet 10.0, right = outflow (zero-gradient), top = wall (-inner), bottom = absorbing (0.5 * inner)
+        //    Kernel simply copies the ghost neighbor on each border into the border cell so we can read back the exact ghost values!
+        const mixedBc = `
+            // @grid 6x6
+            // @ghosts 1
+            // @boundary left dirichlet 10.0
+            // @boundary right outflow
+            // @boundary top wall
+            // @boundary bottom absorbing 0.5
+            // @face u scalar pingpong sync
+            // @rule probe fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let g = uniforms.ghosts;
+                let base = uniforms.faces[0u] * uniforms.strideFace;
+                let sr = uniforms.strideRow;
+                let px = id.x + g;
+                let py = id.y + g;
+                var outVal = read_u(id.x, id.y);
+                if (id.x == 0u && id.y == 2u) {
+                    outVal = main_pipe[base + py * sr + (px - 1u)]; // read left ghost
+                } else if (id.x == uniforms.nx - 1u && id.y == 2u) {
+                    outVal = main_pipe[base + py * sr + (px + 1u)]; // read right ghost
+                } else if (id.y == 0u && id.x == 2u) {
+                    outVal = main_pipe[base + (py - 1u) * sr + px]; // read top ghost
+                } else if (id.y == uniforms.ny - 1u && id.x == 2u) {
+                    outVal = main_pipe[base + (py + 1u) * sr + px]; // read bottom ghost
+                }
+                write_u(id.x, id.y, outVal);
+            }
+        `;
+        const bcEng = await GpuCoreFactory.build('MixedBcGpuE2E', mixedBc, {}, false, context);
+        const bcInit = new Float32Array(6 * 6).fill(0);
+        bcInit[2 * 6 + 5] = 7.0;  // right edge -> outflow ghost must equal 7.0
+        bcInit[0 * 6 + 2] = 4.0;  // top edge -> wall ghost must equal -4.0
+        bcInit[5 * 6 + 2] = 8.0;  // bottom edge -> absorbing(0.5) ghost must equal 4.0
+        await bcEng.io.writeFace('u', bcInit, undefined, true);
+        await bcEng.step(1);
+
+        const bcOut = await bcEng.io.readFace('u');
+        expect(bcOut[2 * 6 + 0]).toBe(10.0);  // left dirichlet 10.0
+        expect(bcOut[2 * 6 + 5]).toBe(7.0);   // right outflow (zero-gradient)
+        expect(bcOut[0 * 6 + 2]).toBe(-4.0);  // top wall (bounce-back -inner)
+        expect(bcOut[5 * 6 + 2]).toBe(4.0);   // bottom absorbing (0.5 * 8.0)
+        bcEng.destroy();
+
+        // 3. Multi-chunk rasterizeShapes (circle in chunk 1 of 2x1 grid) + 3D seed
+        const shapeWgsl = `
+            // @grid 16x8
+            // @chunks 2x1
+            // @ghosts 1
+            // @face u scalar pingpong sync
+            // @rule noop fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
+        `;
+        const sEng = await GpuCoreFactory.build('MultiChunkShapesGpuE2E', shapeWgsl, {}, false, context);
+        sEng.shapes.add({ type: 'circle', position: { x: 12, y: 4 }, dimensions: { w: 1.5, h: 1.5 }, propertyValue: 9.0 });
+        await sEng.dispatcher.rasterizeShapes('u');
+        const sOut = await sEng.io.readFace('u');
+        expect(sOut[4 * 16 + 12]).toBe(9.0);
+        expect(sOut[4 * 16 + 2]).toBe(0.0);
+        sEng.destroy();
+    });
 });

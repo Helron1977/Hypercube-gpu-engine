@@ -20,9 +20,22 @@ export class WgslConstantsBlock implements WgslBlock {
     readonly code: string;
 
     constructor(x: number = 8, y: number = 8, z: number = 1) {
-        this.code = `const HYPERCUBE_WG_X: u32 = ${x}u;\n` +
+        this.code =
+            `const HYPERCUBE_WG_X: u32 = ${x}u;\n` +
             `const HYPERCUBE_WG_Y: u32 = ${y}u;\n` +
-            `const HYPERCUBE_WG_Z: u32 = ${z}u;`;
+            `const HYPERCUBE_WG_Z: u32 = ${z}u;\n` +
+            `const BOUNDARY_JOINT: u32 = 0u;\n` +
+            `const BOUNDARY_CONTINUITY: u32 = 1u;\n` +
+            `const BOUNDARY_PERIODIC: u32 = 1u;\n` +
+            `const BOUNDARY_WALL: u32 = 2u;\n` +
+            `const BOUNDARY_INFLOW: u32 = 3u;\n` +
+            `const BOUNDARY_OUTFLOW: u32 = 4u;\n` +
+            `const BOUNDARY_SYMMETRY: u32 = 5u;\n` +
+            `const BOUNDARY_ABSORBING: u32 = 6u;\n` +
+            `const BOUNDARY_CLAMPED: u32 = 7u;\n` +
+            `const BOUNDARY_DIRICHLET: u32 = 8u;\n` +
+            `const BOUNDARY_NEUMANN: u32 = 9u;\n` +
+            `const BOUNDARY_MOVING_WALL: u32 = 10u;`;
     }
 }
 

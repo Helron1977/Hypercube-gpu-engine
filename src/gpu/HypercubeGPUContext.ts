@@ -119,15 +119,47 @@ export class HypercubeGPUContext implements IGpuContext {
         if (!adapter) throw new Error("[HypercubeGPUContext] Failed to get GPUAdapter.");
         this._adapter = adapter;
 
+        const requiredLimits = this.buildOptimalLimits(adapter);
         this._device = await adapter.requestDevice({
             label: 'gpu_context_device',
-            requiredLimits: { 
-                maxStorageBufferBindingSize: 1_073_741_824, 
-                maxBufferSize: 1_073_741_824 
-            }
+            requiredLimits
         });
         
         this._isMock = (adapter as any).isMock === true;
+    }
+
+    /**
+     * Safely requests the adapter's real hardware ceilings (clamped to 2 GB max buffer)
+     * instead of hardcoding 128 MB (too small) or 1 GB (crashes on iGPUs).
+     */
+    public buildOptimalLimits(adapter: GPUAdapter): Record<string, number> {
+        const a = (adapter as any)?.limits;
+        if (!a) return {};
+        const MAX_SAFE_BUFFER = 2_147_483_648; // 2 GB
+        const limits: Record<string, number> = {};
+
+        if (typeof a.maxStorageBufferBindingSize === 'number') {
+            limits.maxStorageBufferBindingSize = Math.min(a.maxStorageBufferBindingSize, MAX_SAFE_BUFFER);
+        }
+        if (typeof a.maxBufferSize === 'number') {
+            limits.maxBufferSize = Math.min(a.maxBufferSize, MAX_SAFE_BUFFER);
+        }
+        if (typeof a.maxComputeWorkgroupStorageSize === 'number') {
+            limits.maxComputeWorkgroupStorageSize = a.maxComputeWorkgroupStorageSize;
+        }
+        if (typeof a.maxComputeInvocationsPerWorkgroup === 'number') {
+            limits.maxComputeInvocationsPerWorkgroup = a.maxComputeInvocationsPerWorkgroup;
+        }
+        if (typeof a.maxComputeWorkgroupSizeX === 'number') {
+            limits.maxComputeWorkgroupSizeX = a.maxComputeWorkgroupSizeX;
+        }
+        if (typeof a.maxComputeWorkgroupSizeY === 'number') {
+            limits.maxComputeWorkgroupSizeY = a.maxComputeWorkgroupSizeY;
+        }
+        if (typeof a.maxComputeWorkgroupSizeZ === 'number') {
+            limits.maxComputeWorkgroupSizeZ = a.maxComputeWorkgroupSizeZ;
+        }
+        return limits;
     }
 
     private async initNativeNode() {
@@ -160,18 +192,10 @@ export class HypercubeGPUContext implements IGpuContext {
         if (!adapter) throw new Error("No hardware GPU adapter found.");
         this._adapter = adapter;
 
-        // Use more conservative limits for the native bridge to prevent crashes
-        const limits = adapter.limits || {};
-        // Spec defaults: maxStorageBufferBindingSize: 128MB, maxBufferSize: 256MB
-        const maxStorage = Math.min(limits.maxStorageBufferBindingSize || 134217728, 134217728);
-        const maxBuffer = Math.min(limits.maxBufferSize || 268435456, 268435456);
-
+        const requiredLimits = this.buildOptimalLimits(adapter);
         this._device = await adapter.requestDevice({
             label: 'native_node_device',
-            requiredLimits: { 
-                maxStorageBufferBindingSize: maxStorage, 
-                maxBufferSize: maxBuffer 
-            }
+            requiredLimits
         });
 
         

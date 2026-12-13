@@ -330,11 +330,11 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
             const sync = new GpuBoundarySynchronizer(context);
             sync.syncAll(vGrid, buffer, parity, 'write');
 
-            // 2 chunks with 1 shared wall joint each (right on c0, left on c1) * 3 components = 6 tasks
+            // 2 chunks: 2 shared joints + 6 outer wall boundaries = 8 faces * 3 components = 24 tasks
             const batchCall = writeSpy.mock.calls.find(c => c[2] instanceof Uint32Array);
             expect(batchCall).toBeDefined();
             const taskData = batchCall![2] as Uint32Array;
-            expect(taskData.length / 8).toBe(6);
+            expect(taskData.length / 8).toBe(24);
 
             // Offsets must use vel's 3 components (0, 1, 2) * strideFace, NOT atomic pipe
             const strideFace = buffer.layout.strideFace;
@@ -372,10 +372,10 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
             // 2 chunks * 2 slots = 4 dispatches
             expect(submitSpy).toHaveBeenCalledTimes(4);
 
-            // Verify ghosts = 2 in seed uniform header (index 2)
-            const headerCalls = writeSpy.mock.calls.filter(c => c[2] instanceof Uint32Array && (c[2] as Uint32Array).length === 5);
+            // Verify ghosts = 2 in 64-byte 3D-capable seed uniform header (index 3)
+            const headerCalls = writeSpy.mock.calls.filter(c => c[2] instanceof Uint32Array && (c[2] as Uint32Array).length === 16);
             expect(headerCalls.length).toBe(4);
-            expect((headerCalls[0][2] as Uint32Array)[2]).toBe(2);
+            expect((headerCalls[0][2] as Uint32Array)[3]).toBe(2);
 
             engine.destroy();
         });

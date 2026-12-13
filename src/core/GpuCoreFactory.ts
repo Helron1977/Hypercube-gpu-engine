@@ -43,10 +43,15 @@ export class GpuCoreFactory {
             ny: configOverrides.dimensions?.ny || autoGrid.y,
             nz: configOverrides.dimensions?.nz || autoGrid.z
         };
+        const hasDirectiveBoundaries = report.directives.boundaries && Object.keys(report.directives.boundaries).length > 0;
+        const boundaries = configOverrides.boundaries
+            ? { ...(hasDirectiveBoundaries ? report.directives.boundaries : {}), ...configOverrides.boundaries }
+            : (hasDirectiveBoundaries ? report.directives.boundaries : { all: { role: 'wall' } });
+
         const config: HypercubeConfig<any> = {
             dimensions,
             chunks: configOverrides.chunks || report.directives.chunks || { x: 1, y: 1, z: 1 },
-            boundaries: configOverrides.boundaries || report.directives.boundaries || { all: { role: 'wall' } },
+            boundaries,
             params: {},
             engine: ruleName
         };

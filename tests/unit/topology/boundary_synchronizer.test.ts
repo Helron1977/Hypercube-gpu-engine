@@ -30,11 +30,11 @@ describe('Topology: GpuBoundarySynchronizer (Canonical Halo Exchange)', () => {
         engine.destroy();
     });
 
-    it('should bypass dispatch for single-chunk grids or zero-ghost grids', async () => {
+    it('should bypass dispatch for zero-ghost grids', async () => {
         const source = `
             // @grid 16x16
             // @chunks 1x1
-            // @ghosts 1
+            // @ghosts 0
             // @face u scalar pingpong sync
             // @rule main fn main
             @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)

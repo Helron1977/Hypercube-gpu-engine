@@ -37,6 +37,7 @@ export class GpuDispatcher {
     private pipelineRegistry: Map<string, PipelineMetadata> = new Map();
     private workgroupSize: WorkgroupSize = { x: 8, y: 8, z: 1 };
     private needsGlobalClear: boolean = false;
+    public ghostsDirty: boolean = true;
 
     constructor(
         private vGrid: IVirtualGrid,
@@ -85,11 +86,16 @@ export class GpuDispatcher {
 
         const rules = await this.prepareEnvironment(t, kernels, overrides, !!encoder);
 
+        const hasGhosts = (this.dataContract.requirements.ghosts || 0) > 0;
+        if (!encoder && hasGhosts && this.ghostsDirty) {
+            this.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'read', commandEncoder);
+            this.ghostsDirty = false;
+        }
+
         this.handleGlobalBufferClear(commandEncoder);
         await this.executeComputeChain(commandEncoder, rules, ruleIndex, paritySlot);
 
-        const hasGhosts = (this.dataContract.requirements.ghosts || 0) > 0;
-        if (!encoder && this.vGrid.chunks.length > 1 && hasGhosts) {
+        if (!encoder && hasGhosts) {
             this.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write', commandEncoder);
         }
 
@@ -302,20 +308,22 @@ export class GpuDispatcher {
         this.renderer.setColorLut(rgba256);
     }
 
-    public async rasterize(faceName: string, encoder?: GPUCommandEncoder): Promise<void> {
-        return this.renderer.rasterize(faceName, encoder);
+    public async rasterize(faceName: string, encoder?: GPUCommandEncoder, options?: { sliceZ?: number; component?: number }): Promise<void> {
+        return this.renderer.rasterize(faceName, encoder, options);
     }
 
     public async render(canvas: HTMLCanvasElement, encoder?: GPUCommandEncoder): Promise<void> {
         return this.renderer.render(canvas, encoder);
     }
 
-    public async seed(faceName: string, x: number, y: number, radius: number, value: number): Promise<void> {
-        return this.seeder.seed(faceName, x, y, radius, value);
+    public async seed(faceName: string, x: number, y: number, radius: number, value: number, z: number = 0): Promise<void> {
+        await this.seeder.seed(faceName, x, y, radius, value, z);
+        this.ghostsDirty = true;
     }
 
     public async rasterizeShapes(faceName: string): Promise<void> {
-        return this.seeder.rasterizeShapes(faceName);
+        await this.seeder.rasterizeShapes(faceName);
+        this.ghostsDirty = true;
     }
 
     public destroy(): void {

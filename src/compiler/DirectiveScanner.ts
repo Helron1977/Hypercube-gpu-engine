@@ -87,6 +87,9 @@ export class DirectiveScanner {
                 case 'tile':
                     this.parseTileDirective(parts, report);
                     break;
+                case 'boundary':
+                    this.parseBoundaryDirective(content, report);
+                    break;
                 case 'ghosts': {
                     const parsed = parseInt(parts[1], 10);
                     if (!Number.isNaN(parsed)) report.directives.ghosts = parsed;
@@ -291,6 +294,50 @@ export class DirectiveScanner {
         const parsedHalo = parts[2] ? parseInt(parts[2], 10) : 1;
         const halo = Number.isNaN(parsedHalo) || parsedHalo < 1 ? 1 : parsedHalo;
         report.directives.tiles.push({ face, halo });
+    }
+
+    private parseBoundaryDirective(content: string, report: ShaderReport): void {
+        // Syntax: // @boundary <all|left|right|top|bottom|front|back> <role> [val1, val2 | factor=x | value=y]
+        const validSides = new Set(['all', 'left', 'right', 'top', 'bottom', 'front', 'back']);
+        const validRoles = new Set([
+            'joint', 'wall', 'periodic', 'absorbing', 'clamped',
+            'dirichlet', 'neumann', 'symmetry', 'inflow', 'outflow', 'moving_wall'
+        ]);
+        const match = content.match(/^boundary\s+(\w+)\s+(\w+)(.*)$/i);
+        if (!match) return;
+
+        const side = match[1].toLowerCase();
+        const role = match[2].toLowerCase();
+        if (!validSides.has(side) || !validRoles.has(role)) return;
+
+        const entry: any = { role };
+        const rest = (match[3] || '').trim();
+        if (rest.length > 0) {
+            const tokens = rest.split(/[\s,]+/).filter(Boolean);
+            const numericValues: number[] = [];
+
+            for (const tok of tokens) {
+                const kv = tok.match(/^(factor|value)=(.+)$/i);
+                if (kv) {
+                    const key = kv[1].toLowerCase();
+                    const parsed = parseFloat(kv[2]);
+                    if (!Number.isNaN(parsed)) entry[key] = parsed;
+                } else {
+                    const parsed = parseFloat(tok);
+                    if (!Number.isNaN(parsed)) numericValues.push(parsed);
+                }
+            }
+
+            if (numericValues.length > 0) {
+                if ((role === 'absorbing' || role === 'wall') && numericValues.length === 1 && entry.factor === undefined) {
+                    entry.factor = numericValues[0];
+                } else {
+                    entry.value = numericValues.length === 1 ? numericValues[0] : numericValues;
+                }
+            }
+        }
+
+        report.directives.boundaries[side] = entry;
     }
 
     private parseParamDirective(content: string, report: ShaderReport): void {

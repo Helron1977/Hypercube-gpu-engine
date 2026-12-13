@@ -121,9 +121,9 @@ export class MapConstructor implements IMapConstructor {
         const isZPeriodic = (dz === -1 && isPeriodic(bounds.front?.role)) || (dz === 1 && isPeriodic(bounds.back?.role));
 
         if ((isOutX && !isXPeriodic) || (isOutY && !isYPeriodic) || (isOutZ && !isZPeriodic)) {
-            if (dx !== 0 && dy === 0 && dz === 0 && isOutX) return { role: (dx === -1 ? bounds.left : bounds.right)?.role || 'wall', face };
-            if (dy !== 0 && dx === 0 && dz === 0 && isOutY) return { role: (dy === -1 ? bounds.top : bounds.bottom)?.role || 'wall', face };
-            if (dz !== 0 && dx === 0 && dy === 0 && isOutZ) return { role: (dz === -1 ? bounds.front : bounds.back)?.role || 'wall', face };
+            if (dx !== 0 && dy === 0 && dz === 0 && isOutX) return { role: (dx === -1 ? bounds.left : bounds.right)?.role || bounds.all?.role || 'wall', face };
+            if (dy !== 0 && dx === 0 && dz === 0 && isOutY) return { role: (dy === -1 ? bounds.top : bounds.bottom)?.role || bounds.all?.role || 'wall', face };
+            if (dz !== 0 && dx === 0 && dy === 0 && isOutZ) return { role: (dz === -1 ? bounds.front : bounds.back)?.role || bounds.all?.role || 'wall', face };
             return undefined;
         }
         return { 

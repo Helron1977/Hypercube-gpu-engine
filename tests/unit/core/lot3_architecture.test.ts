@@ -108,7 +108,8 @@ describe('Lot 3 — Dispatcher Decomposition, GPU Caching & VRAM Lifecycle (TDD)
             for (let i = 0; i < 4; i++) {
                 await engine.dispatcher.rasterizeShapes('u');
             }
-            expect(bgSpy).toHaveBeenCalledTimes(1);
+            // 2 chunks -> at most 2 cached bindGroups across 4 calls
+            expect(bgSpy).toHaveBeenCalledTimes(2);
 
             engine.destroy();
         });

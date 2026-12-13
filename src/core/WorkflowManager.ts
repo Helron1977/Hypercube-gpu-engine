@@ -43,13 +43,18 @@ export class WorkflowManager {
         const encoder = this.context.device.createCommandEncoder({ label: `workflow_batch_${count}` });
         const hasGhosts = (this.vGrid.dataContract.requirements.ghosts || 0) > 0;
 
+        if (hasGhosts && this.dispatcher.ghostsDirty) {
+            this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'read', encoder);
+            this.dispatcher.ghostsDirty = false;
+        }
+
         for (let i = 0; i < count; i++) {
             const tick = this.parityManager.currentTick;
             const paritySlot = tick % parityPeriod;
 
             if (!workflow || workflow.length === 0) {
                 await this.dispatcher.dispatch(tick, kernels, overrides, encoder, undefined, paritySlot);
-                if (this.vGrid.chunks.length > 1 && hasGhosts) {
+                if (hasGhosts) {
                     this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write', encoder);
                 }
             } else {
@@ -86,6 +91,12 @@ export class WorkflowManager {
 
         let encoder = this.context.device.createCommandEncoder({ label: `workflow_tick_${t}` });
         let hasRecordedPasses = false;
+        const hasGhosts = (this.vGrid.dataContract.requirements.ghosts || 0) > 0;
+        if (hasGhosts && this.dispatcher.ghostsDirty) {
+            this.dispatcher.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'read', encoder);
+            this.dispatcher.ghostsDirty = false;
+            hasRecordedPasses = true;
+        }
 
         for (const step of workflow) {
             if (step.active === false) continue;

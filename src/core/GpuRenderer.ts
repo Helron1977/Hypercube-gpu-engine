@@ -13,9 +13,9 @@ struct Uniforms {
     faceOffset: u32,
     colormapType: u32,
     strideChunk: u32,
-    pad1: u32,
-    pad2: u32,
-    pad3: u32
+    sliceZ: u32,
+    sliceSize: u32,
+    chunkNz: u32
 };
 @group(0) @binding(0) var<storage, read> data: array<f32>;
 @group(0) @binding(1) var out: texture_storage_2d<rgba8unorm, write>;
@@ -28,12 +28,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
     let chunkX = id.x / u.chunkNx;
     let chunkY = id.y / u.chunkNy;
-    let chunkId = chunkY * u.chunksX + chunkX;
+    let chunkZ = select(0u, u.sliceZ / max(1u, u.chunkNz), u.chunkNz > 1u);
+    let chunkId = (chunkZ * u.chunksY + chunkY) * u.chunksX + chunkX;
 
     let localX = id.x % u.chunkNx;
     let localY = id.y % u.chunkNy;
+    let localZ = select(0u, u.sliceZ % max(1u, u.chunkNz), u.chunkNz > 1u);
+    let zOff = select(0u, (localZ + u.ghosts) * u.sliceSize, u.sliceSize > 0u && (u.chunkNz > 1u || u.sliceZ > 0u));
 
-    let idx = (chunkId * u.strideChunk) + u.faceOffset + (localY + u.ghosts) * u.strideRow + (localX + u.ghosts);
+    let idx = (chunkId * u.strideChunk) + u.faceOffset + zOff + (localY + u.ghosts) * u.strideRow + (localX + u.ghosts);
     let val = data[idx];
 
     var color = vec4f(0.0, 0.0, 0.0, 1.0);
@@ -154,7 +157,11 @@ export class GpuRenderer {
         }
     }
 
-    public async rasterize(faceName: string, encoder?: GPUCommandEncoder): Promise<void> {
+    public async rasterize(
+        faceName: string,
+        encoder?: GPUCommandEncoder,
+        options?: { sliceZ?: number; component?: number }
+    ): Promise<void> {
         const faces = this.vGrid.dataContract.getFaceMappings();
         const faceIdx = faces.findIndex(f => f.name === faceName);
         if (faceIdx === -1) return;
@@ -182,8 +189,10 @@ export class GpuRenderer {
 
         const dims = this.vGrid.config.dimensions;
         const chunks = this.vGrid.config.chunks;
+        const faceMapping = faces[faceIdx];
+        const comp = Math.max(0, Math.min(options?.component ?? 0, (faceMapping.numComponents || 1) - 1));
         const faceIndices = this.parityManager.getFaceIndices(faceName);
-        const faceOffset = this.buffer.getFaceOffset(0, faceIdx, faceIndices.slotRead);
+        const faceOffset = this.buffer.getFaceOffset(0, faceIdx, faceIndices.slotRead) + comp * this.buffer.layout.strideFace;
         const strideChunk = this.buffer.layout.strideChunkStandard;
 
         let colormapType: number;
@@ -199,11 +208,16 @@ export class GpuRenderer {
 
         const chunksX = chunks?.x || 1;
         const chunksY = chunks?.y || 1;
+        const chunksZ = chunks?.z || 1;
         const chunkNx = Math.floor(dims.nx / chunksX);
         const chunkNy = Math.floor(dims.ny / chunksY);
+        const nz = dims.nz || 1;
+        const chunkNz = nz > 1 ? Math.floor(nz / chunksZ) : 1;
+        const sliceZ = nz > 1 ? Math.max(0, Math.min(options?.sliceZ ?? 0, nz - 1)) : 0;
+        const sliceSize = nz > 1 ? this.buffer.layout.sliceSize : 0;
 
         if (this.debug) {
-            console.log(`[GpuRenderer] Rasterizing ${faceName}: Offset=${faceOffset}, Palette=${colormapType}, Chunks=${chunksX}x${chunksY}`);
+            console.log(`[GpuRenderer] Rasterizing ${faceName}[c=${comp}, z=${sliceZ}]: Offset=${faceOffset}, Palette=${colormapType}, Chunks=${chunksX}x${chunksY}x${chunksZ}`);
         }
 
         const u = this.rasterUniformData;
@@ -216,9 +230,9 @@ export class GpuRenderer {
         u[6] = faceOffset;
         u[7] = colormapType;
         u[8] = strideChunk;
-        u[9] = 0;
-        u[10] = 0;
-        u[11] = 0;
+        u[9] = sliceZ;
+        u[10] = sliceSize;
+        u[11] = chunkNz;
 
         this.device.queue.writeBuffer(this.rasterUniformBuffer, 0, u);
 

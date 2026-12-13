@@ -2,6 +2,7 @@ import { IVirtualGrid, IBoundarySynchronizer, JointDescriptor } from './GridAbst
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { IGpuContext } from '../gpu/IGpuContext';
+import { BoundarySide } from '../infrastructure/types';
 
 interface SyncTask {
     srcOffset: number;
@@ -10,6 +11,13 @@ interface SyncTask {
     strideInner: number;
     countOuter: number;
     strideOuter: number;
+    factor: number;
+    bias: number;
+}
+
+interface SyncFaceTarget {
+    slot: number;
+    component: number;
 }
 
 const MAX_DISPATCH_X = 65535;
@@ -44,8 +52,9 @@ const FACE_DIR_MAP: Record<JointDescriptor['face'], [number, number, number]> = 
 };
 
 /**
- * Synchronizes 2D and 3D chunk boundaries (and 1-chunk periodic self-wraps) on the GPU
- * via a single zero-race 2D-strided compute pass with 2D workgroup dispatch (>65535 tasks).
+ * Synchronizes 2D and 3D chunk halos, 1-chunk periodic self-wraps, AND physical
+ * ghost-cell boundary conditions (wall, dirichlet, neumann, inflow, outflow,
+ * symmetry, absorbing, clamped, moving_wall) in a single zero-race GPU compute pass.
  */
 export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
     private device: GPUDevice;
@@ -81,8 +90,8 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                 strideInner: u32,
                 countOuter: u32,
                 strideOuter: u32,
-                _pad0: u32,
-                _pad1: u32,
+                factor: f32,
+                bias: f32,
             };
             @group(0) @binding(0) var<storage, read_write> data: array<f32>;
             @group(0) @binding(2) var<storage, read> batch: array<SyncParams>;
@@ -96,7 +105,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                     let outer = i / p.countInner;
                     let inner = i % p.countInner;
                     let delta = outer * p.strideOuter + inner * p.strideInner;
-                    data[p.dstOffset + delta] = data[p.srcOffset + delta];
+                    data[p.dstOffset + delta] = data[p.srcOffset + delta] * p.factor + p.bias;
                 }
             }
         `;
@@ -121,7 +130,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         const gpuBuffer = buffer.gpuBuffer;
         const dataContract = vGrid.dataContract;
         const padding = dataContract.ghostCells;
-        if (padding === 0 || vGrid.chunks.length === 0) return;
+        if (padding === 0 || !vGrid.chunks || vGrid.chunks.length === 0 || !vGrid.dimensions) return;
 
         const layout = buffer.layout || {
             strideRow: Math.floor(Math.sqrt((buffer as any).strideFace || Math.pow(vGrid.dimensions.nx + 2 * padding, 2))),
@@ -131,7 +140,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         };
 
         const faceMappings = dataContract.getFaceMappings();
-        const syncFaceOffsets: number[] = [];
+        const syncTargets: SyncFaceTarget[] = [];
 
         for (const face of faceMappings) {
             if (!face.requiresSync) continue;
@@ -141,52 +150,56 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
             const baseSlot = target === 'read' ? indices.read : indices.write;
             const numComp = face.numComponents || 1;
             for (let c = 0; c < numComp; c++) {
-                syncFaceOffsets.push(baseSlot + c);
+                syncTargets.push({ slot: baseSlot + c, component: c });
             }
         }
 
-        if (syncFaceOffsets.length === 0) return;
+        if (syncTargets.length === 0) return;
 
-        const topologyKey = `${vGrid.chunks.length}_${vGrid.dimensions.nx}_${vGrid.dimensions.ny}_${vGrid.dimensions.nz}_${padding}_${layout.strideRow}_${layout.sliceSize}_${layout.strideFace}_${layout.strideChunkStandard}`;
+        const boundariesKey = JSON.stringify(vGrid.config?.boundaries || {});
+        const topologyKey = `${vGrid.chunks.length}_${vGrid.dimensions.nx}_${vGrid.dimensions.ny}_${vGrid.dimensions.nz}_${padding}_${layout.strideRow}_${layout.sliceSize}_${layout.strideFace}_${layout.strideChunkStandard}_${boundariesKey}`;
         if (topologyKey !== this.cachedTopologyKey || gpuBuffer !== this.cachedDataBuffer) {
             this.clearBatchCaches();
             this.cachedTopologyKey = topologyKey;
             this.cachedDataBuffer = gpuBuffer;
         }
 
-        const parityKey = `${target}_${syncFaceOffsets.join(',')}`;
-        let bindGroup = this.batchBindGroups.get(parityKey);
-        let taskCount = this.batchTaskCounts.get(parityKey);
+        // Key cache strictly by physical slot list so 'read' at parity 0 shares the exact buffer with 'write' at parity 1
+        const slotKey = syncTargets.map(t => `${t.slot}:${t.component}`).join(',');
+        let bindGroup = this.batchBindGroups.get(slotKey);
+        let taskCount = this.batchTaskCounts.get(slotKey);
 
         if (!bindGroup || taskCount === undefined) {
-            const syncTasks = this.buildSyncTasks(vGrid, layout, padding, syncFaceOffsets);
+            const syncTasks = this.buildSyncTasks(vGrid, layout, padding, syncTargets);
             taskCount = syncTasks.length;
-            this.batchTaskCounts.set(parityKey, taskCount);
+            this.batchTaskCounts.set(slotKey, taskCount);
 
             if (taskCount === 0) return;
 
-            const bytesPerTask = 32; // 8 x u32
+            const bytesPerTask = 32; // 6 x u32 + 2 x f32
             const batchSize = Math.ceil((taskCount * bytesPerTask) / 256) * 256;
             const batchBuf = this.device.createBuffer({
                 size: batchSize,
                 usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-                label: `halo_batch_${parityKey}`
+                label: `halo_batch_${slotKey}`
             });
 
-            const data = new Uint32Array(taskCount * 8);
+            const raw = new ArrayBuffer(taskCount * bytesPerTask);
+            const u32 = new Uint32Array(raw);
+            const f32 = new Float32Array(raw);
             for (let i = 0; i < taskCount; i++) {
                 const t = syncTasks[i];
                 const base = i * 8;
-                data[base + 0] = t.srcOffset;
-                data[base + 1] = t.dstOffset;
-                data[base + 2] = t.countInner;
-                data[base + 3] = t.strideInner;
-                data[base + 4] = t.countOuter;
-                data[base + 5] = t.strideOuter;
-                data[base + 6] = 0;
-                data[base + 7] = 0;
+                u32[base + 0] = t.srcOffset;
+                u32[base + 1] = t.dstOffset;
+                u32[base + 2] = t.countInner;
+                u32[base + 3] = t.strideInner;
+                u32[base + 4] = t.countOuter;
+                u32[base + 5] = t.strideOuter;
+                f32[base + 6] = t.factor;
+                f32[base + 7] = t.bias;
             }
-            this.device.queue.writeBuffer(batchBuf, 0, data);
+            this.device.queue.writeBuffer(batchBuf, 0, u32);
 
             bindGroup = this.device.createBindGroup({
                 layout: this.pipeline.getBindGroupLayout(0),
@@ -196,8 +209,8 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                 ]
             });
 
-            this.batchBuffers.set(parityKey, batchBuf);
-            this.batchBindGroups.set(parityKey, bindGroup);
+            this.batchBuffers.set(slotKey, batchBuf);
+            this.batchBindGroups.set(slotKey, bindGroup);
         }
 
         if (taskCount === 0) return;
@@ -206,7 +219,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         const dispatchY = Math.ceil(taskCount / MAX_DISPATCH_X);
 
         const activeEncoder = encoder || this.device.createCommandEncoder({ label: 'halo_sync_encoder' });
-        const pass = activeEncoder.beginComputePass({ label: `halo_sync_${parityKey}` });
+        const pass = activeEncoder.beginComputePass({ label: `halo_sync_${slotKey}` });
         pass.setPipeline(this.pipeline);
         pass.setBindGroup(0, bindGroup);
         pass.dispatchWorkgroups(dispatchX, dispatchY, 1);
@@ -218,19 +231,25 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
     }
 
     /**
-     * Builds mathematically disjoint 2D-strided sync tasks covering all active joints
-     * (6 primary faces, 12 edges, 8 corners) with interior-only sources and single-writer ghost targets.
+     * Builds mathematically disjoint 2D-strided tasks for:
+     * 1) Inter-chunk joints & periodic self-wraps (6 faces, 12 edges, 8 corners)
+     * 2) Outer domain physical boundary conditions (wall, dirichlet, neumann, inflow, outflow, symmetry, absorbing, clamped, moving_wall)
      */
     private buildSyncTasks(
         vGrid: IVirtualGrid,
         layout: { strideRow: number; sliceSize: number; strideFace: number; strideChunkStandard: number },
         padding: number,
-        syncFaceOffsets: number[]
+        syncFaceTargets: Array<number | SyncFaceTarget>
     ): SyncTask[] {
         const syncTasks: SyncTask[] = [];
         const { strideRow, sliceSize, strideFace, strideChunkStandard } = layout;
 
+        const targets: SyncFaceTarget[] = syncFaceTargets.map(t =>
+            typeof t === 'number' ? { slot: t, component: 0 } : t
+        );
+
         const is3D = vGrid.dimensions.nz > 1;
+        const bounds = (vGrid.config?.boundaries || {}) as Record<string, BoundarySide | undefined>;
         const chunkIndexById = new Map<string, number>();
         for (let i = 0; i < vGrid.chunks.length; i++) {
             chunkIndexById.set(vGrid.chunks[i].id, i);
@@ -248,6 +267,12 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
             return { src: padding, dst: myExtent + padding, len: padding };
         };
 
+        const resolveValue = (side: BoundarySide | undefined, comp: number): number => {
+            if (!side || side.value === undefined) return 0;
+            if (Array.isArray(side.value)) return side.value[comp] ?? side.value[0] ?? 0;
+            return side.value;
+        };
+
         for (let i = 0; i < vGrid.chunks.length; i++) {
             const chunk = vGrid.chunks[i];
             const myBase = i * strideChunkStandard;
@@ -256,63 +281,153 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
             const myNz = is3D ? (chunk.localDimensions?.nz ?? Math.floor(vGrid.dimensions.nz / vGrid.chunkLayout.z)) : 1;
 
             for (const joint of chunk.joints) {
-                if (joint.role !== 'joint' || !joint.neighborId) continue;
                 const dir = FACE_DIR_MAP[joint.face];
                 if (!dir) continue;
                 const [dx, dy, dz] = dir;
                 if (!is3D && dz !== 0) continue;
 
-                const neighborIdx = chunkIndexById.get(joint.neighborId);
-                if (neighborIdx === undefined) continue;
-                const neighbor = vGrid.chunks[neighborIdx];
-                const theirBase = neighborIdx * strideChunkStandard;
+                // CASE A: Inter-chunk joint or periodic wrap
+                if (joint.role === 'joint' && joint.neighborId) {
+                    const neighborIdx = chunkIndexById.get(joint.neighborId);
+                    if (neighborIdx === undefined) continue;
+                    const neighbor = vGrid.chunks[neighborIdx];
+                    const theirBase = neighborIdx * strideChunkStandard;
 
-                const nbNx = neighbor.localDimensions?.nx ?? myNx;
-                const nbNy = neighbor.localDimensions?.ny ?? myNy;
-                const nbNz = is3D ? (neighbor.localDimensions?.nz ?? myNz) : 1;
+                    const nbNx = neighbor.localDimensions?.nx ?? myNx;
+                    const nbNy = neighbor.localDimensions?.ny ?? myNy;
+                    const nbNz = is3D ? (neighbor.localDimensions?.nz ?? myNz) : 1;
 
-                const rx = axisRange(dx, myNx, nbNx, true);
-                const ry = axisRange(dy, myNy, nbNy, true);
-                const rz = axisRange(dz, myNz, nbNz, is3D);
+                    const rx = axisRange(dx, myNx, nbNx, true);
+                    const ry = axisRange(dy, myNy, nbNy, true);
+                    const rz = axisRange(dz, myNz, nbNz, is3D);
 
-                for (const fOS of syncFaceOffsets) {
-                    const mF = myBase + fOS * strideFace;
-                    const tF = theirBase + fOS * strideFace;
+                    for (const { slot } of targets) {
+                        const mF = myBase + slot * strideFace;
+                        const tF = theirBase + slot * strideFace;
 
-                    if (dz !== 0) {
-                        // Loop over ghost Z layers (p iterations), collapse (X, Y) into 1 2D task
-                        for (let kz = 0; kz < rz.len; kz++) {
-                            syncTasks.push({
-                                srcOffset: tF + (rz.src + kz) * sliceSize + ry.src * strideRow + rx.src,
-                                dstOffset: mF + (rz.dst + kz) * sliceSize + ry.dst * strideRow + rx.dst,
-                                countInner: rx.len,
-                                strideInner: 1,
-                                countOuter: ry.len,
-                                strideOuter: strideRow
-                            });
+                        if (dz !== 0) {
+                            for (let kz = 0; kz < rz.len; kz++) {
+                                syncTasks.push({
+                                    srcOffset: tF + (rz.src + kz) * sliceSize + ry.src * strideRow + rx.src,
+                                    dstOffset: mF + (rz.dst + kz) * sliceSize + ry.dst * strideRow + rx.dst,
+                                    countInner: rx.len, strideInner: 1,
+                                    countOuter: ry.len, strideOuter: strideRow,
+                                    factor: 1.0, bias: 0.0
+                                });
+                            }
+                        } else if (dy !== 0) {
+                            for (let ky = 0; ky < ry.len; ky++) {
+                                syncTasks.push({
+                                    srcOffset: tF + rz.src * sliceSize + (ry.src + ky) * strideRow + rx.src,
+                                    dstOffset: mF + rz.dst * sliceSize + (ry.dst + ky) * strideRow + rx.dst,
+                                    countInner: rx.len, strideInner: 1,
+                                    countOuter: rz.len, strideOuter: sliceSize,
+                                    factor: 1.0, bias: 0.0
+                                });
+                            }
+                        } else {
+                            for (let kx = 0; kx < rx.len; kx++) {
+                                syncTasks.push({
+                                    srcOffset: tF + rz.src * sliceSize + ry.src * strideRow + (rx.src + kx),
+                                    dstOffset: mF + rz.dst * sliceSize + ry.dst * strideRow + (rx.dst + kx),
+                                    countInner: ry.len, strideInner: strideRow,
+                                    countOuter: rz.len, strideOuter: sliceSize,
+                                    factor: 1.0, bias: 0.0
+                                });
+                            }
                         }
-                    } else if (dy !== 0) {
-                        // Loop over ghost Y layers (p iterations), collapse (X, Z) into 1 2D task
-                        for (let ky = 0; ky < ry.len; ky++) {
-                            syncTasks.push({
-                                srcOffset: tF + rz.src * sliceSize + (ry.src + ky) * strideRow + rx.src,
-                                dstOffset: mF + rz.dst * sliceSize + (ry.dst + ky) * strideRow + rx.dst,
-                                countInner: rx.len,
-                                strideInner: 1,
-                                countOuter: rz.len,
-                                strideOuter: sliceSize
-                            });
+                    }
+                    continue;
+                }
+
+                // CASE B: Outer domain physical boundary condition on primary face
+                const activeAxes = (dx !== 0 ? 1 : 0) + (dy !== 0 ? 1 : 0) + (dz !== 0 ? 1 : 0);
+                if (activeAxes !== 1) continue;
+
+                const sideConfig: BoundarySide = bounds[joint.face] || bounds.all || { role: joint.role as any };
+                const role = sideConfig.role || joint.role;
+
+                const normalDir = dx !== 0 ? dx : (dy !== 0 ? dy : dz);
+                const normalExtent = dx !== 0 ? myNx : (dy !== 0 ? myNy : myNz);
+
+                for (const { slot, component } of targets) {
+                    const mF = myBase + slot * strideFace;
+                    const val = resolveValue(sideConfig, component);
+
+                    for (let k = 0; k < padding; k++) {
+                        const dstN = normalDir < 0 ? (padding - 1 - k) : (normalExtent + padding + k);
+                        const edgeN = normalDir < 0 ? padding : (normalExtent + padding - 1);
+                        const mirrorN = normalDir < 0
+                            ? Math.min(normalExtent + padding - 1, padding + k)
+                            : Math.max(padding, normalExtent + padding - 1 - k);
+
+                        let srcN = edgeN;
+                        let factor = 1.0;
+                        let bias = 0.0;
+
+                        switch (role) {
+                            case 'dirichlet':
+                            case 'inflow':
+                            case 'moving_wall':
+                                srcN = dstN;
+                                factor = 0.0;
+                                bias = val;
+                                break;
+                            case 'neumann':
+                                srcN = edgeN;
+                                factor = 1.0;
+                                bias = (k + 1) * val;
+                                break;
+                            case 'outflow':
+                            case 'clamped':
+                                srcN = edgeN;
+                                factor = 1.0;
+                                bias = 0.0;
+                                break;
+                            case 'symmetry':
+                                srcN = mirrorN;
+                                factor = sideConfig.factor ?? 1.0;
+                                bias = 0.0;
+                                break;
+                            case 'absorbing':
+                                srcN = edgeN;
+                                factor = sideConfig.factor ?? 0.0;
+                                bias = val;
+                                break;
+                            case 'wall':
+                            default:
+                                srcN = mirrorN;
+                                factor = sideConfig.factor ?? -1.0;
+                                bias = 2.0 * val;
+                                break;
                         }
-                    } else {
-                        // dx !== 0, dy === 0, dz === 0: loop over ghost X layers (p iterations), collapse (Y, Z) into 1 2D task
-                        for (let kx = 0; kx < rx.len; kx++) {
+
+                        const zInterior = is3D ? padding : 0;
+                        const zLen = is3D ? myNz : 1;
+
+                        if (dz !== 0) {
                             syncTasks.push({
-                                srcOffset: tF + rz.src * sliceSize + ry.src * strideRow + (rx.src + kx),
-                                dstOffset: mF + rz.dst * sliceSize + ry.dst * strideRow + (rx.dst + kx),
-                                countInner: ry.len,
-                                strideInner: strideRow,
-                                countOuter: rz.len,
-                                strideOuter: sliceSize
+                                srcOffset: mF + srcN * sliceSize + padding * strideRow + padding,
+                                dstOffset: mF + dstN * sliceSize + padding * strideRow + padding,
+                                countInner: myNx, strideInner: 1,
+                                countOuter: myNy, strideOuter: strideRow,
+                                factor, bias
+                            });
+                        } else if (dy !== 0) {
+                            syncTasks.push({
+                                srcOffset: mF + zInterior * sliceSize + srcN * strideRow + padding,
+                                dstOffset: mF + zInterior * sliceSize + dstN * strideRow + padding,
+                                countInner: myNx, strideInner: 1,
+                                countOuter: zLen, strideOuter: sliceSize,
+                                factor, bias
+                            });
+                        } else {
+                            syncTasks.push({
+                                srcOffset: mF + zInterior * sliceSize + padding * strideRow + srcN,
+                                dstOffset: mF + zInterior * sliceSize + padding * strideRow + dstN,
+                                countInner: myNy, strideInner: strideRow,
+                                countOuter: zLen, strideOuter: sliceSize,
+                                factor, bias
                             });
                         }
                     }
