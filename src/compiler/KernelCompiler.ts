@@ -141,7 +141,7 @@ export class KernelCompiler {
 
         const headerCode = composer.render();
 
-        // 2. ENTRY POINT RENAMING
+        // 2. ENTRY POINT RENAMING + LEGACY UNIFORM ARRAY LOWERING (var<uniform> vec4 compatibility)
         const targetDecl = `fn ${entryPoint}(`;
         let renamedSource = source;
         if (source.includes(targetDecl)) {
@@ -149,6 +149,11 @@ export class KernelCompiler {
         } else {
             renamedSource = source.replace(new RegExp(`fn\\s+${entryPoint}\\s*\\(`, 'g'), 'fn hypercube_main(');
         }
+
+        // Transparently lower legacy uniforms.params[i] / uniforms.faces[i] (not already 2D indexed) to vec4 helpers
+        renamedSource = renamedSource
+            .replace(/\buniforms\.params\[([^\]]+)\](?!\[)/g, '_hc_param($1)')
+            .replace(/\buniforms\.faces\[([^\]]+)\](?!\[)/g, '_hc_face($1)');
 
         const fullCode = headerCode + renamedSource;
 
@@ -229,7 +234,7 @@ export class KernelCompiler {
         h += `};\n\nfn get_params() -> SimulationParams {\n    return SimulationParams(\n`;
         const m = [];
         for (let i = 0; i < Math.min(names.length, count); i++) {
-            if (names[i]) m.push(`        uniforms.params[${i}u]`);
+            if (names[i]) m.push(`        uniforms.params[${i >> 2}u][${i & 3}u]`);
         }
         h += m.join(',\n') + '\n    );\n}';
         return { id: 'params', code: h };
@@ -241,7 +246,9 @@ export class KernelCompiler {
         const ss = hasGeometry ? 'HYPERCUBE_SLICE_SIZE' : 'uniforms.sliceSize';
         return {
             id: 'indexing',
-            code: `fn getPhysicalNx() -> u32 { return uniforms.nx + ${g} * 2u; }
+            code: `fn _hc_param(i: u32) -> f32 { return uniforms.params[i >> 2u][i & 3u]; }
+fn _hc_face(i: u32) -> u32 { return uniforms.faces[i >> 2u][i & 3u]; }
+fn getPhysicalNx() -> u32 { return uniforms.nx + ${g} * 2u; }
 fn getPhysicalNy() -> u32 { return uniforms.ny + ${g} * 2u; }
 fn getIndex(x: u32, y: u32) -> u32 {
     return (y + ${g}) * ${sr} + (x + ${g});

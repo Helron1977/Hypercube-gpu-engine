@@ -160,7 +160,11 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
             expect(layout.FACES_START).toBe(getMemberIndex('faces'));
             expect(layout.LEFT_ROLE).toBe(getMemberIndex('leftRole'));
             expect(layout.OFFSET_X).toBe(getMemberIndex('offsetX'));
-            expect(layout.OBJECTS_START).toBe(getMemberIndex('objects'));
+
+            const layoutWithObj = createUniformLayout(0, 0, 2);
+            const reflectObj = new WgslReflect(layoutWithObj.structWGSL);
+            const objStruct = reflectObj.structs.find(s => s.name === 'Uniforms')!;
+            expect(layoutWithObj.OBJECTS_START).toBe(objStruct.members.find(m => m.name === 'objects')!.offset / 4);
         });
     });
 

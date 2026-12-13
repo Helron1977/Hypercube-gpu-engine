@@ -24,7 +24,7 @@ describe('WgslBlocks Certification (Canonical 4-Pipe)', () => {
         it('should emit main_pipe (B0) and uniforms (B4) by default', () => {
             const block = new WgslResourceBlock(false, false);
             expect(block.code).toContain('@group(0) @binding(0) var<storage, read_write> main_pipe: array<f32>;');
-            expect(block.code).toContain('@group(0) @binding(4) var<storage, read> uniforms: Uniforms;');
+            expect(block.code).toContain('@group(0) @binding(4) var<uniform> uniforms: Uniforms;');
             expect(block.code).not.toContain('sync_pipe');
             expect(block.code).not.toContain('control_pipe');
         });
@@ -51,7 +51,7 @@ describe('WgslBlocks Certification (Canonical 4-Pipe)', () => {
             expect(block.code).toContain('fn write_u_T0(x: u32, y: u32, val: f32)');
             expect(block.code).toContain('fn read_u(x: u32, y: u32) -> f32');
             expect(block.code).toContain('fn write_u(x: u32, y: u32, val: f32)');
-            expect(block.code).toContain('main_pipe[uniforms.faces[10u]');
+            expect(block.code).toContain('main_pipe[uniforms.faces[2u][2u]');
         });
 
         it('should generate Now/Next and suffix-less ping-pong accessors for 2-slot faces', () => {
@@ -59,8 +59,8 @@ describe('WgslBlocks Certification (Canonical 4-Pipe)', () => {
             const block = new WgslAccessorBlock(faces, false);
             expect(block.code).toContain('fn read_v_Now(x: u32, y: u32) -> f32');
             expect(block.code).toContain('fn write_v_Next(x: u32, y: u32, val: f32)');
-            expect(block.code).toContain('fn read_v(x: u32, y: u32) -> f32 { return main_pipe[uniforms.faces[20u] * uniforms.strideFace + getIndex(x, y)]; }');
-            expect(block.code).toContain('fn write_v(x: u32, y: u32, val: f32) { main_pipe[uniforms.faces[20u + 1u] * uniforms.strideFace + getIndex(x, y)] = val; }');
+            expect(block.code).toContain('fn read_v(x: u32, y: u32) -> f32 { return main_pipe[uniforms.faces[5u][0u] * uniforms.strideFace + getIndex(x, y)]; }');
+            expect(block.code).toContain('fn write_v(x: u32, y: u32, val: f32) { main_pipe[uniforms.faces[5u][1u] * uniforms.strideFace + getIndex(x, y)] = val; }');
         });
 
         it('should support 3D vector and atomic_f32/atomic_i32 accessors', () => {

@@ -2,10 +2,9 @@ import { IUniformLayout } from '../core/interfaces/IBinding';
 
 /**
  * BINDING: UniformLayout
- * Memory layout and generator for simulation uniforms.
- * This architecture is Manifest-Driven (Dynamic ABI).
+ * 16-byte-aligned var<uniform>-compliant ABI with vec4-packed params/faces
+ * and zero-bloat conditional GpuObject array (omitted when objectsCount === 0).
  */
-
 export interface UniformLayout extends IUniformLayout {
     NX: number;
     NY: number;
@@ -39,16 +38,19 @@ export interface UniformLayout extends IUniformLayout {
 }
 
 /**
- * Creates a dynamic uniform layout based on simulation requirements.
+ * Creates a dynamic uniform layout compliant with WGSL var<uniform> 16-byte alignment rules.
  */
 export function createUniformLayout(paramsCount: number, facesCount: number, objectsCount: number): UniformLayout {
-    const effectiveParams = Math.max(1, paramsCount);
-    const effectiveFaces = Math.max(1, facesCount);
-    const PARAMS_START = 12; // Start at 48 bytes (aligned 16)
-    const FACES_START = PARAMS_START + effectiveParams;
-    const rolesStart = FACES_START + effectiveFaces;
-    const rolesAligned = Math.ceil((rolesStart + 11) / 4) * 4;
-    const OBJECTS_START = rolesAligned;
+    const paramsVecCount = Math.max(1, Math.ceil(Math.max(1, paramsCount) / 4));
+    const facesVecCount = Math.max(1, Math.ceil(Math.max(1, facesCount) / 4));
+    const effectiveParams = paramsVecCount * 4;
+    const effectiveFaces = facesVecCount * 4;
+
+    const PARAMS_START = 12; // 48 bytes (16-byte aligned)
+    const FACES_START = PARAMS_START + effectiveParams; // 16-byte aligned
+    const rolesStart = FACES_START + effectiveFaces;    // 16-byte aligned
+    // 11 role/offset u32s + 1 _pad3 u32 = 12 u32s = 48 bytes (16-byte aligned)
+    const OBJECTS_START = rolesStart + 12;
 
     return {
         NX: 0,
@@ -83,21 +85,27 @@ export function createUniformLayout(paramsCount: number, facesCount: number, obj
         OBJECTS_START,
         OBJECTS_COUNT: objectsCount,
         OBJECT_SIZE: 8,
-        structWGSL: generateUniformsStructWGSL(paramsCount, facesCount, objectsCount)
+        structWGSL: generateUniformsStructWGSL(paramsVecCount, facesVecCount, objectsCount)
     };
 }
 
 /**
- * Returns the WGSL struct definition matching the requested layout.
+ * Returns a strict 16-byte-aligned WGSL struct valid in var<uniform> constant cache.
  */
-function generateUniformsStructWGSL(paramsCount: number, facesCount: number, objectsCount: number): string {
-    return `
+function generateUniformsStructWGSL(paramsVecCount: number, facesVecCount: number, objectsCount: number): string {
+    const objectStruct = objectsCount > 0 ? `
 struct GpuObject {
     pos: vec2<f32>,
     dim: vec2<f32>,
     prop: vec4<f32>
 };
+` : '';
 
+    const objectField = objectsCount > 0
+        ? `    _pad3: u32,\n    objects: array<GpuObject, ${objectsCount}>`
+        : `    _pad3: u32`;
+
+    return `${objectStruct}
 struct Uniforms {
     nx: u32,
     ny: u32,
@@ -111,8 +119,8 @@ struct Uniforms {
     sliceSize: u32,
     _pad1: u32,
     _pad2: u32,
-    params: array<f32, ${Math.max(1, paramsCount)}>,
-    faces: array<u32, ${Math.max(1, facesCount)}>,
+    params: array<vec4<f32>, ${paramsVecCount}>,
+    faces: array<vec4<u32>, ${facesVecCount}>,
     leftRole: u32,
     rightRole: u32,
     topRole: u32,
@@ -124,7 +132,7 @@ struct Uniforms {
     offsetY: u32,
     offsetZ: u32,
     reserved: u32,
-    objects: array<GpuObject, ${Math.max(1, objectsCount)}>
+${objectField}
 };
 `;
 }

@@ -41,7 +41,7 @@ export class UniformStaging implements IUniformStaging {
         const faceMappings = this.vGrid.dataContract.getFaceMappings();
         const totalFaceSlots = faceMappings.reduce((acc, f) => acc + (f.numSlots || 1), 0);
         const facesCount = Math.max(totalFaceSlots, 16);
-        const objectsCount = Math.max((this.vGrid.config.objects || []).length, 4);
+        const objectsCount = (this.vGrid.config.objects || []).length;
 
         this.parityPeriod = faceMappings.reduce((acc, f) => lcm(acc, Math.max(1, f.numSlots || 1)), 1);
         this.maxRules = Math.max(
@@ -121,7 +121,7 @@ export class UniformStaging implements IUniformStaging {
             if (this.uniformBuffer) this.uniformBuffer.destroy();
             this.uniformBuffer = device.createBuffer({
                 size: totalUniformSize,
-                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
                 label: 'binding_uniform_buffer'
             });
         }

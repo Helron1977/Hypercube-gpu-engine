@@ -18,6 +18,7 @@ export interface CompileGeometrySpec {
 
 const isPow2 = (n: number): boolean => n > 0 && (n & (n - 1)) === 0;
 const f32Lit = (n: number): string => (Number.isInteger(n) ? `${n}.0` : String(n));
+const faceSlotExpr = (idx: number): string => `uniforms.faces[${idx >> 2}u][${idx & 3}u]`;
 
 /**
  * Standard data interface for WGSL face and global mappings.
@@ -96,7 +97,7 @@ export class WgslResourceBlock implements WgslBlock {
         if (usesStandard) {
             this.add(0, 0, 'storage, read_write', 'array<f32>', 'main_pipe');
         }
-        this.add(0, 4, 'storage, read', 'Uniforms', 'uniforms');
+        this.add(0, 4, 'uniform', 'Uniforms', 'uniforms');
 
         if (usesAtomics) {
             this.add(0, 1, 'storage, read_write', 'array<atomic<i32>>', 'sync_pipe');
@@ -189,15 +190,14 @@ export class WgslAccessorBlock implements WgslBlock {
                 }
 
                 availableSuffixes.forEach(s => {
-                    const ptrIdx = `uniforms.faces[${f.pointerOffset + sIdx}u]`;
+                    const ptrIdx = faceSlotExpr(f.pointerOffset + sIdx);
                     emitTypedAccessors(`_${s}`, ptrIdx, ptrIdx);
                 });
             }
 
             // 3. Unified API (Suffix-less, CPU-driven parity)
-            const ptrRead = `uniforms.faces[${f.pointerOffset}u]`;
-            const writeOffset = (f.numSlots > 1) ? '1u' : '0u';
-            const ptrWrite = `uniforms.faces[${f.pointerOffset}u + ${writeOffset}]`;
+            const ptrRead = faceSlotExpr(f.pointerOffset);
+            const ptrWrite = faceSlotExpr(f.pointerOffset + (f.numSlots > 1 ? 1 : 0));
             emitTypedAccessors('', ptrRead, ptrWrite);
         });
         this.code = lines.join('\n');
@@ -329,9 +329,8 @@ export class WgslVec4AccessorBlock implements WgslBlock {
 
         for (const f of faces) {
             if (f.type?.startsWith('atomic') || (f.numComponents || 1) > 1) continue;
-            const ptrRead = `uniforms.faces[${f.pointerOffset}u]`;
-            const writeOffset = f.numSlots > 1 ? '1u' : '0u';
-            const ptrWrite = `uniforms.faces[${f.pointerOffset}u + ${writeOffset}]`;
+            const ptrRead = faceSlotExpr(f.pointerOffset);
+            const ptrWrite = faceSlotExpr(f.pointerOffset + (f.numSlots > 1 ? 1 : 0));
 
             lines.push(
 `fn read4_${f.name}(${sig}) -> vec4<f32> {
@@ -469,7 +468,7 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
 
         for (const f of faces) {
             if (f.type?.startsWith('atomic') || (f.numComponents || 1) > 1) continue;
-            const ptrRead = `uniforms.faces[${f.pointerOffset}u]`;
+            const ptrRead = faceSlotExpr(f.pointerOffset);
 
             if (!useInlineZeroGhost) {
                 if (is3D) {
@@ -645,7 +644,7 @@ fn load_tile_${f}(lid: vec3<u32>, gid: vec3<u32>) {
     let pNx = i32(uniforms.nx) + 2 * g;
     let pNy = i32(uniforms.ny) + 2 * g;
     let pNz = i32(uniforms.nz) + 2 * g;
-    let baseSlot = uniforms.faces[${t.pointerOffset}u];
+    let baseSlot = ${faceSlotExpr(t.pointerOffset)};
     let sf = ${sfExpr};
     for (var idx = tid; idx < ${totalElems}u; idx = idx + ${threadsPerWg}u) {
         let tz = i32(idx / ${tileSlice}u);
@@ -686,7 +685,7 @@ fn load_tile_${f}(lid: vec2<u32>, gid: vec2<u32>) {
     let g = i32(${gExpr});
     let pNx = i32(uniforms.nx) + 2 * g;
     let pNy = i32(uniforms.ny) + 2 * g;
-    let baseSlot = uniforms.faces[${t.pointerOffset}u];
+    let baseSlot = ${faceSlotExpr(t.pointerOffset)};
     let sf = ${sfExpr};
     for (var idx = tid; idx < ${totalElems}u; idx = idx + ${threadsPerWg}u) {
         let tx = i32(idx % ${tileW}u);
