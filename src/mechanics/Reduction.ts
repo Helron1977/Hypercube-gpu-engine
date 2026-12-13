@@ -14,7 +14,7 @@ import { IReduction } from '../core/interfaces/IMechanics';
 export class Reduction implements IReduction {
     private forceResultsBuffer?: GPUBuffer;
     private forceResultsStaging?: GPUBuffer;
-    private bindGroupCache: Map<string, GPUBindGroup> = new Map();
+    private bindGroupCache: WeakMap<GPUComputePipeline, Map<string, GPUBindGroup>> = new WeakMap();
 
     constructor() { }
 
@@ -40,9 +40,22 @@ export class Reduction implements IReduction {
         const faces = vGrid.dataContract.getFaceMappings();
         const globals = vGrid.dataContract.getGlobalMappings();
 
+        const isMonoChunk = vGrid.chunks.length === 1;
+        const geometry = (buffer.layout && vGrid.dimensions) ? {
+            strideRow: buffer.layout.strideRow,
+            sliceSize: buffer.layout.sliceSize,
+            strideFace: buffer.layout.strideFace,
+            ghosts: vGrid.dataContract.ghostCells,
+            nx: isMonoChunk ? vGrid.dimensions.nx : undefined,
+            ny: isMonoChunk ? vGrid.dimensions.ny : undefined,
+            nz: isMonoChunk ? (vGrid.dimensions.nz || 1) : undefined,
+            isMonoChunk,
+            boundaries: (vGrid.config?.boundaries || {}) as any
+        } : undefined;
+
         const metadata = await pipelineCache.getPipeline(
             device, 'Reduction', source, faces, layout, globals,
-            [], workgroupSize, vGrid.dataContract.requirements.is3D, 'Reduction'
+            [], workgroupSize, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry
         );
 
         stagingManager.ensureBuffers(device);
@@ -102,8 +115,13 @@ export class Reduction implements IReduction {
         stride: number,
         globalSize: number
     ): GPUBindGroup {
-        const key = `${pipelineMeta.pipeline.label}_${meta.uniformOffset}_${meta.dataOffset}_${stride}_${buffer.gpuBuffer.size}_${globalSize}`;
-        let bg = this.bindGroupCache.get(key);
+        let perPipeline = this.bindGroupCache.get(pipelineMeta.pipeline);
+        if (!perPipeline) {
+            perPipeline = new Map();
+            this.bindGroupCache.set(pipelineMeta.pipeline, perPipeline);
+        }
+        const key = `${meta.uniformOffset}_${meta.dataOffset}_${stride}_${buffer.gpuBuffer.size}_${globalSize}`;
+        let bg = perPipeline.get(key);
         if (bg) return bg;
 
         const entries: GPUBindGroupEntry[] = [
@@ -120,7 +138,7 @@ export class Reduction implements IReduction {
         }
 
         bg = device.createBindGroup({ layout: pipelineMeta.pipeline.getBindGroupLayout(0), entries });
-        this.bindGroupCache.set(key, bg);
+        perPipeline.set(key, bg);
         return bg;
     }
 
@@ -136,6 +154,6 @@ export class Reduction implements IReduction {
     public destroy(): void {
         if (this.forceResultsBuffer) this.forceResultsBuffer.destroy();
         if (this.forceResultsStaging) this.forceResultsStaging.destroy();
-        this.bindGroupCache.clear();
+        this.bindGroupCache = new WeakMap();
     }
 }

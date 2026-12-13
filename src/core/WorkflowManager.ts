@@ -183,18 +183,28 @@ export class WorkflowManager {
         if (is3D) {
             return `
 @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
-    let val = read_${faceName}(id.x, id.y, id.z);
-    atomicAdd_reduction(0u, val, uniforms.params[7u]);
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32
+) {
+    var val = 0.0;
+    if (id.x < uniforms.nx && id.y < uniforms.ny && id.z < uniforms.nz) {
+        val = read_${faceName}(id.x, id.y, id.z);
+    }
+    workgroupReduceAdd(0u, lid, val, uniforms.params[7u]);
 }`;
         }
         return `
 @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
-    let val = read_${faceName}(id.x, id.y);
-    atomicAdd_reduction(0u, val, uniforms.params[7u]);
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32
+) {
+    var val = 0.0;
+    if (id.x < uniforms.nx && id.y < uniforms.ny) {
+        val = read_${faceName}(id.x, id.y);
+    }
+    workgroupReduceAdd(0u, lid, val, uniforms.params[7u]);
 }`;
     }
 }

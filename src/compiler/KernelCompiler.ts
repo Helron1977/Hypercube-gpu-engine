@@ -10,8 +10,11 @@ import {
     ShaderResourceMapping,
     WgslReductionBlock,
     WgslVec4AccessorBlock,
-    WgslTileBlock
+    WgslInlineBoundaryBlock,
+    WgslTileBlock,
+    CompileGeometrySpec
 } from '../infrastructure/wgsl/WgslBlocks';
+export type { CompileGeometrySpec };
 import { WorkgroupSize } from '../core/interfaces/ICommon';
 import { DirectiveScanner } from './DirectiveScanner';
 
@@ -44,13 +47,15 @@ export class KernelCompiler {
         is3D: boolean = false,
         debug: boolean = false,
         mode: 'Simulation' | 'Reduction' = 'Simulation',
-        entryPoint: string = 'main'
+        entryPoint: string = 'main',
+        geometry?: CompileGeometrySpec
     ): any {
         const report = this.scanner.scan(source);
         const composer = new WgslComposer();
+        const hasGeometry = !!geometry;
 
         // 1. HEADER ASSEMBLY
-        composer.add(new WgslConstantsBlock(workgroupSize.x, workgroupSize.y, workgroupSize.z));
+        composer.add(new WgslConstantsBlock(workgroupSize.x, workgroupSize.y, workgroupSize.z, geometry));
         composer.add({ id: 'structs', code: layout.structWGSL });
 
         const usesAtomics = mode === 'Reduction'
@@ -66,7 +71,7 @@ export class KernelCompiler {
             composer.add(new WgslAtomicBlock(hasF32AtomicsField, hasF32AtomicsGlobal));
         }
 
-        composer.add(this.getIndexingBlock());
+        composer.add(this.getIndexingBlock(hasGeometry));
         if (paramNames.length > 0) composer.add(this.getParamsBlock(paramNames, layout));
 
         const resourceMappings: ShaderResourceMapping[] = faces.map(f => {
@@ -85,14 +90,22 @@ export class KernelCompiler {
             }
             return m;
         });
-        composer.add(new WgslAccessorBlock(resourceMappings, is3D));
+        composer.add(new WgslAccessorBlock(resourceMappings, is3D, hasGeometry));
 
         // P3: On-demand vectorized vec4<f32> accessors
         const vec4Faces = resourceMappings.filter(
             m => source.includes(`read4_${m.name}`) || source.includes(`write4_${m.name}`)
         );
         if (vec4Faces.length > 0) {
-            composer.add(new WgslVec4AccessorBlock(vec4Faces, is3D));
+            composer.add(new WgslVec4AccessorBlock(vec4Faces, is3D, hasGeometry));
+        }
+
+        // On-demand zero-barrier inline boundary accessors (read_bc_<face>)
+        const inlineBcFaces = resourceMappings.filter(
+            m => source.includes(`read_bc_${m.name}`)
+        );
+        if (inlineBcFaces.length > 0) {
+            composer.add(new WgslInlineBoundaryBlock(inlineBcFaces, is3D, geometry));
         }
 
         // P3: Workgroup SRAM tiling block (2D & 3D stencils, scalar / vec2 / vec4 via @tile)
@@ -106,7 +119,7 @@ export class KernelCompiler {
                 }
             }
             if (tileSpecs.length > 0) {
-                composer.add(new WgslTileBlock(tileSpecs, workgroupSize.x, workgroupSize.y, workgroupSize.z, is3D));
+                composer.add(new WgslTileBlock(tileSpecs, workgroupSize.x, workgroupSize.y, workgroupSize.z, is3D, geometry));
             }
         }
 
@@ -121,7 +134,10 @@ export class KernelCompiler {
             composer.add(new WgslGlobalBlock(globalMappings));
         }
 
-        if (mode === 'Reduction') composer.add(new WgslReductionBlock());
+        if (mode === 'Reduction') {
+            const wgThreads = workgroupSize.x * workgroupSize.y * (is3D ? workgroupSize.z : 1);
+            composer.add(new WgslReductionBlock(wgThreads));
+        }
 
         const headerCode = composer.render();
 
@@ -219,16 +235,19 @@ export class KernelCompiler {
         return { id: 'params', code: h };
     }
 
-    private getIndexingBlock(): { id: string, code: string } {
+    private getIndexingBlock(hasGeometry: boolean = false): { id: string, code: string } {
+        const g = hasGeometry ? 'HYPERCUBE_GHOSTS' : 'uniforms.ghosts';
+        const sr = hasGeometry ? 'HYPERCUBE_STRIDE_ROW' : 'uniforms.strideRow';
+        const ss = hasGeometry ? 'HYPERCUBE_SLICE_SIZE' : 'uniforms.sliceSize';
         return {
             id: 'indexing',
-            code: `fn getPhysicalNx() -> u32 { return uniforms.nx + uniforms.ghosts * 2u; }
-fn getPhysicalNy() -> u32 { return uniforms.ny + uniforms.ghosts * 2u; }
+            code: `fn getPhysicalNx() -> u32 { return uniforms.nx + ${g} * 2u; }
+fn getPhysicalNy() -> u32 { return uniforms.ny + ${g} * 2u; }
 fn getIndex(x: u32, y: u32) -> u32 {
-    return (y + uniforms.ghosts) * uniforms.strideRow + (x + uniforms.ghosts);
+    return (y + ${g}) * ${sr} + (x + ${g});
 }
 fn getIndex3D(x: u32, y: u32, z: u32) -> u32 {
-    return (z + uniforms.ghosts) * uniforms.sliceSize + (y + uniforms.ghosts) * uniforms.strideRow + (x + uniforms.ghosts);
+    return (z + ${g}) * ${ss} + (y + ${g}) * ${sr} + (x + ${g});
 }`
         };
     }

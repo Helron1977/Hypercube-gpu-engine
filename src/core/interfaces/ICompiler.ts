@@ -1,6 +1,7 @@
 import { WgslHeaderResult, PipelineMetadata, WorkgroupSize } from './ICommon';
 import { FaceMapping, GlobalMapping } from '../../infrastructure/DataContract';
 import { IUniformLayout } from './IBinding';
+import { CompileGeometrySpec } from '../../infrastructure/wgsl/WgslBlocks';
 
 /**
  * CORE: ICompiler
@@ -35,7 +36,8 @@ export interface IPipelineCache {
         workgroupSize?: WorkgroupSize,
         is3D?: boolean,
         mode?: 'Simulation' | 'Reduction',
-        entryPoint?: string
+        entryPoint?: string,
+        geometry?: CompileGeometrySpec
     ): Promise<PipelineMetadata>;
     getPipelineSync(
         ruleName: string,
@@ -43,7 +45,8 @@ export interface IPipelineCache {
         workgroupSize: WorkgroupSize,
         mode: string,
         entryPoint: string,
-        is3D?: boolean
+        is3D?: boolean,
+        geometry?: CompileGeometrySpec
     ): PipelineMetadata | undefined;
     clear(): void;
 }

@@ -285,7 +285,7 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
 
             expect(reduceSpy).toHaveBeenCalledTimes(1);
             const passedSource = reduceSpy.mock.calls[0][1];
-            expect(passedSource).toContain('atomicAdd_reduction');
+            expect(passedSource).toContain('workgroupReduceAdd');
             expect(passedSource).toContain('read_u(');
 
             engine.destroy();

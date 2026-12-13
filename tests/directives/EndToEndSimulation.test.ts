@@ -394,4 +394,79 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
         expect(sOut[4 * 16 + 2]).toBe(0.0);
         sEng.destroy();
     });
+
+    it('should execute zero-ghost inline read_bc_u (periodic + mixed physical BCs) and workgroup tree reduction on real GPU hardware', async () => {
+        // 1. Zero-ghost inline periodic wrap (no GpuBoundarySynchronizer pass at all!)
+        const inlinePeriodic = `
+            // @grid 8x4
+            // @boundary all periodic
+            // @face u scalar pingpong sync
+            // @rule adv fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                write_u(id.x, id.y, read_bc_u(i32(id.x) - 1, i32(id.y)));
+            }
+        `;
+        const pEng = await GpuCoreFactory.build('InlinePeriodicE2E', inlinePeriodic, {}, false, context);
+        const pInit = new Float32Array(8 * 4).fill(0);
+        pInit[2 * 8 + 7] = 88.0;
+        await pEng.io.writeFace('u', pInit, undefined, true);
+        await pEng.step(3); // x=7 -> 0 -> 1 -> 2 with ZERO ghost cells and ZERO BC passes!
+        const pOut = await pEng.io.readFace('u');
+        expect(pOut[2 * 8 + 2]).toBe(88.0);
+        pEng.destroy();
+
+        // 2. Zero-ghost inline mixed physical BCs: left=dirichlet 10, right=outflow, top=wall (-inner), bottom=absorbing 0.5
+        const inlineMixed = `
+            // @grid 6x6
+            // @boundary left dirichlet 10.0
+            // @boundary right outflow
+            // @boundary top wall
+            // @boundary bottom absorbing 0.5
+            // @face u scalar pingpong sync
+            // @rule probe fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let ix = i32(id.x);
+                let iy = i32(id.y);
+                var outVal = read_u(id.x, id.y);
+                if (id.x == 0u && id.y == 2u) { outVal = read_bc_u(ix - 1, iy); }
+                else if (id.x == uniforms.nx - 1u && id.y == 2u) { outVal = read_bc_u(ix + 1, iy); }
+                else if (id.y == 0u && id.x == 2u) { outVal = read_bc_u(ix, iy - 1); }
+                else if (id.y == uniforms.ny - 1u && id.x == 2u) { outVal = read_bc_u(ix, iy + 1); }
+                write_u(id.x, id.y, outVal);
+            }
+        `;
+        const mEng = await GpuCoreFactory.build('InlineMixedBcE2E', inlineMixed, {}, false, context);
+        const mInit = new Float32Array(6 * 6).fill(0);
+        mInit[2 * 6 + 5] = 7.0;
+        mInit[0 * 6 + 2] = 4.0;
+        mInit[5 * 6 + 2] = 8.0;
+        await mEng.io.writeFace('u', mInit, undefined, true);
+        await mEng.step(1);
+
+        const mOut = await mEng.io.readFace('u');
+        expect(mOut[2 * 6 + 0]).toBe(10.0);
+        expect(mOut[2 * 6 + 5]).toBe(7.0);
+        expect(mOut[0 * 6 + 2]).toBe(-4.0);
+        expect(mOut[5 * 6 + 2]).toBe(4.0);
+        mEng.destroy();
+
+        // 3. Workgroup SRAM tree reduction exact sum on 64x64 grid
+        const sumWgsl = `
+            // @grid 64x64
+            // @face u scalar pingpong sync
+            // @rule noop fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
+        `;
+        const rEng = await GpuCoreFactory.build('WorkgroupReduceE2E', sumWgsl, {}, false, context);
+        const rInit = new Float32Array(64 * 64).fill(1.5); // exact sum = 4096 * 1.5 = 6144.0
+        await rEng.io.writeFace('u', rInit, undefined, true);
+        const total = await rEng.io.sumField('u');
+        expect(total).toBeCloseTo(6144.0, 2);
+        rEng.destroy();
+    });
 });

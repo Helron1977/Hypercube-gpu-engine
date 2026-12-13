@@ -10,6 +10,7 @@ import { IPhysicalMapper } from './interfaces/IPhysicalMapper';
 
 import { Reduction } from '../mechanics/Reduction';
 import { PipelineCache } from '../compiler/PipelineCache';
+import { CompileGeometrySpec } from '../infrastructure/wgsl/WgslBlocks';
 import { GpuBoundarySynchronizer } from '../topology/GpuBoundarySynchronizer';
 import { DataContract } from '../infrastructure/DataContract';
 import { ShapeSubsystem } from './ShapeSubsystem';
@@ -192,7 +193,7 @@ export class GpuDispatcher {
                 if (!pipeline) {
                     const entryPoint = ruleDef.entryPoint || 'main';
                     pipeline = this.pipelineCache.getPipelineSync(
-                        ruleDef.type, source, this.workgroupSize, 'Simulation', entryPoint, this.dataContract.requirements.is3D
+                        ruleDef.type, source, this.workgroupSize, 'Simulation', entryPoint, this.dataContract.requirements.is3D, this.buildGeometrySpec()
                     );
 
                     if (!pipeline) {
@@ -262,8 +263,26 @@ export class GpuDispatcher {
         return Promise.all(promises);
     }
 
+    public buildGeometrySpec(): CompileGeometrySpec | undefined {
+        const layout = this.buffer?.layout;
+        const dims = this.vGrid?.dimensions;
+        if (!layout || !dims) return undefined;
+        const isMonoChunk = this.vGrid.chunks.length === 1;
+        return {
+            strideRow: layout.strideRow,
+            sliceSize: layout.sliceSize,
+            strideFace: layout.strideFace,
+            ghosts: this.dataContract.ghostCells,
+            nx: isMonoChunk ? dims.nx : undefined,
+            ny: isMonoChunk ? dims.ny : undefined,
+            nz: isMonoChunk ? (dims.nz || 1) : undefined,
+            isMonoChunk,
+            boundaries: (this.vGrid.config?.boundaries || {}) as any
+        };
+    }
+
     public getPipelineSync(ruleName: string, source: string, mode: 'Simulation' | 'Reduction' = 'Simulation', entryPoint: string = 'main'): PipelineMetadata | undefined {
-        return this.pipelineCache.getPipelineSync(ruleName, source, this.workgroupSize, mode, entryPoint, this.dataContract.requirements.is3D);
+        return this.pipelineCache.getPipelineSync(ruleName, source, this.workgroupSize, mode, entryPoint, this.dataContract.requirements.is3D, this.buildGeometrySpec());
     }
 
     public async getPipeline(
@@ -291,7 +310,8 @@ export class GpuDispatcher {
             this.workgroupSize,
             this.dataContract.requirements.is3D,
             mode,
-            entryPoint
+            entryPoint,
+            this.buildGeometrySpec()
         );
     }
 

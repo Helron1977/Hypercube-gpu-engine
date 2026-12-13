@@ -277,6 +277,28 @@ export class GpuIoSubsystem {
     }
 
     /**
+     * Computes the exact sum of a scalar field on GPU using hierarchical workgroup SRAM tree reduction.
+     */
+    public async sumField(faceName: string): Promise<number> {
+        this.validateFace(faceName);
+        const is3D = !!this.vGrid.dataContract.requirements.is3D;
+        const source = is3D
+            ? `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    var val = 0.0;
+    if (id.x < uniforms.nx && id.y < uniforms.ny && id.z < uniforms.nz) { val = read_${faceName}(id.x, id.y, id.z); }
+    workgroupReduceAdd(0u, lid, val, uniforms.params[7u]);
+}`
+            : `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    var val = 0.0;
+    if (id.x < uniforms.nx && id.y < uniforms.ny) { val = read_${faceName}(id.x, id.y); }
+    workgroupReduceAdd(0u, lid, val, uniforms.params[7u]);
+}`;
+        return this.reduceField(faceName, source);
+    }
+
+    /**
      * Returns diagnostic stats for a field (min, max, avg, hasNaN).
      */
     public async getFieldStats(faceName: string, chunkId: string = ChunkId.FIRST): Promise<{ min: number, max: number, avg: number, hasNaN: boolean }> {

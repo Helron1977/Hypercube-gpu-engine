@@ -1,4 +1,23 @@
 import { WgslBlock } from './WgslComposer';
+import { BoundarySide } from '../types';
+
+/**
+ * Compile-time geometry specialization metadata for zero-overhead stride/boundary folding.
+ */
+export interface CompileGeometrySpec {
+    strideRow: number;
+    sliceSize: number;
+    strideFace: number;
+    ghosts: number;
+    nx?: number;
+    ny?: number;
+    nz?: number;
+    isMonoChunk?: boolean;
+    boundaries?: Record<string, BoundarySide | undefined>;
+}
+
+const isPow2 = (n: number): boolean => n > 0 && (n & (n - 1)) === 0;
+const f32Lit = (n: number): string => (Number.isInteger(n) ? `${n}.0` : String(n));
 
 /**
  * Standard data interface for WGSL face and global mappings.
@@ -13,29 +32,44 @@ export interface ShaderResourceMapping {
 }
 
 /**
- * Hardware workgroup sizing constants.
+ * Hardware workgroup sizing, boundary IDs, and optional compile-time geometry constants.
  */
 export class WgslConstantsBlock implements WgslBlock {
     readonly id = 'constants';
     readonly code: string;
 
-    constructor(x: number = 8, y: number = 8, z: number = 1) {
-        this.code =
-            `const HYPERCUBE_WG_X: u32 = ${x}u;\n` +
-            `const HYPERCUBE_WG_Y: u32 = ${y}u;\n` +
-            `const HYPERCUBE_WG_Z: u32 = ${z}u;\n` +
-            `const BOUNDARY_JOINT: u32 = 0u;\n` +
-            `const BOUNDARY_CONTINUITY: u32 = 1u;\n` +
-            `const BOUNDARY_PERIODIC: u32 = 1u;\n` +
-            `const BOUNDARY_WALL: u32 = 2u;\n` +
-            `const BOUNDARY_INFLOW: u32 = 3u;\n` +
-            `const BOUNDARY_OUTFLOW: u32 = 4u;\n` +
-            `const BOUNDARY_SYMMETRY: u32 = 5u;\n` +
-            `const BOUNDARY_ABSORBING: u32 = 6u;\n` +
-            `const BOUNDARY_CLAMPED: u32 = 7u;\n` +
-            `const BOUNDARY_DIRICHLET: u32 = 8u;\n` +
-            `const BOUNDARY_NEUMANN: u32 = 9u;\n` +
-            `const BOUNDARY_MOVING_WALL: u32 = 10u;`;
+    constructor(x: number = 8, y: number = 8, z: number = 1, geometry?: CompileGeometrySpec) {
+        const lines = [
+            `const HYPERCUBE_WG_X: u32 = ${x}u;`,
+            `const HYPERCUBE_WG_Y: u32 = ${y}u;`,
+            `const HYPERCUBE_WG_Z: u32 = ${z}u;`,
+            `const BOUNDARY_JOINT: u32 = 0u;`,
+            `const BOUNDARY_CONTINUITY: u32 = 1u;`,
+            `const BOUNDARY_PERIODIC: u32 = 1u;`,
+            `const BOUNDARY_WALL: u32 = 2u;`,
+            `const BOUNDARY_INFLOW: u32 = 3u;`,
+            `const BOUNDARY_OUTFLOW: u32 = 4u;`,
+            `const BOUNDARY_SYMMETRY: u32 = 5u;`,
+            `const BOUNDARY_ABSORBING: u32 = 6u;`,
+            `const BOUNDARY_CLAMPED: u32 = 7u;`,
+            `const BOUNDARY_DIRICHLET: u32 = 8u;`,
+            `const BOUNDARY_NEUMANN: u32 = 9u;`,
+            `const BOUNDARY_MOVING_WALL: u32 = 10u;`
+        ];
+
+        if (geometry) {
+            lines.push(`const HYPERCUBE_GHOSTS: u32 = ${geometry.ghosts}u;`);
+            lines.push(`const HYPERCUBE_STRIDE_ROW: u32 = ${geometry.strideRow}u;`);
+            lines.push(`const HYPERCUBE_SLICE_SIZE: u32 = ${geometry.sliceSize}u;`);
+            lines.push(`const HYPERCUBE_STRIDE_FACE: u32 = ${geometry.strideFace}u;`);
+            if (geometry.isMonoChunk && geometry.nx && geometry.ny) {
+                lines.push(`const HYPERCUBE_NX: u32 = ${geometry.nx}u;`);
+                lines.push(`const HYPERCUBE_NY: u32 = ${geometry.ny}u;`);
+                lines.push(`const HYPERCUBE_NZ: u32 = ${geometry.nz || 1}u;`);
+            }
+        }
+
+        this.code = lines.join('\n');
     }
 }
 
@@ -88,9 +122,10 @@ export class WgslAccessorBlock implements WgslBlock {
     readonly id = 'accessors';
     readonly code: string;
 
-    constructor(faces: ShaderResourceMapping[], is3D: boolean) {
+    constructor(faces: ShaderResourceMapping[], is3D: boolean, hasGeometry: boolean = false) {
         const sig = is3D ? `x: u32, y: u32, z: u32` : `x: u32, y: u32`;
         const indexCall = is3D ? `getIndex3D(x, y, z)` : `getIndex(x, y)`;
+        const sfExpr = hasGeometry ? 'HYPERCUBE_STRIDE_FACE' : 'uniforms.strideFace';
         const lines: string[] = [];
         faces.forEach(f => {
             const isAtomic = f.type?.startsWith('atomic');
@@ -112,7 +147,7 @@ export class WgslAccessorBlock implements WgslBlock {
 
                 availableSuffixes.forEach(s => {
                     const ptrIdx = `uniforms.faces[${f.pointerOffset + sIdx}u]`;
-                    const fullPtr = `${ptrIdx} * uniforms.strideFace + ${indexCall}`;
+                    const fullPtr = `${ptrIdx} * ${sfExpr} + ${indexCall}`;
 
                     if (isAtomic) {
                         lines.push(`fn read_${f.name}_${s}(${sig}) -> f32 { return bitcast<f32>(atomicLoad(&sync_pipe[${fullPtr}])); }`);
@@ -122,7 +157,7 @@ export class WgslAccessorBlock implements WgslBlock {
                             lines.push(`fn atomicAdd_${f.name}_${s}(${sig}, val: f32) { atomicAdd(&sync_pipe[${fullPtr}], i32(val)); }`);
                         }
                     } else if (comp > 1) {
-                        const offset = `(${ptrIdx} + d) * uniforms.strideFace + ${indexCall}`;
+                        const offset = `(${ptrIdx} + d) * ${sfExpr} + ${indexCall}`;
                         lines.push(`fn read_${f.name}_${s}(${sig}, d: u32) -> f32 { return main_pipe[${offset}]; }`);
                         lines.push(`fn write_${f.name}_${s}(${sig}, d: u32, val: f32) { main_pipe[${offset}] = val; }`);
                     } else {
@@ -137,8 +172,8 @@ export class WgslAccessorBlock implements WgslBlock {
             const writeOffset = (f.numSlots > 1) ? '1u' : '0u';
             const ptrWrite = `uniforms.faces[${f.pointerOffset}u + ${writeOffset}]`;
 
-            const fullPtrRead = `${ptrRead} * uniforms.strideFace + ${indexCall}`;
-            const fullPtrWrite = `${ptrWrite} * uniforms.strideFace + ${indexCall}`;
+            const fullPtrRead = `${ptrRead} * ${sfExpr} + ${indexCall}`;
+            const fullPtrWrite = `${ptrWrite} * ${sfExpr} + ${indexCall}`;
 
             if (isAtomic) {
                 lines.push(`fn read_${f.name}(${sig}) -> f32 { return bitcast<f32>(atomicLoad(&sync_pipe[${fullPtrRead}])); }`);
@@ -148,8 +183,8 @@ export class WgslAccessorBlock implements WgslBlock {
                     lines.push(`fn atomicAdd_${f.name}(${sig}, val: f32) { atomicAdd(&sync_pipe[${fullPtrRead}], i32(val)); }`);
                 }
             } else if (comp > 1) {
-                const offsetR = `(${ptrRead} + d) * uniforms.strideFace + ${indexCall}`;
-                const offsetW = `(${ptrWrite} + d) * uniforms.strideFace + ${indexCall}`;
+                const offsetR = `(${ptrRead} + d) * ${sfExpr} + ${indexCall}`;
+                const offsetW = `(${ptrWrite} + d) * ${sfExpr} + ${indexCall}`;
                 lines.push(`fn read_${f.name}(${sig}, d: u32) -> f32 { return main_pipe[${offsetR}]; }`);
                 lines.push(`fn write_${f.name}(${sig}, d: u32, val: f32) { main_pipe[${offsetW}] = val; }`);
             } else {
@@ -230,17 +265,45 @@ export class WgslGlobalBlock implements WgslBlock {
 }
 
 /**
- * Specialized block for Reduction mechanics.
+ * Specialized block for Reduction mechanics with workgroup SRAM tree reduction.
  */
 export class WgslReductionBlock implements WgslBlock {
     readonly id = 'reduction';
-    readonly code = `
+    readonly code: string;
+
+    constructor(wgThreads: number = 64) {
+        const size = Math.max(1, wgThreads);
+        // Compute largest power of 2 <= size for tree reduction stride
+        let initStride = 1;
+        while ((initStride << 1) <= size) initStride <<= 1;
+        const startStride = initStride === size ? (size >> 1) : initStride;
+
+        this.code = `
 @group(0) @binding(1) var<storage, read_write> reduction_results: array<atomic<i32>>;
+var<workgroup> _hc_reduce_sram: array<f32, ${size}>;
 
 fn atomicAdd_reduction(idx: u32, val: f32, scale: f32) {
     atomicAdd(&reduction_results[idx], i32(val * scale));
 }
-    `;
+
+fn workgroupReduceAdd(idx: u32, lid: u32, val: f32, scale: f32) {
+    _hc_reduce_sram[lid] = val;
+    workgroupBarrier();
+    var stride = ${startStride}u;
+    loop {
+        if (stride == 0u) { break; }
+        if (lid < stride && (lid + stride) < ${size}u) {
+            _hc_reduce_sram[lid] = _hc_reduce_sram[lid] + _hc_reduce_sram[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid == 0u) {
+        atomicAdd(&reduction_results[idx], i32(_hc_reduce_sram[0u] * scale));
+    }
+}
+`;
+    }
 }
 
 /**
@@ -250,9 +313,10 @@ export class WgslVec4AccessorBlock implements WgslBlock {
     readonly id = 'vec4_accessors';
     readonly code: string;
 
-    constructor(faces: ShaderResourceMapping[], is3D: boolean) {
+    constructor(faces: ShaderResourceMapping[], is3D: boolean, hasGeometry: boolean = false) {
         const sig = is3D ? `x: u32, y: u32, z: u32` : `x: u32, y: u32`;
         const indexCall = is3D ? `getIndex3D(x, y, z)` : `getIndex(x, y)`;
+        const sfExpr = hasGeometry ? 'HYPERCUBE_STRIDE_FACE' : 'uniforms.strideFace';
         const lines: string[] = [];
 
         for (const f of faces) {
@@ -263,11 +327,11 @@ export class WgslVec4AccessorBlock implements WgslBlock {
 
             lines.push(
 `fn read4_${f.name}(${sig}) -> vec4<f32> {
-    let base = ${ptrRead} * uniforms.strideFace + ${indexCall};
+    let base = ${ptrRead} * ${sfExpr} + ${indexCall};
     return vec4<f32>(main_pipe[base], main_pipe[base + 1u], main_pipe[base + 2u], main_pipe[base + 3u]);
 }
 fn write4_${f.name}(${sig}, val: vec4<f32>) {
-    let base = ${ptrWrite} * uniforms.strideFace + ${indexCall};
+    let base = ${ptrWrite} * ${sfExpr} + ${indexCall};
     main_pipe[base] = val.x;
     main_pipe[base + 1u] = val.y;
     main_pipe[base + 2u] = val.z;
@@ -277,6 +341,210 @@ fn write4_${f.name}(${sig}, val: vec4<f32>) {
         }
 
         this.code = lines.join('\n');
+    }
+}
+
+/**
+ * Zero-barrier inline boundary-safe accessors (read_bc_<face>).
+ * In mono-chunk mode with ghosts === 0, evaluates periodic/physical BCs inline (0 separate passes).
+ * In ghost-padded / multi-chunk mode (ghosts > 0), reads directly from the synchronized ghost shell.
+ */
+export class WgslInlineBoundaryBlock implements WgslBlock {
+    readonly id = 'inline_boundaries';
+    readonly code: string;
+
+    constructor(faces: ShaderResourceMapping[], is3D: boolean, geometry?: CompileGeometrySpec) {
+        const hasGeometry = !!geometry;
+        const sfExpr = hasGeometry ? 'HYPERCUBE_STRIDE_FACE' : 'uniforms.strideFace';
+        const srExpr = hasGeometry ? 'HYPERCUBE_STRIDE_ROW' : 'uniforms.strideRow';
+        const ssExpr = hasGeometry ? 'HYPERCUBE_SLICE_SIZE' : 'uniforms.sliceSize';
+        const gExpr = hasGeometry ? 'HYPERCUBE_GHOSTS' : 'uniforms.ghosts';
+        const lines: string[] = [];
+
+        const useInlineZeroGhost = !!(geometry && geometry.isMonoChunk && geometry.ghosts === 0 && geometry.nx && geometry.ny);
+        const bounds = geometry?.boundaries || {};
+
+        const sideFor = (name: string): BoundarySide => bounds[name] || bounds.all || { role: 'wall' };
+        const sideVal = (s: BoundarySide): number => {
+            if (s.value === undefined) return 0;
+            return Array.isArray(s.value) ? (s.value[0] ?? 0) : s.value;
+        };
+
+        const emitAxisBc = (
+            coordIn: string,
+            coordOut: string,
+            extent: number,
+            negSide: BoundarySide,
+            posSide: BoundarySide
+        ): string[] => {
+            const stmts: string[] = [];
+            const negRole = negSide.role || 'wall';
+            const posRole = posSide.role || 'wall';
+            const negVal = sideVal(negSide);
+            const posVal = sideVal(posSide);
+            const wrapExpr = isPow2(extent)
+                ? `i32(u32(${coordIn}) & ${extent - 1}u)`
+                : `(((${coordIn}) % ${extent}) + ${extent}) % ${extent}`;
+
+            // Negative boundary (coord < 0)
+            switch (negRole) {
+                case 'dirichlet':
+                case 'inflow':
+                case 'moving_wall':
+                    stmts.push(`    if (${coordIn} < 0) { return ${f32Lit(negVal)}; }`);
+                    break;
+                case 'periodic':
+                    stmts.push(`    if (${coordIn} < 0) { ${coordOut} = ${wrapExpr}; }`);
+                    break;
+                case 'outflow':
+                case 'clamped':
+                    stmts.push(`    if (${coordIn} < 0) { ${coordOut} = 0; }`);
+                    break;
+                case 'neumann':
+                    stmts.push(`    if (${coordIn} < 0) { ${coordOut} = 0; bias = bias + f32(-${coordIn}) * ${f32Lit(negVal)}; }`);
+                    break;
+                case 'symmetry': {
+                    const fac = negSide.factor ?? 1.0;
+                    stmts.push(`    if (${coordIn} < 0) { ${coordOut} = min(${extent - 1}, -1 - ${coordIn});${fac !== 1.0 ? ` factor = factor * ${f32Lit(fac)};` : ''} }`);
+                    break;
+                }
+                case 'absorbing': {
+                    const fac = negSide.factor ?? 0.0;
+                    stmts.push(`    if (${coordIn} < 0) { ${coordOut} = 0; factor = factor * ${f32Lit(fac)}; bias = bias + ${f32Lit(negVal)}; }`);
+                    break;
+                }
+                case 'wall':
+                default: {
+                    const fac = negSide.factor ?? -1.0;
+                    stmts.push(`    if (${coordIn} < 0) { ${coordOut} = min(${extent - 1}, -1 - ${coordIn}); factor = factor * ${f32Lit(fac)}; bias = bias + ${f32Lit(2 * negVal)}; }`);
+                    break;
+                }
+            }
+
+            // Positive boundary (coord >= extent)
+            switch (posRole) {
+                case 'dirichlet':
+                case 'inflow':
+                case 'moving_wall':
+                    stmts.push(`    if (${coordIn} >= ${extent}) { return ${f32Lit(posVal)}; }`);
+                    break;
+                case 'periodic':
+                    stmts.push(`    if (${coordIn} >= ${extent}) { ${coordOut} = ${wrapExpr}; }`);
+                    break;
+                case 'outflow':
+                case 'clamped':
+                    stmts.push(`    if (${coordIn} >= ${extent}) { ${coordOut} = ${extent - 1}; }`);
+                    break;
+                case 'neumann':
+                    stmts.push(`    if (${coordIn} >= ${extent}) { ${coordOut} = ${extent - 1}; bias = bias + f32(${coordIn} - ${extent - 1}) * ${f32Lit(posVal)}; }`);
+                    break;
+                case 'symmetry': {
+                    const fac = posSide.factor ?? 1.0;
+                    stmts.push(`    if (${coordIn} >= ${extent}) { ${coordOut} = max(0, ${2 * extent - 1} - ${coordIn});${fac !== 1.0 ? ` factor = factor * ${f32Lit(fac)};` : ''} }`);
+                    break;
+                }
+                case 'absorbing': {
+                    const fac = posSide.factor ?? 0.0;
+                    stmts.push(`    if (${coordIn} >= ${extent}) { ${coordOut} = ${extent - 1}; factor = factor * ${f32Lit(fac)}; bias = bias + ${f32Lit(posVal)}; }`);
+                    break;
+                }
+                case 'wall':
+                default: {
+                    const fac = posSide.factor ?? -1.0;
+                    stmts.push(`    if (${coordIn} >= ${extent}) { ${coordOut} = max(0, ${2 * extent - 1} - ${coordIn}); factor = factor * ${f32Lit(fac)}; bias = bias + ${f32Lit(2 * posVal)}; }`);
+                    break;
+                }
+            }
+
+            return stmts;
+        };
+
+        for (const f of faces) {
+            if (f.type?.startsWith('atomic') || (f.numComponents || 1) > 1) continue;
+            const ptrRead = `uniforms.faces[${f.pointerOffset}u]`;
+
+            if (!useInlineZeroGhost) {
+                if (is3D) {
+                    lines.push(
+`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> f32 {
+    let g = i32(${gExpr});
+    return main_pipe[${ptrRead} * ${sfExpr} + u32(iz + g) * ${ssExpr} + u32(iy + g) * ${srExpr} + u32(ix + g)];
+}`
+                    );
+                } else {
+                    lines.push(
+`fn read_bc_${f.name}(ix: i32, iy: i32) -> f32 {
+    let g = i32(${gExpr});
+    return main_pipe[${ptrRead} * ${sfExpr} + u32(iy + g) * ${srExpr} + u32(ix + g)];
+}`
+                    );
+                }
+                continue;
+            }
+
+            const nx = geometry!.nx!;
+            const ny = geometry!.ny!;
+            const nz = geometry!.nz || 1;
+            const left = sideFor('left');
+            const right = sideFor('right');
+            const top = sideFor('top');
+            const bottom = sideFor('bottom');
+            const front = sideFor('front');
+            const back = sideFor('back');
+
+            const allPeriodic2D = left.role === 'periodic' && right.role === 'periodic' && top.role === 'periodic' && bottom.role === 'periodic';
+            const allPeriodic3D = allPeriodic2D && front.role === 'periodic' && back.role === 'periodic';
+
+            if (!is3D && allPeriodic2D) {
+                const wx = isPow2(nx) ? `u32(ix) & ${nx - 1}u` : `u32(((ix % ${nx}) + ${nx}) % ${nx})`;
+                const wy = isPow2(ny) ? `u32(iy) & ${ny - 1}u` : `u32(((iy % ${ny}) + ${ny}) % ${ny})`;
+                lines.push(
+`fn read_bc_${f.name}(ix: i32, iy: i32) -> f32 {
+    let rx = ${wx};
+    let ry = ${wy};
+    return main_pipe[${ptrRead} * ${sfExpr} + ry * ${srExpr} + rx];
+}`
+                );
+            } else if (is3D && allPeriodic3D) {
+                const wx = isPow2(nx) ? `u32(ix) & ${nx - 1}u` : `u32(((ix % ${nx}) + ${nx}) % ${nx})`;
+                const wy = isPow2(ny) ? `u32(iy) & ${ny - 1}u` : `u32(((iy % ${ny}) + ${ny}) % ${ny})`;
+                const wz = isPow2(nz) ? `u32(iz) & ${nz - 1}u` : `u32(((iz % ${nz}) + ${nz}) % ${nz})`;
+                lines.push(
+`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> f32 {
+    let rx = ${wx};
+    let ry = ${wy};
+    let rz = ${wz};
+    return main_pipe[${ptrRead} * ${sfExpr} + rz * ${ssExpr} + ry * ${srExpr} + rx];
+}`
+                );
+            } else if (!is3D) {
+                const body = [
+                    `    var rx = ix;`,
+                    `    var ry = iy;`,
+                    `    var factor = 1.0;`,
+                    `    var bias = 0.0;`,
+                    ...emitAxisBc('ix', 'rx', nx, left, right),
+                    ...emitAxisBc('iy', 'ry', ny, top, bottom),
+                    `    return main_pipe[${ptrRead} * ${sfExpr} + u32(ry) * ${srExpr} + u32(rx)] * factor + bias;`
+                ].join('\n');
+                lines.push(`fn read_bc_${f.name}(ix: i32, iy: i32) -> f32 {\n${body}\n}`);
+            } else {
+                const body = [
+                    `    var rx = ix;`,
+                    `    var ry = iy;`,
+                    `    var rz = iz;`,
+                    `    var factor = 1.0;`,
+                    `    var bias = 0.0;`,
+                    ...emitAxisBc('ix', 'rx', nx, left, right),
+                    ...emitAxisBc('iy', 'ry', ny, top, bottom),
+                    ...emitAxisBc('iz', 'rz', nz, front, back),
+                    `    return main_pipe[${ptrRead} * ${sfExpr} + u32(rz) * ${ssExpr} + u32(ry) * ${srExpr} + u32(rx)] * factor + bias;`
+                ].join('\n');
+                lines.push(`fn read_bc_${f.name}(ix: i32, iy: i32, iz: i32) -> f32 {\n${body}\n}`);
+            }
+        }
+
+        this.code = lines.join('\n\n');
     }
 }
 
@@ -302,10 +570,21 @@ export class WgslTileBlock implements WgslBlock {
         wgX: number = 8,
         wgY: number = 8,
         wgZ: number = 1,
-        is3D: boolean = false
+        is3D: boolean = false,
+        geometry?: CompileGeometrySpec
     ) {
         const blocks: string[] = [];
         let totalSramBytes = 0;
+        const hasGeometry = !!geometry;
+        const sfExpr = hasGeometry ? 'HYPERCUBE_STRIDE_FACE' : 'uniforms.strideFace';
+        const srExpr = hasGeometry ? 'HYPERCUBE_STRIDE_ROW' : 'uniforms.strideRow';
+        const ssExpr = hasGeometry ? 'HYPERCUBE_SLICE_SIZE' : 'uniforms.sliceSize';
+        const gExpr = hasGeometry ? 'HYPERCUBE_GHOSTS' : 'uniforms.ghosts';
+        const bounds = geometry?.boundaries || {};
+        const isZeroGhostPeriodic = !!(
+            geometry && geometry.isMonoChunk && geometry.ghosts === 0 && geometry.nx && geometry.ny &&
+            (bounds.all?.role === 'periodic' || (bounds.left?.role === 'periodic' && bounds.right?.role === 'periodic' && bounds.top?.role === 'periodic' && bounds.bottom?.role === 'periodic'))
+        );
 
         for (const t of tiles) {
             const f = t.face;
@@ -336,6 +615,12 @@ export class WgslTileBlock implements WgslBlock {
                     : `vec4<f32>(main_pipe[baseSlot * sf + cellOff], main_pipe[(baseSlot + 1u) * sf + cellOff], main_pipe[(baseSlot + 2u) * sf + cellOff], main_pipe[(baseSlot + 3u) * sf + cellOff])`;
 
             if (is3D) {
+                const nx = geometry?.nx || 0;
+                const ny = geometry?.ny || 0;
+                const nz = geometry?.nz || 0;
+                const pxExpr = isZeroGhostPeriodic && isPow2(nx) ? `u32(wgOriginX + tx) & ${nx - 1}u` : `u32(clamp(wgOriginX + tx + g, 0, pNx - 1))`;
+                const pyExpr = isZeroGhostPeriodic && isPow2(ny) ? `u32(wgOriginY + ty) & ${ny - 1}u` : `u32(clamp(wgOriginY + ty + g, 0, pNy - 1))`;
+                const pzExpr = isZeroGhostPeriodic && isPow2(nz) ? `u32(wgOriginZ + tz) & ${nz - 1}u` : `u32(clamp(wgOriginZ + tz + g, 0, pNz - 1))`;
                 blocks.push(
 `const HYPERCUBE_TILE_HALO_${f}: u32 = ${h}u;
 const HYPERCUBE_TILE_W_${f}: u32 = ${tileW}u;
@@ -348,21 +633,21 @@ fn load_tile_${f}(lid: vec3<u32>, gid: vec3<u32>) {
     let wgOriginY = i32(gid.y) - i32(lid.y) - ${h};
     let wgOriginZ = i32(gid.z) - i32(lid.z) - ${h};
     let tid = lid.z * ${wgX * wgY}u + lid.y * ${wgX}u + lid.x;
-    let g = i32(uniforms.ghosts);
+    let g = i32(${gExpr});
     let pNx = i32(uniforms.nx) + 2 * g;
     let pNy = i32(uniforms.ny) + 2 * g;
     let pNz = i32(uniforms.nz) + 2 * g;
     let baseSlot = uniforms.faces[${t.pointerOffset}u];
-    let sf = uniforms.strideFace;
+    let sf = ${sfExpr};
     for (var idx = tid; idx < ${totalElems}u; idx = idx + ${threadsPerWg}u) {
         let tz = i32(idx / ${tileSlice}u);
         let rem = idx % ${tileSlice}u;
         let ty = i32(rem / ${tileW}u);
         let tx = i32(rem % ${tileW}u);
-        let px = clamp(wgOriginX + tx + g, 0, pNx - 1);
-        let py = clamp(wgOriginY + ty + g, 0, pNy - 1);
-        let pz = clamp(wgOriginZ + tz + g, 0, pNz - 1);
-        let cellOff = u32(pz) * uniforms.sliceSize + u32(py) * uniforms.strideRow + u32(px);
+        let px = ${pxExpr};
+        let py = ${pyExpr};
+        let pz = ${pzExpr};
+        let cellOff = pz * ${ssExpr} + py * ${srExpr} + px;
         _hc_tile_${f}[idx] = ${loadExpr};
     }
     workgroupBarrier();
@@ -376,6 +661,10 @@ fn read_tile_${f}(lid: vec3<u32>, dx: i32, dy: i32, dz: i32) -> ${elemType} {
 }`
                 );
             } else {
+                const nx = geometry?.nx || 0;
+                const ny = geometry?.ny || 0;
+                const pxExpr = isZeroGhostPeriodic && isPow2(nx) ? `u32(wgOriginX + tx) & ${nx - 1}u` : `u32(clamp(wgOriginX + tx + g, 0, pNx - 1))`;
+                const pyExpr = isZeroGhostPeriodic && isPow2(ny) ? `u32(wgOriginY + ty) & ${ny - 1}u` : `u32(clamp(wgOriginY + ty + g, 0, pNy - 1))`;
                 blocks.push(
 `const HYPERCUBE_TILE_HALO_${f}: u32 = ${h}u;
 const HYPERCUBE_TILE_W_${f}: u32 = ${tileW}u;
@@ -386,17 +675,17 @@ fn load_tile_${f}(lid: vec2<u32>, gid: vec2<u32>) {
     let wgOriginX = i32(gid.x) - i32(lid.x) - ${h};
     let wgOriginY = i32(gid.y) - i32(lid.y) - ${h};
     let tid = lid.y * ${wgX}u + lid.x;
-    let g = i32(uniforms.ghosts);
+    let g = i32(${gExpr});
     let pNx = i32(uniforms.nx) + 2 * g;
     let pNy = i32(uniforms.ny) + 2 * g;
     let baseSlot = uniforms.faces[${t.pointerOffset}u];
-    let sf = uniforms.strideFace;
+    let sf = ${sfExpr};
     for (var idx = tid; idx < ${totalElems}u; idx = idx + ${threadsPerWg}u) {
         let tx = i32(idx % ${tileW}u);
         let ty = i32(idx / ${tileW}u);
-        let px = clamp(wgOriginX + tx + g, 0, pNx - 1);
-        let py = clamp(wgOriginY + ty + g, 0, pNy - 1);
-        let cellOff = u32(py) * uniforms.strideRow + u32(px);
+        let px = ${pxExpr};
+        let py = ${pyExpr};
+        let cellOff = py * ${srExpr} + px;
         _hc_tile_${f}[idx] = ${loadExpr};
     }
     workgroupBarrier();

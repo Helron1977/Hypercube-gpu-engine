@@ -1,7 +1,7 @@
 import { PipelineMetadata, WorkgroupSize } from '../core/interfaces/ICommon';
 import { IPipelineCache } from '../core/interfaces/ICompiler';
 import { WgslHasher } from '../gpu/WgslHasher';
-import { KernelCompiler } from './KernelCompiler';
+import { KernelCompiler, CompileGeometrySpec } from './KernelCompiler';
 import { FaceMapping, GlobalMapping } from '../infrastructure/DataContract';
 import { IUniformLayout } from '../core/interfaces/IBinding';
 
@@ -20,6 +20,14 @@ export class PipelineCache implements IPipelineCache {
         this.compiler = new KernelCompiler();
     }
 
+    private buildGeomKey(geometry?: CompileGeometrySpec): string {
+        if (!geometry) return '';
+        const bKey = geometry.isMonoChunk && geometry.ghosts === 0 && geometry.boundaries
+            ? JSON.stringify(geometry.boundaries)
+            : '';
+        return `_g${geometry.ghosts}_${geometry.strideRow}_${geometry.sliceSize}_${geometry.strideFace}_${geometry.nx || 0}x${geometry.ny || 0}x${geometry.nz || 0}_${geometry.isMonoChunk ? 1 : 0}_${bKey}`;
+    }
+
     /**
      * Synchronous check for hot-path optimization.
      */
@@ -29,10 +37,11 @@ export class PipelineCache implements IPipelineCache {
         workgroupSize: WorkgroupSize,
         mode: string,
         entryPoint: string,
-        is3D: boolean = false
+        is3D: boolean = false,
+        geometry?: CompileGeometrySpec
     ): PipelineMetadata | undefined {
         const wgKey = `${workgroupSize.x}-${workgroupSize.y}-${workgroupSize.z}`;
-        const inputKey = `${ruleName}_${WgslHasher.computeHash(source)}_${wgKey}_${is3D ? '3d' : '2d'}_${mode}_${entryPoint}`;
+        const inputKey = `${ruleName}_${WgslHasher.computeHash(source)}_${wgKey}_${is3D ? '3d' : '2d'}_${mode}_${entryPoint}${this.buildGeomKey(geometry)}`;
         return this.pipelines.get(inputKey);
     }
 
@@ -50,7 +59,8 @@ export class PipelineCache implements IPipelineCache {
         workgroupSize: WorkgroupSize = { x: 8, y: 8, z: 1 },
         is3D: boolean = false,
         mode: 'Simulation' | 'Reduction' = 'Simulation',
-        entryPoint: string = 'main'
+        entryPoint: string = 'main',
+        geometry?: CompileGeometrySpec
     ): Promise<PipelineMetadata> {
 
         if (this.currentDevice !== device) {
@@ -60,12 +70,13 @@ export class PipelineCache implements IPipelineCache {
 
         // 0. Fast-path cache lookup (avoid full compilation if source and config are identical)
         const wgKey = `${workgroupSize.x}-${workgroupSize.y}-${workgroupSize.z}`;
-        const inputKey = `${ruleName}_${WgslHasher.computeHash(source)}_${wgKey}_${is3D ? '3d' : '2d'}_${mode}_${entryPoint}`;
+        const geomKey = this.buildGeomKey(geometry);
+        const inputKey = `${ruleName}_${WgslHasher.computeHash(source)}_${wgKey}_${is3D ? '3d' : '2d'}_${mode}_${entryPoint}${geomKey}`;
         const fastCached = this.pipelines.get(inputKey);
         if (fastCached) return fastCached;
         const compilationResult = this.compiler.compile(
             ruleName, source, faces, layout as any, globals,
-            paramNames, workgroupSize, is3D, false, mode, entryPoint
+            paramNames, workgroupSize, is3D, false, mode, entryPoint, geometry
         );
 
         // 2. Structural Caching
