@@ -11,7 +11,7 @@ import {
     VirtualGrid,
     ParityManager,
     MasterBuffer,
-    UniformStaging,
+    UniformRing,
     GpuCoreFactory,
     HypercubeGPUContext,
     LogicalPartitionMapper
@@ -37,7 +37,7 @@ describe('Optimizations P3–P6 Certification (TDD)', () => {
 
         it('should emit valid var<workgroup> SRAM tiling helpers when @tile is declared', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [
                 { name: 'u', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 }
             ];
@@ -70,7 +70,7 @@ describe('Optimizations P3–P6 Certification (TDD)', () => {
 
         it('should emit read4_<face> and write4_<face> vec4 helpers on demand', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [
                 { name: 'u', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 }
             ];
@@ -130,7 +130,7 @@ describe('Optimizations P3–P6 Certification (TDD)', () => {
             expect(new MemoryLayout(vGrid2D).sliceSize).toBe(4096);
 
             // Verify UniformLayout exposes SLICE_SIZE matching WGSL struct member offset
-            const uLayout = createUniformLayout(8, 16, 0);
+            const uLayout = createUniformLayout(8, 16);
             const reflect = new WgslReflect(uLayout.structWGSL);
             const uStruct = reflect.structs.find(s => s.name === 'Uniforms')!;
             const sliceMember = uStruct.members.find(m => m.name === 'sliceSize');
@@ -140,7 +140,7 @@ describe('Optimizations P3–P6 Certification (TDD)', () => {
             // Verify UniformStaging writes memLayout.sliceSize into Uniforms.sliceSize
             const parity = new ParityManager(contract);
             const buffer = new MasterBuffer(vGrid, parity, context);
-            const staging = new UniformStaging(vGrid, buffer, parity);
+            const staging = new UniformRing(vGrid, buffer, parity);
             staging.updateStaging(0, descriptor.rules, contract.getFaceMappings());
             expect(staging.stagingBuffer![(uLayout as any).SLICE_SIZE]).toBe(4112);
 
@@ -240,7 +240,7 @@ describe('Optimizations P3–P6 Certification (TDD)', () => {
 
         it('should still catch binding collisions and duplicate function declarations via fast built-in audit', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [{ name: 'u', type: 'scalar', pointerOffset: 0, numSlots: 1, numComponents: 1 }];
 
             const collidingBindingSrc = `

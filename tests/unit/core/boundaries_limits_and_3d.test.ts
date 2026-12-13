@@ -35,7 +35,7 @@ describe('Core Completeness Certification — Automatic BCs, Hardware Limits, Se
 
         it('should inject canonical BOUNDARY_* constants into compiled WGSL header', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [{ name: 'u', type: 'scalar', pointerOffset: 0, numSlots: 1, numComponents: 1 }];
             const res = compiler.compile('BoundaryConsts', '@compute @workgroup_size(8,8,1) fn main() {}', faces, layout);
 

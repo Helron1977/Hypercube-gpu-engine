@@ -85,7 +85,6 @@ export interface IMasterBuffer {
     readonly globalOffset: number;
     readonly globalBufferSize: number;
     getFaceOffset(chunkIdx: number, faceIdx: number, slotIdx?: number): number;
-    getChunkViews(chunkId: string): IPhysicalChunk;
     syncToDevice(): void;
     setFaceData(chunkId: string, faceName: string, data: Float32Array | number[], fillAllPingPong?: boolean): void;
     getFaceData(chunkId: string, faceName: string): Float32Array;

@@ -16,7 +16,7 @@ describe('Binding Domain: 3D Uniform Staging', () => {
 
         const result = await factory.build('3DTest', source);
         const engine = result;
-        const staging = engine.dispatcher.mapper.staging;
+        const staging = engine.dispatcher.uniforms;
         const layout = staging.getLayout() as any;
 
         // Check if NZ property exists in layout

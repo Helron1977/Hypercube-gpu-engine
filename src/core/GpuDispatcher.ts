@@ -27,11 +27,12 @@ export class GpuDispatcher {
     public workgroupSize: WorkgroupSize = { x: 8, y: 8, z: 1 };
     public needsGlobalClear: boolean = false;
     public ghostsDirty: boolean = true;
+    public generation: number = 0;
 
     constructor(
         private vGrid: IVirtualGrid,
         private buffer: MasterBuffer,
-        public readonly mapper: UniformRing,
+        public readonly uniforms: UniformRing,
         private parityManager: ParityManager,
         contextOrDevice: IGpuContext | GPUDevice
     ) {
@@ -51,14 +52,13 @@ export class GpuDispatcher {
         this.boundarySync = new GpuBoundarySynchronizer({ device: this.device, isInitialized: true } as any);
         this.calculateWorkgroupLimits();
 
-        if (this.mapper && typeof this.mapper.invalidate === 'function') {
+        if (this.uniforms && typeof this.uniforms.invalidate === 'function') {
             this.invalidateActiveMetadata();
         }
     }
 
-    public get uniforms(): UniformRing { return this.mapper; }
-    public getRequiredParamNames(): string[] { return this.mapper.getRequiredParamNames(); }
-    public getParityPeriod(): number { return typeof this.mapper.getParityPeriod === 'function' ? this.mapper.getParityPeriod() : 1; }
+    public getRequiredParamNames(): string[] { return this.uniforms.getRequiredParamNames(); }
+    public getParityPeriod(): number { return typeof this.uniforms.getParityPeriod === 'function' ? this.uniforms.getParityPeriod() : 1; }
 
     public async dispatch(t: number = 0, kernels: Record<string, string>, overrides?: HypercubeParams, encoder?: GPUCommandEncoder, ruleIndex?: number, paritySlot: number = 0): Promise<GPUCommandEncoder> {
         const enc = encoder || this.device.createCommandEncoder({ label: 'dispatch_encoder' });
@@ -82,15 +82,15 @@ export class GpuDispatcher {
     public async prepareBatchEnvironment(t: number, kernels: Record<string, string>, overrides?: HypercubeParams): Promise<PipelineMetadata[]> {
         const faces = this.dataContract.getFaceMappings();
         const rules = this.dataContract.rules;
-        if (typeof this.mapper.syncParityRing === 'function') this.mapper.syncParityRing(t, rules, faces, overrides);
-        else this.mapper.sync(t, rules, faces, overrides);
+        if (typeof this.uniforms.syncParityRing === 'function') this.uniforms.syncParityRing(t, rules, faces, overrides);
+        else this.uniforms.sync(t, rules, faces, overrides);
         return this.prepareEnvironment(t, kernels, overrides, true);
     }
 
-    public async reduce(_name: string, source: string, results: number = 1, scale: number = 1e9): Promise<number[]> {
+    public async reduce(_name: string, source: string, results: number = 1): Promise<number[]> {
         return this.reductionPass.reduce(
             this.device, this.vGrid, this.buffer, this.parityManager,
-            this.pipelineCache, this.mapper.staging, source, results, scale, this.workgroupSize
+            this.pipelineCache, this.uniforms, source, results, this.workgroupSize
         );
     }
 
@@ -125,7 +125,7 @@ export class GpuDispatcher {
     public async prepareEnvironment(t: number, kernels: Record<string, string>, overrides?: HypercubeParams, skipSync: boolean = false): Promise<PipelineMetadata[]> {
         const faces = this.dataContract.getFaceMappings();
         const rules = this.dataContract.rules;
-        if (!skipSync) this.mapper.sync(t, rules, faces, overrides);
+        if (!skipSync) this.uniforms.sync(t, rules, faces, overrides);
 
         const active: (PipelineMetadata | null)[] = [];
         for (const ruleDef of rules) {
@@ -142,7 +142,7 @@ export class GpuDispatcher {
                 active.push(this.pipelineRegistry.get(ruleDef.type) || null);
             }
         }
-        this.mapper.setRules(active as PipelineMetadata[]);
+        this.uniforms.setRules(active as PipelineMetadata[]);
         return active as PipelineMetadata[];
     }
 
@@ -164,7 +164,7 @@ export class GpuDispatcher {
         const pass = encoder.beginComputePass({ label: `pass_${pipeline.pipeline.label || 'unnamed'}` });
         pass.setPipeline(pipeline.pipeline);
         for (const vChunk of this.vGrid.chunks) {
-            pass.setBindGroup(0, this.mapper.resolve(vChunk, ruleIndex, paritySlot));
+            pass.setBindGroup(0, this.uniforms.resolve(vChunk, ruleIndex, paritySlot));
             const d = vChunk.localDimensions;
             pass.dispatchWorkgroups(Math.ceil(d.nx / this.workgroupSize.x), Math.ceil(d.ny / this.workgroupSize.y), Math.ceil((d.nz || 1) / this.workgroupSize.z));
         }
@@ -183,7 +183,7 @@ export class GpuDispatcher {
             strideRow: layout.strideRow, sliceSize: layout.sliceSize, strideFace: layout.strideFace,
             ghosts: this.dataContract.ghostCells,
             nx: isMonoChunk ? dims.nx : undefined, ny: isMonoChunk ? dims.ny : undefined, nz: isMonoChunk ? (dims.nz || 1) : undefined,
-            isMonoChunk, boundaries: (this.vGrid.config?.boundaries || {}) as any
+            isMonoChunk, boundaries: this.vGrid.config?.boundaries || {}
         };
     }
 
@@ -195,8 +195,8 @@ export class GpuDispatcher {
         const rule = this.dataContract.rules.find(r => r.type === ruleName);
         return this.pipelineCache.getPipeline(
             this.device, ruleName, source, this.dataContract.getFaceMappings(),
-            (this.mapper.getLayout() || { structWGSL: '' }) as any, this.dataContract.getGlobalMappings(),
-            this.mapper.getRequiredParamNames() || [], this.workgroupSize,
+            (this.uniforms.getLayout() || { structWGSL: '' }) as any, this.dataContract.getGlobalMappings(),
+            this.uniforms.getRequiredParamNames() || [], this.workgroupSize,
             this.dataContract.requirements.is3D, mode, rule?.entryPoint || 'main', this.buildGeometrySpec()
         );
     }
@@ -206,7 +206,12 @@ export class GpuDispatcher {
         this.needsGlobalClear = globals.length > 0 && globals.some(g => g.type.startsWith('atomic'));
     }
 
-    public invalidateActiveMetadata(): void { this.mapper.invalidate(); }
+    public invalidateActiveMetadata(): void {
+        this.pipelineRegistry.clear();
+        this.uniforms.invalidate();
+        this.generation++;
+    }
+
     public setColorLut(rgba256: Uint8Array): void { this.renderer.setColorLut(rgba256); }
     public async rasterize(faceName: string, encoder?: GPUCommandEncoder, options?: { sliceZ?: number; component?: number }): Promise<void> { return this.renderer.rasterize(faceName, encoder, options); }
     public async render(canvas: HTMLCanvasElement, encoder?: GPUCommandEncoder): Promise<void> { return this.renderer.render(canvas, encoder); }
@@ -214,7 +219,7 @@ export class GpuDispatcher {
     public async rasterizeShapes(faceName: string): Promise<void> { await this.seeder.rasterizeShapes(faceName); this.ghostsDirty = true; }
 
     public destroy(): void {
-        this.mapper.invalidate();
+        this.uniforms.destroy();
         this.reductionPass.destroy();
         this.boundarySync.destroy();
         this.renderer.destroy();

@@ -8,7 +8,7 @@ export type GraphNode =
     | { type: 'clear_global' }
     | { type: 'compute'; ruleIndex: number; kernelName: string; frequency?: number }
     | { type: 'sync'; target: 'read' | 'write'; frequency?: number }
-    | { type: 'reduce'; name: string; face: string; kernel?: string; frequency?: number };
+    | { type: 'reduce'; name: string; face: string; targetGlobal?: string; kernel?: string; frequency?: number };
 
 export interface CompiledChunkDispatch {
     bindGroup: GPUBindGroup;
@@ -21,6 +21,7 @@ export type CompiledPass =
     | { kind: 'sync'; target: 'read' | 'write'; frequency?: number };
 
 export class ComputeGraph {
+    public readonly lastReductionResults: Map<string, number[]> = new Map();
     private nodes: GraphNode[] = [];
     private compiledParityPlans: CompiledPass[][] = [];
     private compiledSignature: string = '';
@@ -32,8 +33,6 @@ export class ComputeGraph {
         private readonly dispatcher: GpuDispatcher,
         private readonly parityManager: ParityManager
     ) {}
-
-    public get graph(): this { return this; }
 
     public buildNodes(): GraphNode[] {
         const workflow: WorkflowStep[] = this.vGrid.dataContract.workflow || [];
@@ -61,7 +60,7 @@ export class ComputeGraph {
                 nodes.push({ type: 'sync', target: 'write', frequency: step.frequency });
             } else if (step.type === 'reduce') {
                 const rs = step as ReduceStep;
-                nodes.push({ type: 'reduce', name: rs.name, face: rs.face, kernel: rs.kernel, frequency: rs.frequency });
+                nodes.push({ type: 'reduce', name: rs.name, face: rs.face, targetGlobal: rs.targetGlobal, kernel: rs.kernel, frequency: rs.frequency });
             }
         }
         return nodes;
@@ -85,7 +84,7 @@ export class ComputeGraph {
     private async ensureCompiledPlans(tick: number, kernels: Record<string, string>, overrides?: HypercubeParams): Promise<CompiledPass[][]> {
         const activeRules = await this.dispatcher.prepareBatchEnvironment(tick, kernels, overrides);
         const period = this.dispatcher.getParityPeriod();
-        const sig = `${period}_${this.vGrid.chunks.length}_${activeRules.length}_${Object.keys(kernels).join(',')}_${this.dispatcher.mapper.getUniformBuffer() ? 'u' : 'n'}`;
+        const sig = `${this.dispatcher.generation}_${period}_${this.vGrid.chunks.length}_${activeRules.length}_${Object.keys(kernels).join(',')}_${this.dispatcher.uniforms.getUniformBuffer() ? 'u' : 'n'}`;
         if (this.compiledParityPlans.length === period && this.compiledSignature === sig) return this.compiledParityPlans;
 
         this.nodes = this.buildNodes();
@@ -101,7 +100,7 @@ export class ComputeGraph {
                     const meta: PipelineMetadata | null = activeRules[node.ruleIndex] || null;
                     if (!meta) continue;
                     const dispatches = this.vGrid.chunks.map(vChunk => ({
-                        bindGroup: this.dispatcher.mapper.resolve(vChunk, node.ruleIndex, p),
+                        bindGroup: this.dispatcher.uniforms.resolve(vChunk, node.ruleIndex, p),
                         wgX: Math.ceil(vChunk.localDimensions.nx / wg.x),
                         wgY: Math.ceil(vChunk.localDimensions.ny / wg.y),
                         wgZ: Math.ceil((vChunk.localDimensions.nz || 1) / wg.z)
@@ -196,12 +195,20 @@ export class ComputeGraph {
                 const wg = is3D ? 'HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z' : 'HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1';
                 const cond = is3D ? 'id.x < uniforms.nx && id.y < uniforms.ny && id.z < uniforms.nz' : 'id.x < uniforms.nx && id.y < uniforms.ny';
                 const args = is3D ? 'id.x, id.y, id.z' : 'id.x, id.y';
-                const defSrc = `@compute @workgroup_size(${wg})\nfn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) { var val = 0.0; if (${cond}) { val = read_${rs.face}(${args}); } workgroupReduceAdd(0u, lid, val, uniforms.params[7u]); }`;
-                await this.dispatcher.reduce(rs.name, (rs.kernel && kernels[rs.kernel]) || kernels[rs.name] || defSrc, 1);
+                const defSrc = `@compute @workgroup_size(${wg})\nfn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) { var val = 0.0; if (${cond}) { val = read_${rs.face}(${args}); } workgroupReduceAdd(0u, lid, val, 1.0); }`;
+                const gm = rs.targetGlobal ? this.vGrid.dataContract.getGlobal(rs.targetGlobal) : undefined;
+                const count = gm ? Math.min(gm.count, 4) : 1;
+                const values = await this.dispatcher.reduce(rs.name, (rs.kernel && kernels[rs.kernel]) || kernels[rs.name] || defSrc, count);
+                this.lastReductionResults.set(rs.targetGlobal || rs.name, values);
+                if (gm) {
+                    const f32 = new Float32Array(values);
+                    new Float32Array(this.buffer.rawGlobalBuffer, gm.byteOffset, count).set(f32);
+                    if (this.buffer.gpuGlobalBuffer) {
+                        this.context.device.queue.writeBuffer(this.buffer.gpuGlobalBuffer, gm.byteOffset, f32);
+                    }
+                }
             }
         }
         this.context.device.queue.submit([enc.finish()]);
     }
 }
-
-export { ComputeGraph as WorkflowManager };

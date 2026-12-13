@@ -39,7 +39,7 @@ describe('Lot V8.3 — Typed Faces: f16/f16x2/f16x4 (Universal pack2x16float) & 
 
     it('should emit valid pack2x16float/unpack2x16float accessors for f16x2/f16x4 and bitcast<u32> accessors for u32', () => {
         const compiler = new KernelCompiler();
-        const layout = createUniformLayout(8, 16, 0);
+        const layout = createUniformLayout(8, 16);
         const faces: any[] = [
             { name: 'ab', type: 'f16x2', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 },
             { name: 'state', type: 'f16x4', isPingPong: true, requiresSync: true, pointerOffset: 2, numSlots: 2, numComponents: 2 },

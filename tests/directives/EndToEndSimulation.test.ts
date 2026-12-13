@@ -676,4 +676,84 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
         readBuf.destroy();
         eng.destroy();
     });
+
+    it('should preserve UniformRing after odd-tick sumField, handle large f32 sums (>1e7) without overflow, hot-reload via use(), and fill physical corners + per-face BCs on real GPU', async () => {
+        // 1. Odd-tick sumField on large values (5000.0 per cell -> 20,480,000.0 total, would overflow i32 fixed-point!)
+        //    followed by step(2) proving UniformRing is NOT corrupted!
+        const sumWgsl = `
+            // @grid 64x64
+            // @param inc 10.0
+            // @face u scalar pingpong
+            // @rule add fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                write_u(id.x, id.y, read_u(id.x, id.y) + get_params().inc);
+            }
+        `;
+        const eng = await GpuCoreFactory.build('S6LargeSumAndRingE2E', sumWgsl, {}, false, context);
+        await eng.writeFace('u', new Float32Array(64 * 64).fill(5000.0));
+        await eng.step(1); // odd tick = 1 -> every cell = 5010.0
+
+        const sum1 = await eng.sumField('u');
+        expect(sum1).toBeCloseTo(4096 * 5010.0, -2); // 20,520,960 (f32 precision ~7 digits)
+
+        // Next steps must still add +10.0 per step (NOT corrupted by Reduction!)
+        await eng.step(2); // -> 5030.0
+        const out = await eng.readFace('u');
+        expect(out[0]).toBeCloseTo(5030.0, 2);
+
+        // 2. Hot-reload via engine.use() under the same rule name 'add'
+        const hotWgsl = `
+            // @grid 64x64
+            // @param inc 10.0
+            // @face u scalar pingpong
+            // @rule add fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                write_u(id.x, id.y, 777.0);
+            }
+        `;
+        await eng.use({ add: hotWgsl });
+        await eng.step(1);
+        const afterReload = await eng.readFace('u');
+        expect(afterReload[0]).toBe(777.0);
+        eng.destroy();
+
+        // 3. Physical corner halo fill (Moore 9-point diagonal read at (0,0) -> (-1,-1)) + per-face BCs
+        const cornerWgsl = `
+            // @grid 4x4
+            // @ghosts 1
+            // @boundary all wall
+            // @boundary rho all dirichlet 7.0
+            // @face vel scalar pingpong sync
+            // @face rho scalar pingpong sync
+            // @rule probe fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                // Read diagonal corner ghost (-1, -1) at cell (0, 0)
+                if (id.x == 0u && id.y == 0u) {
+                    write_vel(0u, 0u, read_bc_vel(-1, -1));
+                    write_rho(0u, 0u, read_bc_rho(-1, -1));
+                } else {
+                    write_vel(id.x, id.y, read_vel(id.x, id.y));
+                    write_rho(id.x, id.y, read_rho(id.x, id.y));
+                }
+            }
+        `;
+        const cEng = await GpuCoreFactory.build('S6CornerAndPerFaceE2E', cornerWgsl, {}, false, context);
+        await cEng.writeFace('vel', new Float32Array(16).fill(3.0));
+        await cEng.writeFace('rho', new Float32Array(16).fill(2.0));
+        await cEng.step(1);
+
+        const velOut = await cEng.readFace('vel');
+        const rhoOut = await cEng.readFace('rho');
+        // vel has 'wall' (-1): X flips +3 -> -3, Y flips -3 -> +3 at diagonal corner (-1,-1)!
+        expect(velOut[0]).toBe(3.0);
+        // rho has per-face 'dirichlet 7.0': corner (-1,-1) must be 7.0 (NOT wall -2.0 or stale 0.0)!
+        expect(rhoOut[0]).toBe(7.0);
+        cEng.destroy();
+    });
 });

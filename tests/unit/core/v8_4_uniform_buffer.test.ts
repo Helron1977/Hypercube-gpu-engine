@@ -8,7 +8,7 @@ import {
 
 describe('Lot V8.4 — Hardware Constant-Cache var<uniform> (vec4-packed) & Decoupled Objects (TDD)', () => {
     it('should generate 16-byte-aligned vec4 arrays in Uniforms and omit GpuObject when objectsCount === 0', () => {
-        const layoutNoObj = createUniformLayout(8, 16, 0);
+        const layoutNoObj = createUniformLayout(8, 16);
         expect(layoutNoObj.structWGSL).toContain('params: array<vec4<f32>, 2>');
         expect(layoutNoObj.structWGSL).toContain('faces: array<vec4<u32>, 4>');
         expect(layoutNoObj.structWGSL).not.toContain('struct GpuObject');
@@ -28,7 +28,7 @@ describe('Lot V8.4 — Hardware Constant-Cache var<uniform> (vec4-packed) & Deco
 
     it('should bind uniforms as var<uniform> and transparently lower legacy uniforms.params[i] / uniforms.faces[i]', () => {
         const compiler = new KernelCompiler();
-        const layout = createUniformLayout(8, 16, 0);
+        const layout = createUniformLayout(8, 16);
         const faces: any[] = [{ name: 'u', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 }];
         const src = `
             @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
@@ -46,7 +46,7 @@ describe('Lot V8.4 — Hardware Constant-Cache var<uniform> (vec4-packed) & Deco
         expect(() => new WgslReflect(res.code)).not.toThrow();
     });
 
-    it('should allocate zero object slots in UniformStaging when no objects are configured', async () => {
+    it('should omit legacy object slots in UniformRing', async () => {
         const source = `
             // @grid 16x16
             // @face u scalar pingpong sync
@@ -59,8 +59,8 @@ describe('Lot V8.4 — Hardware Constant-Cache var<uniform> (vec4-packed) & Deco
             }
         `;
         const engine = await GpuCoreFactory.build('UniformNoObjects', source);
-        const layout = engine.dispatcher.mapper.getLayout();
-        expect(layout.OBJECTS_COUNT).toBe(0);
+        const layout = engine.dispatcher.uniforms.getLayout();
+        expect(layout.TOTAL_WORDS).toBeGreaterThan(0);
         expect(layout.structWGSL).not.toContain('objects:');
         engine.destroy();
     });

@@ -8,8 +8,8 @@ const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
 const lcm = (a: number, b: number): number => (a * b) / gcd(a, b);
 
 /**
- * Unified multi-parity uniform ring, host staging buffer, and GPUBindGroup cache.
- * Replaces separate UniformStaging + TopologicalMapper layers.
+ * Multi-parity uniform ring, host staging buffer, and GPUBindGroup cache.
+ * Single parity source of truth: frame p always encodes slot offsets for tick % parityPeriod === p.
  */
 export class UniformRing {
     public uniformBuffer?: GPUBuffer;
@@ -42,14 +42,13 @@ export class UniformRing {
 
         this.parityPeriod = faceMappings.reduce((acc, f) => lcm(acc, Math.max(1, f.numSlots || 1)), 1);
         this.maxRules = Math.max(vGrid.config?.maxRules || 0, vGrid.dataContract.rules.length, 8);
-        this.layout = createUniformLayout(Math.max(this.paramNames.length, 8), Math.max(totalFaceSlots, 16), 0);
+        this.layout = createUniformLayout(Math.max(this.paramNames.length, 8), Math.max(totalFaceSlots, 16));
 
-        const structBytes = this.layout.OBJECTS_START * 4;
+        const structBytes = this.layout.TOTAL_WORDS * 4;
         this.bytesPerChunkAligned = Math.max(256, Math.ceil(structBytes / 256) * 256);
         this.refreshMetadata();
     }
 
-    public get staging(): this { return this; }
     public getMaxRules(): number { return this.maxRules; }
     public getParityPeriod(): number { return this.parityPeriod; }
     public getBytesPerChunkAligned(): number { return this.bytesPerChunkAligned; }
@@ -104,14 +103,24 @@ export class UniformRing {
 
     public updateStaging(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): void {
         if (rules.length > this.maxRules) { this.maxRules = rules.length; this.refreshMetadata(); }
-        this.writeParityFrame(0, t, this.parityManager.currentTick, rules, faceMappings, overrides, false);
+        this.ringSynced = false;
+        this.writeFrameToBuffer(this.stagingBuffer!, this.f32View!, 0, this.maxRules, t, this.parityManager.currentTick, rules, faceMappings, overrides);
     }
 
     public updateAllParities(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): void {
         if (rules.length > this.maxRules) { this.maxRules = rules.length; this.refreshMetadata(); }
+        const frameWords = this.getBytesPerParityFrame() / 4;
         for (let p = 0; p < this.parityPeriod; p++) {
-            this.writeParityFrame(p, t, p, rules, faceMappings, overrides, true);
+            this.writeFrameToBuffer(this.stagingBuffer!, this.f32View!, p * frameWords, this.maxRules, t, p, rules, faceMappings, overrides);
         }
+    }
+
+    /**
+     * Populates a caller-owned single-rule uniform buffer (e.g. Reduction) without mutating UniformRing state.
+     */
+    public writeStandaloneFrame(outU32: Uint32Array, tickVal: number, faceMappings: any[], overrides?: HypercubeParams): void {
+        const outF32 = new Float32Array(outU32.buffer, outU32.byteOffset, outU32.length);
+        this.writeFrameToBuffer(outU32, outF32, 0, 1, 0, tickVal, [{ type: 'standalone' }], faceMappings, overrides);
     }
 
     public sync(t: number, rules: any[], faceMappings: any[], overrides?: HypercubeParams): void {
@@ -163,9 +172,7 @@ export class UniformRing {
             { binding: 4, resource: { buffer: this.uniformBuffer!, offset: uniformOffset, size: this.bytesPerChunkAligned } }
         ];
         if (meta.dataSize > 0 && this.buffer.gpuBuffer) {
-            const slice = typeof this.buffer.getChunkBuffer === 'function'
-                ? this.buffer.getChunkBuffer(chunk.uid)
-                : { buffer: this.buffer.gpuBuffer, offset: this.buffer.byteOffset + meta.dataOffset, size: meta.dataSize };
+            const slice = this.buffer.getChunkBuffer(chunk.uid);
             entries.push({ binding: 0, resource: { buffer: slice.buffer, offset: slice.offset, size: slice.size } });
         }
         if (pipeline.usesAtomics && this.buffer.gpuAtomicBuffer && meta.atomicDataSize > 0) {
@@ -216,19 +223,20 @@ export class UniformRing {
         return typeof v === 'number' ? v : 0;
     }
 
-    private writeParityFrame(paritySlot: number, t: number, tickVal: number, rules: any[], faceMappings: any[], overrides: HypercubeParams | undefined, synthetic: boolean): void {
-        const u32 = this.stagingBuffer!, f32 = this.f32View!;
+    private writeFrameToBuffer(
+        u32: Uint32Array, f32: Float32Array, frameBase: number, ruleStride: number,
+        t: number, tickVal: number, rules: any[], faceMappings: any[], overrides: HypercubeParams | undefined
+    ): void {
         const ghosts = this.vGrid.dataContract?.requirements?.ghosts ?? 0;
         const L = this.layout;
         const u32Chunk = this.bytesPerChunkAligned / 4;
-        const frameBase = paritySlot * (this.getBytesPerParityFrame() / 4);
         const cfg = this.vGrid.config.params || {};
 
         for (let r = 0; r < rules.length; r++) {
             const scheme = rules[r];
             for (let i = 0; i < this.dispatchMetadata.length; i++) {
                 const meta = this.dispatchMetadata[i];
-                const b = frameBase + (i * this.maxRules + r) * u32Chunk;
+                const b = frameBase + (i * ruleStride + r) * u32Chunk;
                 const dim = meta.vChunk.localDimensions;
 
                 u32[b + L.NX] = dim.nx;
@@ -252,14 +260,16 @@ export class UniformRing {
                     const fm = faceMappings[f];
                     const numSlots = fm.numSlots || 1, comp = fm.numComponents || 1;
                     let slots: number[];
-                    if (synthetic && numSlots > 1) {
-                        const m = paritySlot % numSlots;
-                        slots = [fm.physicalOffset + m * comp, fm.physicalOffset + ((m + 1) % numSlots) * comp, fm.physicalOffset + ((m - 1 + numSlots) % numSlots) * comp, fm.physicalOffset];
-                    } else if (synthetic) {
-                        slots = [fm.physicalOffset, fm.physicalOffset, fm.physicalOffset, fm.physicalOffset];
+                    if (numSlots > 1) {
+                        const m = tickVal % numSlots;
+                        slots = [
+                            fm.physicalOffset + m * comp,
+                            fm.physicalOffset + ((m + 1) % numSlots) * comp,
+                            fm.physicalOffset + ((m - 1 + numSlots) % numSlots) * comp,
+                            fm.physicalOffset
+                        ];
                     } else {
-                        const rIdx = this.parityManager.getFaceIndices(fm.name);
-                        slots = [rIdx.read, rIdx.write, rIdx.old, rIdx.base];
+                        slots = [fm.physicalOffset, fm.physicalOffset, fm.physicalOffset, fm.physicalOffset];
                     }
                     for (let s = 0; s < Math.min(numSlots, 4); s++) u32[b + L.FACES_START + fm.pointerOffset + s] = slots[s];
                 }
@@ -276,5 +286,3 @@ export class UniformRing {
         }
     }
 }
-
-export { UniformRing as UniformStaging, UniformRing as TopologicalMapper };

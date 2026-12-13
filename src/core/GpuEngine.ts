@@ -6,6 +6,7 @@ import { ParityManager } from '../infrastructure/ParityManager';
 import { GpuIoSubsystem } from './GpuIoSubsystem';
 import { ComputeGraph } from './ComputeGraph';
 import { ShapeSubsystem } from './GpuSeeder';
+import { ShaderReport } from '../compiler/DirectiveScanner';
 
 interface ParamMeta { value: number; min?: number; max?: number; }
 
@@ -20,7 +21,7 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
     public readonly graph: ComputeGraph;
     public readonly shapes: ShapeSubsystem;
     public readonly params: TParams & { set: (name: keyof TParams, value: number) => TParams };
-    public sourceReport?: any;
+    public sourceReport?: ShaderReport;
 
     constructor(
         public readonly vGrid: IVirtualGrid<TParams>,
@@ -65,16 +66,7 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         }) as any;
     }
 
-    public get workflow(): ComputeGraph { return this.graph; }
     public get isMock(): boolean { return this.context.isMock; }
-
-    public get paramManager() {
-        return {
-            set: (name: keyof TParams, value: number) => { (this.params as any).set(name, value); },
-            getValues: () => this.paramStore as TParams,
-            sync: async (overrides: Partial<TParams> = {}) => { await this.dispatcher.dispatch(0, {}, { ...this.paramStore, ...overrides } as TParams); }
-        };
-    }
 
     public async use(kernels: Record<string, string>): Promise<void> {
         this.registeredKernels = { ...this.registeredKernels, ...kernels };
@@ -147,7 +139,6 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
     public async sumField(faceName: string): Promise<number> { return this.io.sumField(faceName); }
     public async rasterize(faceName: string, encoder?: GPUCommandEncoder, options?: { sliceZ?: number; component?: number }): Promise<void> { return this.dispatcher.rasterize(faceName, encoder, options); }
     public releaseHostMirror(): void { this.buffer.releaseHostMirror(); }
-    public async ready(): Promise<void> {}
 
     public destroy(): void {
         this.buffer.destroy();

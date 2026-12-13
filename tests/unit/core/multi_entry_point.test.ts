@@ -31,8 +31,8 @@ describe('Multi-Entry Point TDD', () => {
 
         // 2. The engine should have registered pipelines based on @rule directives
         // Check finding specific rule entry point in the compiled results
-        const initEntry = engine.sourceReport.directives.rules.find((r: any) => r.name === 'init')?.entryPoint;
-        const stepEntry = engine.sourceReport.directives.rules.find((r: any) => r.name === 'step')?.entryPoint;
+        const initEntry = engine.sourceReport?.directives.rules.find(r => r.name === 'init')?.entryPoint;
+        const stepEntry = engine.sourceReport?.directives.rules.find(r => r.name === 'step')?.entryPoint;
 
         expect(initEntry).toBe('kernel_init');
         expect(stepEntry).toBe('kernel_step');

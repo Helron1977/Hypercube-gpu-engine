@@ -4,11 +4,11 @@ export interface UniformLayout {
     PARAMS_START: number; PARAMS_COUNT: number; FACES_START: number; FACES_COUNT: number;
     LEFT_ROLE: number; RIGHT_ROLE: number; TOP_ROLE: number; BOTTOM_ROLE: number; FRONT_ROLE: number; BACK_ROLE: number;
     GHOSTS: number; OFFSET_X: number; OFFSET_Y: number; OFFSET_Z: number; RESERVED: number;
-    OBJECTS_START: number; OBJECTS_COUNT: number; OBJECT_SIZE: number;
+    TOTAL_WORDS: number;
     structWGSL: string;
 }
 
-export function createUniformLayout(paramsCount: number, facesCount: number, _objectsCount: number = 0): UniformLayout {
+export function createUniformLayout(paramsCount: number, facesCount: number): UniformLayout {
     const pVec = Math.max(1, Math.ceil(Math.max(1, paramsCount) / 4));
     const fVec = Math.max(1, Math.ceil(Math.max(1, facesCount) / 4));
     const PARAMS_START = 12;
@@ -20,7 +20,7 @@ export function createUniformLayout(paramsCount: number, facesCount: number, _ob
         PARAMS_START, PARAMS_COUNT: paramsCount, FACES_START, FACES_COUNT: facesCount,
         LEFT_ROLE: r, RIGHT_ROLE: r + 1, TOP_ROLE: r + 2, BOTTOM_ROLE: r + 3, FRONT_ROLE: r + 4, BACK_ROLE: r + 5,
         GHOSTS: r + 6, OFFSET_X: r + 7, OFFSET_Y: r + 8, OFFSET_Z: r + 9, RESERVED: r + 10,
-        OBJECTS_START: r + 12, OBJECTS_COUNT: 0, OBJECT_SIZE: 0,
+        TOTAL_WORDS: r + 12,
         structWGSL: `
 struct Uniforms {
     nx: u32, ny: u32, nz: u32, strideRow: u32, physicalNy: u32,

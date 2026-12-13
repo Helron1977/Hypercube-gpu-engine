@@ -83,7 +83,7 @@ export class SessionManager {
             const report = s.engine.sourceReport;
             return {
                 id: s.id,
-                name: report?.directives?.name || 'Unnamed',
+                name: s.engine.vGrid.dataContract.name || 'Unnamed',
                 dimensions: report?.directives?.grid || 'Dynamic',
                 createdAt: s.createdAt
             };

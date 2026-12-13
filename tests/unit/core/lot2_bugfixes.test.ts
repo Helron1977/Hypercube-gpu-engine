@@ -93,7 +93,7 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
     describe('3. KernelCompiler atomic_f32, globals, and Reduction binding isolation', () => {
         it('should emit WgslAtomicBlock CAS helper for atomic_f32 faces', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [
                 { name: 'energy', type: 'atomic_f32', pointerOffset: 0, numSlots: 1, numComponents: 1 }
             ];
@@ -110,7 +110,7 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
 
         it('should emit WgslGlobalBlock accessors and global CAS helper when globals are used', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [
                 { name: 'u', type: 'scalar', pointerOffset: 0, numSlots: 1, numComponents: 1 }
             ];
@@ -131,7 +131,7 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
 
         it('should NOT cause binding (0, 1) collision in Reduction mode', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [
                 { name: 'u', type: 'scalar', pointerOffset: 0, numSlots: 1, numComponents: 1 }
             ];
@@ -151,7 +151,7 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
 
     describe('4. UniformLayout zero-count WGSL parity', () => {
         it('should match WGSL struct member offsets even when paramsCount=0 and facesCount=0', () => {
-            const layout = createUniformLayout(0, 0, 0);
+            const layout = createUniformLayout(0, 0);
             const reflect = new WgslReflect(layout.structWGSL);
             const uniformsStruct = reflect.structs.find(s => s.name === 'Uniforms')!;
             const getMemberIndex = (name: string) => uniformsStruct.members.find(m => m.name === name)!.offset / 4;
@@ -166,7 +166,7 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
     describe('5. PipelineCache key uniqueness & rejection cleanup', () => {
         it('should distinguish workgroupSize.y/z and recover after a failed compilation', async () => {
             const cache = new PipelineCache();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [{ name: 'u', type: 'scalar', pointerOffset: 0, numSlots: 1, numComponents: 1 }];
             const src = `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z) fn main() {}`;
 
@@ -250,7 +250,7 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
         });
     });
 
-    describe('8. WorkflowManager reduce step', () => {
+    describe('8. ComputeGraph reduce step', () => {
         it('should invoke dispatcher.reduce with valid WGSL source instead of face name', async () => {
             const context = new HypercubeGPUContext();
             await context.initialize();
@@ -329,18 +329,18 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
             const sync = new GpuBoundarySynchronizer(context);
             sync.syncAll(vGrid, buffer, parity, 'write');
 
-            // 2 chunks: 2 shared joints + 6 outer wall boundaries = 8 faces * 3 components = 24 tasks
-            const batchCall = writeSpy.mock.calls.find(c => c[2] instanceof Uint32Array);
-            expect(batchCall).toBeDefined();
-            const taskData = batchCall![2] as Uint32Array;
-            expect(taskData.length / 8).toBe(24);
+            // 2 chunks: 2 shared joints + 6 outer wall boundaries = 8 faces * 3 components = 24 tasks across X/Y stages
+            const batchCalls = writeSpy.mock.calls.filter(c => c[2] instanceof Uint32Array);
+            expect(batchCalls.length).toBeGreaterThanOrEqual(1);
+            const allTasks = batchCalls.flatMap(c => Array.from(c[2] as Uint32Array));
+            expect(allTasks.length / 8).toBe(24);
 
             // Offsets must use vel's 3 components (0, 1, 2) * strideFace, NOT atomic pipe
             const strideFace = buffer.layout.strideFace;
             const strideChunk = buffer.layout.strideChunkStandard;
             const dstOffsets = new Set<number>();
-            for (let i = 0; i < taskData.length; i += 8) {
-                dstOffsets.add(Math.floor((taskData[i + 1] % strideChunk) / strideFace));
+            for (let i = 0; i < allTasks.length; i += 8) {
+                dstOffsets.add(Math.floor((allTasks[i + 1] % strideChunk) / strideFace));
             }
             expect(Array.from(dstOffsets).sort()).toEqual([0, 1, 2]);
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { GpuDispatcher, ComputeGraph as WorkflowManager, DataContract, MasterBuffer, ParityManager, IGpuContext } from '../../../src/index';
+import { GpuDispatcher, ComputeGraph, DataContract, MasterBuffer, ParityManager, IGpuContext } from '../../../src/index';
 
 describe('DispatchSovereignty Certification', () => {
     let device: GPUDevice;
@@ -96,21 +96,18 @@ describe('DispatchSovereignty Certification', () => {
         });
     });
 
-    describe('WorkflowManager & Parity', () => {
+    describe('ComputeGraph & Parity', () => {
         it('should rotate parity after each executeTick', async () => {
-            const workflow = new WorkflowManager(context, vGrid, buffer, dispatcher, parity);
+            const graph = new ComputeGraph(context, vGrid, buffer, dispatcher, parity);
             const kernels = { 'stepA': '// A', 'stepB': '// B' };
 
             const initialTick = parity.currentTick;
             const initialSlot = parity.getFaceIndices('u').slotRead;
 
-            await workflow.executeTick(parity.currentTick, kernels, {});
-            
-            // WorkflowManager doesn't increment parity, the Engine does.
-            // But it uses the current tick to resolve slots.
+            await graph.executeTick(parity.currentTick, kernels, {});
+
             expect(parity.currentTick).toBe(initialTick);
-            
-            // Manual increment to simulate engine loop
+
             parity.increment();
             expect(parity.currentTick).toBe(initialTick + 1);
             expect(parity.getFaceIndices('u').slotRead).not.toBe(initialSlot);

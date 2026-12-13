@@ -189,7 +189,6 @@ export class MasterBuffer implements IMasterBuffer {
         return chunk;
     }
 
-    public getChunkViews(chunkId: string): IPhysicalChunk { return this.getChunk(chunkId).physical; }
     public getFaceOffset(chunkIdx: number, faceIdx: number, slotIdx: number = 0): number { return this.layout.getFaceOffset(chunkIdx, faceIdx, slotIdx); }
 
     public syncToDevice(): void {

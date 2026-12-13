@@ -160,10 +160,10 @@ describe('Blind Spots Certification — Halo 2D/3D Zero-Race & Extended @tile (T
             const device = engine.dispatcher.device;
             const sync = new GpuBoundarySynchronizer({ device, isInitialized: true } as any);
 
-            // Prime cache then simulate 70000 tasks
+            // Prime cache then simulate 70000 tasks on stage 0
             sync.syncAll(engine.vGrid, engine.buffer, engine.parityManager, 'write');
-            const parityKey = Array.from((sync as any).batchTaskCounts.keys())[0] as string;
-            (sync as any).batchTaskCounts.set(parityKey, 70000);
+            const firstPlan = Array.from((sync as any).stagePlans.values())[0] as any[][];
+            firstPlan[0][0].taskCount = 70000;
 
             const dispatchSpy = vi.fn();
             const fakeEncoder: any = {
@@ -186,7 +186,7 @@ describe('Blind Spots Certification — Halo 2D/3D Zero-Race & Extended @tile (T
     describe('Angle mort #3 — Extended @tile (3D Scalar, 2D vec2/vec4, and 16KB SRAM Budget Guard)', () => {
         it('should emit valid 3D var<workgroup> SRAM tiling helpers using uniforms.sliceSize', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [
                 { name: 'phi', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 }
             ];
@@ -218,7 +218,7 @@ describe('Blind Spots Certification — Halo 2D/3D Zero-Race & Extended @tile (T
 
         it('should emit valid 2D vec2 and vec4 var<workgroup> SRAM tiling helpers for multi-component faces', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [
                 { name: 'vel', type: 'vec2', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 2 },
                 { name: 'q', type: 'vec4', isPingPong: false, requiresSync: false, pointerOffset: 4, numSlots: 1, numComponents: 4 }
@@ -253,7 +253,7 @@ describe('Blind Spots Certification — Halo 2D/3D Zero-Race & Extended @tile (T
 
         it('should reject @tile configurations exceeding WebGPU 16384-byte workgroup SRAM budget', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [
                 { name: 'phi', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 }
             ];

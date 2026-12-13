@@ -25,7 +25,7 @@ export interface CompileGeometrySpec {
     ny?: number;
     nz?: number;
     isMonoChunk?: boolean;
-    boundaries?: Record<string, BoundarySide | undefined>;
+    boundaries?: Record<string, any>;
 }
 
 export interface ShaderResourceMapping {
@@ -215,8 +215,18 @@ export class WgslReductionBlock implements WgslBlock {
         const start = init === size ? (size >> 1) : init;
         this.code = `@group(0) @binding(1) var<storage, read_write> reduction_results: array<atomic<i32>>;
 var<workgroup> _hc_reduce_sram: array<f32, ${size}>;
-fn atomicAdd_reduction(idx: u32, val: f32, scale: f32) { atomicAdd(&reduction_results[idx], i32(val * scale)); }
+fn _hc_reduce_atomicAddF32(idx: u32, val: f32) {
+    if (val == 0.0) { return; }
+    var old_val = atomicLoad(&reduction_results[idx]);
+    loop {
+        let res = atomicCompareExchangeWeak(&reduction_results[idx], old_val, bitcast<i32>(bitcast<f32>(old_val) + val));
+        if (res.exchanged) { break; }
+        old_val = res.old_value;
+    }
+}
+fn atomicAdd_reduction(idx: u32, val: f32, scale: f32) { _ = scale; _hc_reduce_atomicAddF32(idx, val); }
 fn workgroupReduceAdd(idx: u32, lid: u32, val: f32, scale: f32) {
+    _ = scale;
     _hc_reduce_sram[lid] = val;
     workgroupBarrier();
     var stride = ${start}u;
@@ -226,7 +236,7 @@ fn workgroupReduceAdd(idx: u32, lid: u32, val: f32, scale: f32) {
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid == 0u) { atomicAdd(&reduction_results[idx], i32(_hc_reduce_sram[0u] * scale)); }
+    if (lid == 0u) { _hc_reduce_atomicAddF32(idx, _hc_reduce_sram[0u]); }
 }`;
     }
 }
@@ -261,7 +271,10 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
         const ss = hasG ? 'HYPERCUBE_SLICE_SIZE' : 'uniforms.sliceSize';
         const gE = hasG ? 'HYPERCUBE_GHOSTS' : 'uniforms.ghosts';
         const bounds = geometry?.boundaries || {};
-        const sideFor = (k: string): BoundarySide => bounds[k] || bounds.all || { role: 'wall' };
+        const sideFor = (faceName: string, k: string): BoundarySide => {
+            const fb = bounds.faces?.[faceName];
+            return fb?.[k] || fb?.all || bounds[k] || bounds.all || { role: 'wall' };
+        };
         const sideVal = (s: BoundarySide): number => s.value === undefined ? 0 : (Array.isArray(s.value) ? (s.value[0] ?? 0) : s.value);
         const zeroGhost = !!(geometry?.isMonoChunk && geometry.ghosts === 0 && geometry.nx && geometry.ny);
         const sig = is3D ? 'ix: i32, iy: i32, iz: i32' : 'ix: i32, iy: i32';
@@ -322,7 +335,11 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
             }
 
             const nx = geometry!.nx!, ny = geometry!.ny!, nz = geometry!.nz || 1;
-            const sides = { left: sideFor('left'), right: sideFor('right'), top: sideFor('top'), bottom: sideFor('bottom'), front: sideFor('front'), back: sideFor('back') };
+            const sides = {
+                left: sideFor(f.name, 'left'), right: sideFor(f.name, 'right'),
+                top: sideFor(f.name, 'top'), bottom: sideFor(f.name, 'bottom'),
+                front: sideFor(f.name, 'front'), back: sideFor(f.name, 'back')
+            };
             const allPer = sides.left.role === 'periodic' && sides.right.role === 'periodic' && sides.top.role === 'periodic' && sides.bottom.role === 'periodic'
                 && (!is3D || (sides.front.role === 'periodic' && sides.back.role === 'periodic'));
 

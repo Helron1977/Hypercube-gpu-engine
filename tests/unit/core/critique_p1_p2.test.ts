@@ -9,7 +9,7 @@ import {
     ParityManager,
     MasterBuffer,
     MemoryLayout,
-    UniformStaging,
+    UniformRing,
     GpuBoundarySynchronizer
 } from '../../../src/index';
 import { WgslResourceBlock } from '../../../src/infrastructure/wgsl/WgslBlocks';
@@ -80,7 +80,7 @@ describe('Critique Point 2 + P1 (Batching) + P2 (Cached Halo Sync) — TDD', () 
         });
     });
 
-    describe('Critique 2.3 — Dynamic maxRules guard in UniformStaging (> 8 rules)', () => {
+    describe('Critique 2.3 — Dynamic maxRules guard in UniformRing (> 8 rules)', () => {
         it('should support contracts with more than 8 rules without stagingBuffer overflow', async () => {
             const context = new HypercubeGPUContext();
             await context.initialize();
@@ -109,7 +109,7 @@ describe('Critique Point 2 + P1 (Batching) + P2 (Cached Halo Sync) — TDD', () 
             const vGrid = new VirtualGrid(config, descriptor, contract);
             const parity = new ParityManager(contract);
             const buffer = new MasterBuffer(vGrid, parity, context);
-            const staging = new UniformStaging(vGrid, buffer, parity);
+            const staging = new UniformRing(vGrid, buffer, parity);
 
             staging.ensureBuffers(context.device);
             staging.updateStaging(0, rules, contract.getFaceMappings());
@@ -286,10 +286,12 @@ describe('Critique Point 2 + P1 (Batching) + P2 (Cached Halo Sync) — TDD', () 
             engine.parityManager.increment();
             sync.syncAll(engine.vGrid, engine.buffer, engine.parityManager, 'write');
 
-            const batchBuffers: Map<string, GPUBuffer> = (sync as any).batchBuffers;
-            expect(batchBuffers.size).toBe(2);
+            const stagePlans: Map<string, any[][]> = (sync as any).stagePlans;
+            expect(stagePlans.size).toBe(2);
 
-            const destroySpies = Array.from(batchBuffers.values()).map(b => vi.spyOn(b, 'destroy'));
+            const allBufs = Array.from(stagePlans.values()).flat(2).map(b => b.batchBuf);
+            expect(allBufs.length).toBeGreaterThanOrEqual(2);
+            const destroySpies = allBufs.map(b => vi.spyOn(b, 'destroy'));
             sync.destroy();
             destroySpies.forEach(spy => expect(spy).toHaveBeenCalledTimes(1));
 

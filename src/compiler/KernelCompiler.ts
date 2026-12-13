@@ -36,7 +36,7 @@ export class KernelCompiler {
         composer.add({ id: 'structs', code: layout.structWGSL });
 
         const usesAtomics = mode !== 'Reduction' && (report.usesAtomics || faces.some(f => f.type?.startsWith('atomic')));
-        const usesGlobals = report.usesGlobals || (globals.length > 0 && globals.some(g => source.includes(`_${g.name}`)));
+        const usesGlobals = report.usesGlobals || (globals.length > 0 && globals.some(g => report.usedGlobals.has(g.name)));
         const hasAtomicsGlobal = globals.some(g => g.type?.startsWith('atomic'));
         composer.add(new WgslResourceBlock(usesAtomics, usesGlobals, true, hasAtomicsGlobal));
 
@@ -65,18 +65,17 @@ fn getIndex3D(x: u32, y: u32, z: u32) -> u32 { return (z + ${g}) * ${ss} + (y + 
         }
 
         const mappings: ShaderResourceMapping[] = faces.map(f => {
-            const declaredSlots = (f as any).numSlots || 0;
-            const needsRot = (f as any).isPingPong || (f as any).requiresSync || declaredSlots > 1
-                || source.includes(`_${f.name}_Now`) || source.includes(`_${f.name}_Next`) || source.includes(`_${f.name}_Old`);
+            const declaredSlots = f.numSlots || 0;
+            const needsRot = f.isPingPong || f.requiresSync || declaredSlots > 1 || report.usedParityFaces.has(f.name);
             const numSlots = Math.max(declaredSlots, needsRot ? 2 : 1);
-            return { name: f.name, type: f.type || 'f32', pointerOffset: f.pointerOffset, numSlots, numComponents: (f as any).numComponents || 1 };
+            return { name: f.name, type: f.type || 'f32', pointerOffset: f.pointerOffset, numSlots, numComponents: f.numComponents || 1 };
         });
         composer.add(new WgslAccessorBlock(mappings, is3D, hasGeom));
 
-        const vec4Faces = mappings.filter(m => source.includes(`read4_${m.name}`) || source.includes(`write4_${m.name}`));
+        const vec4Faces = mappings.filter(m => report.usedVec4Faces.has(m.name));
         if (vec4Faces.length > 0) composer.add(new WgslVec4AccessorBlock(vec4Faces, is3D, hasGeom));
 
-        const bcFaces = mappings.filter(m => source.includes(`read_bc_${m.name}`));
+        const bcFaces = mappings.filter(m => report.usedInlineBcFaces.has(m.name));
         if (bcFaces.length > 0) composer.add(new WgslInlineBoundaryBlock(bcFaces, is3D, geometry));
 
         if (report.directives.tiles.length > 0) {
@@ -114,7 +113,7 @@ fn getIndex3D(x: u32, y: u32, z: u32) -> u32 { return (z + ${g}) * ${ss} + (y + 
         return {
             id, code: fullCode, source: fullCode, headerLineCount,
             effectiveEntryPoint: 'hypercube_main', compute: { entryPoint: 'hypercube_main' },
-            layout, audit, faceMappings: mappings, report: report as any,
+            layout, audit, faceMappings: mappings, report,
             metadata: { usesAtomics, usesGlobals, entryPoint: 'hypercube_main' }
         };
     }

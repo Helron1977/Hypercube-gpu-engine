@@ -31,7 +31,7 @@ describe('Unified API - Compiler Parity Certification (Agnostic)', () => {
         `;
 
         const paramNames = ['k1', 'k2', 'dt'];
-        const layout = createUniformLayout(Math.max(paramNames.length, 8), 16, 0);
+        const layout = createUniformLayout(Math.max(paramNames.length, 8), 16);
 
         // 1. Explicit Descriptor Compilation
         const explicitFaces = [

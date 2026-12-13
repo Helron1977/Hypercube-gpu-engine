@@ -11,7 +11,7 @@ describe('High-ROI WebGPU Optimizations Certification (TDD)', () => {
     describe('1. Hierarchical Workgroup Tree Reduction (workgroupReduceAdd)', () => {
         it('should emit var<workgroup> tree reduction helper in Reduction mode matching workgroup size', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [{ name: 'u', type: 'scalar', pointerOffset: 0, numSlots: 1, numComponents: 1 }];
             const src = `
                 @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
@@ -58,7 +58,7 @@ describe('High-ROI WebGPU Optimizations Certification (TDD)', () => {
     describe('2. Compile-Time Geometry Specialization Constants (const STRIDE_ROW / SLICE_SIZE / STRIDE_FACE / GHOSTS)', () => {
         it('should specialize geometry constants in WGSL when geometry metadata is passed to KernelCompiler', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [{ name: 'u', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 }];
             const src = `
                 @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
@@ -88,7 +88,7 @@ describe('High-ROI WebGPU Optimizations Certification (TDD)', () => {
     describe('3. Zero-Barrier Inline Boundary Accessor (read_bc_<face>) for Mono-Chunk & Ghost Pass-Through for Multi-Chunk', () => {
         it('should emit bitmask periodic wrap in read_bc_u for power-of-2 mono-chunk grid with ghosts=0', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [{ name: 'u', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 }];
             const src = `
                 @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
@@ -112,7 +112,7 @@ describe('High-ROI WebGPU Optimizations Certification (TDD)', () => {
 
         it('should emit inline mixed physical BCs (dirichlet, outflow, wall, absorbing) in read_bc_u when ghosts=0', () => {
             const compiler = new KernelCompiler();
-            const layout = createUniformLayout(8, 16, 0);
+            const layout = createUniformLayout(8, 16);
             const faces: any[] = [{ name: 'u', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 1 }];
             const src = `
                 @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)

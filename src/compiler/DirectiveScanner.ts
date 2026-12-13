@@ -7,6 +7,9 @@ export interface ShaderReport {
     usesGlobals: boolean;
     usedFaces: Set<string>;
     usedGlobals: Set<string>;
+    usedVec4Faces: Set<string>;
+    usedInlineBcFaces: Set<string>;
+    usedParityFaces: Set<string>;
     directives: {
         faces: EngineFace[];
         globals: EngineGlobal[];
@@ -36,7 +39,9 @@ const NUM_RE = '[+-]?\\d*\\.?\\d+(?:[eE][+-]?\\d+)?';
 export class DirectiveScanner {
     public scan(source: string): ShaderReport {
         const report: ShaderReport = {
-            usesAtomics: false, usesGlobals: false, usedFaces: new Set(), usedGlobals: new Set(),
+            usesAtomics: false, usesGlobals: false,
+            usedFaces: new Set(), usedGlobals: new Set(),
+            usedVec4Faces: new Set(), usedInlineBcFaces: new Set(), usedParityFaces: new Set(),
             directives: { faces: [], globals: [], params: {}, grid: { x: 1, y: 1, z: 1 }, chunks: { x: 1, y: 1, z: 1 }, boundaries: {}, ghosts: 0, rules: [], tiles: [] },
             errors: []
         };
@@ -131,7 +136,14 @@ export class DirectiveScanner {
                 const gm = name.match(/^(?:read|write|atomicAdd)_global_(.+)$/);
                 if (gm?.[1]) report.usedGlobals.add(gm[1]);
             }
-            if (/^(?:read|write|read4|write4|atomicAdd)_/.test(name) && !name.includes('_global_') && !name.startsWith('read_tile_')) {
+            const vec4m = name.match(/^(?:read4|write4)_(.+)$/);
+            if (vec4m?.[1]) report.usedVec4Faces.add(vec4m[1]);
+            const bcm = name.match(/^read_bc_(.+)$/);
+            if (bcm?.[1]) report.usedInlineBcFaces.add(bcm[1]);
+            const parM = name.match(/^(?:read|write|atomicAdd)_(.+)_(?:Now|Next|Old)$/);
+            if (parM?.[1]) report.usedParityFaces.add(parM[1]);
+
+            if (/^(?:read|write|read4|write4|atomicAdd)_/.test(name) && !name.includes('_global_') && !name.startsWith('read_tile_') && !name.startsWith('read_bc_')) {
                 const fm = name.match(/^(?:read|write|read4|write4|atomicAdd)_([a-zA-Z0-9]+)(?:_.*)?$/);
                 if (fm?.[1]) report.usedFaces.add(fm[1]);
             }
@@ -139,14 +151,25 @@ export class DirectiveScanner {
     }
 
     private parseBoundary(content: string, report: ShaderReport): void {
-        const m = content.match(/^boundary\s+(\w+)\s+(\w+)(.*)$/i);
-        if (!m) return;
-        const side = m[1].toLowerCase(), role = m[2].toLowerCase();
-        if (!VALID_SIDES.has(side) || !VALID_ROLES.has(role)) return;
+        // Supports both:
+        //   // @boundary <side> <role> [args...]
+        //   // @boundary <faceName> <side> <role> [args...]
+        const tokens = content.split(/\s+/);
+        if (tokens.length < 3) return;
+        let faceName: string | undefined;
+        let sideIdx = 1;
+        if (!VALID_SIDES.has(tokens[1].toLowerCase()) && tokens.length >= 4 && VALID_SIDES.has(tokens[2].toLowerCase())) {
+            faceName = tokens[1];
+            sideIdx = 2;
+        }
+        const side = tokens[sideIdx].toLowerCase();
+        const role = tokens[sideIdx + 1]?.toLowerCase();
+        if (!VALID_SIDES.has(side) || !role || !VALID_ROLES.has(role)) return;
 
         const entry: any = { role };
         const nums: number[] = [];
-        for (const tok of (m[3] || '').trim().split(/[\s,]+/).filter(Boolean)) {
+        const rest = tokens.slice(sideIdx + 2).join(' ').split(/[\s,]+/).filter(Boolean);
+        for (const tok of rest) {
             const kv = tok.match(/^(factor|value)=(.+)$/i);
             if (kv) { const v = parseFloat(kv[2]); if (!Number.isNaN(v)) entry[kv[1].toLowerCase()] = v; }
             else { const v = parseFloat(tok); if (!Number.isNaN(v)) nums.push(v); }
@@ -155,7 +178,14 @@ export class DirectiveScanner {
             if ((role === 'absorbing' || role === 'wall') && nums.length === 1 && entry.factor === undefined) entry.factor = nums[0];
             else entry.value = nums.length === 1 ? nums[0] : nums;
         }
-        report.directives.boundaries[side] = entry;
+
+        if (faceName) {
+            report.directives.boundaries.faces ||= {};
+            report.directives.boundaries.faces[faceName] ||= {};
+            report.directives.boundaries.faces[faceName][side] = entry;
+        } else {
+            report.directives.boundaries[side] = entry;
+        }
     }
 
     private parseParam(content: string, report: ShaderReport): void {

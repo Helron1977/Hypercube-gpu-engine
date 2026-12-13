@@ -23,7 +23,7 @@ describe('Lot V8.5 — Compiled ComputeGraph & Strict Browser/Node Isolation (TD
         const graph = engine.graph;
         expect(graph).toBeInstanceOf(ComputeGraph);
 
-        const resolveSpy = vi.spyOn(engine.dispatcher.mapper, 'resolve');
+        const resolveSpy = vi.spyOn(engine.dispatcher.uniforms, 'resolve');
         const encoderSpy = vi.spyOn(engine.dispatcher.device, 'createCommandEncoder');
         resolveSpy.mockClear();
         encoderSpy.mockClear();

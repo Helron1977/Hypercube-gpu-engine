@@ -193,11 +193,16 @@ describe('Lot 3 — Dispatcher Decomposition, GPU Caching & VRAM Lifecycle (TDD)
             bgSpy.mockClear();
 
             const sync = new GpuBoundarySynchronizer({ device, isInitialized: true } as any);
-            for (let i = 0; i < 5; i++) {
+            sync.syncAll(engine.vGrid, engine.buffer, engine.parityManager, 'write');
+            const initialBgCount = bgSpy.mock.calls.length;
+            expect(initialBgCount).toBeGreaterThan(0);
+
+            for (let i = 0; i < 4; i++) {
                 sync.syncAll(engine.vGrid, engine.buffer, engine.parityManager, 'write');
             }
 
-            expect(bgSpy).toHaveBeenCalledTimes(1);
+            // Subsequent calls must reuse cached bindGroups (0 new createBindGroup calls)
+            expect(bgSpy).toHaveBeenCalledTimes(initialBgCount);
             sync.destroy();
             engine.destroy();
         });

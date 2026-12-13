@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import * as CoreApi from '../../../src/index';
 import { GpuCoreFactory } from '../../../src/core/GpuCoreFactory';
-import { UniformStaging } from '../../../src/binding/UniformRing';
+import { UniformRing } from '../../../src/index';
 import { VirtualGrid } from '../../../src/topology/VirtualGrid';
 import { DataContract } from '../../../src/infrastructure/DataContract';
 import { ParityManager } from '../../../src/infrastructure/ParityManager';
@@ -38,7 +38,7 @@ describe('Core Agnosticism & Public Package Contract (TDD)', () => {
                 'VirtualGrid',
                 'MasterBuffer',
                 'MemoryLayout',
-                'UniformStaging',
+                'UniformRing',
                 'createUniformLayout',
                 'ShapeSubsystem',
                 'GpuBoundarySynchronizer',
@@ -87,7 +87,7 @@ describe('Core Agnosticism & Public Package Contract (TDD)', () => {
         });
     });
 
-    describe('3. Compact Object-Free Uniforms in UniformStaging', () => {
+    describe('3. Compact Object-Free Uniforms in UniformRing', () => {
         it('should omit legacy physics/object channels from Uniforms ABI', async () => {
             const context = new HypercubeGPUContext();
             await context.initialize();
@@ -111,10 +111,10 @@ describe('Core Agnosticism & Public Package Contract (TDD)', () => {
             const vGrid = new VirtualGrid(config, descriptor, contract);
             const parity = new ParityManager(contract);
             const buffer = new MasterBuffer(vGrid, parity, context);
-            const staging = new UniformStaging(vGrid, buffer, parity);
-            expect(staging.getLayout().OBJECTS_COUNT).toBe(0);
-            expect(staging.getLayout().structWGSL).not.toContain('GpuObject');
-            staging.destroy();
+            const ring = new UniformRing(vGrid, buffer, parity);
+            expect(ring.getLayout().TOTAL_WORDS).toBeGreaterThan(0);
+            expect(ring.getLayout().structWGSL).not.toContain('GpuObject');
+            ring.destroy();
             buffer.destroy();
         });
     });

@@ -6,8 +6,6 @@ import { LogicalPartitionMapper } from '../memory/MemoryLayout';
 
 export class GpuIoSubsystem {
     private bufferPool: Map<string, Float32Array> = new Map();
-    private static readonly MAX_SAFE_INT32_REDUCE = 2_000_000_000;
-    private static readonly DEFAULT_PRECISION_SCALE = 1_000_000_000;
 
     constructor(
         private vGrid: IVirtualGrid,
@@ -132,10 +130,7 @@ export class GpuIoSubsystem {
 
     public async reduceField(faceName: string, source: string): Promise<number> {
         this.validateFace(faceName);
-        const { nx, ny, nz } = this.vGrid.dimensions;
-        const safeScale = Math.floor(GpuIoSubsystem.MAX_SAFE_INT32_REDUCE / (nx * ny * (nz || 1) * 2.0));
-        const scale = Math.max(1, Math.min(GpuIoSubsystem.DEFAULT_PRECISION_SCALE, safeScale));
-        return (await this.dispatcher.reduce('Reduction', source, 1, scale))[0];
+        return (await this.dispatcher.reduce('Reduction', source, 1))[0];
     }
 
     public async sumField(faceName: string): Promise<number> {
@@ -148,7 +143,7 @@ export class GpuIoSubsystem {
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     var val = 0.0;
     if (${cond}) { val = read_${faceName}(${args}); }
-    workgroupReduceAdd(0u, lid, val, uniforms.params[7u]);
+    workgroupReduceAdd(0u, lid, val, 1.0);
 }`;
         return this.reduceField(faceName, src);
     }

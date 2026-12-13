@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { DirectiveScanner } from '../../src/compiler/DirectiveScanner';
-import { UniformStaging } from '../../src/index';
+import { UniformRing } from '../../src/index';
 import { VirtualGrid } from '../../src/topology/VirtualGrid';
 import { MasterBuffer } from '../../src/memory/MasterBuffer';
 import { ParityManager } from '../../src/infrastructure/ParityManager';
@@ -39,11 +39,11 @@ async function buildUnifiedStaging(source: string, globalRes: { nx: number; ny: 
     const parity = new ParityManager(contract);
     const buffer = new MasterBuffer(vGrid, parity, context);
     parity.refresh();
-    const staging = new UniformStaging(vGrid, buffer, parity);
+    const staging = new UniformRing(vGrid, buffer, parity);
     return { staging, vGrid, buffer, parity, context };
 }
 
-describe('Unified API - Dynamic Topology Certification (Canonical UniformStaging)', () => {
+describe('Unified API - Dynamic Topology Certification (Canonical UniformRing)', () => {
     it('should calculate correct offsets for a 2x2 chunk grid (256x256)', async () => {
         const source = `// @chunks 2x2\n// @face u scalar\n// @ghosts 1`;
         const { staging, buffer } = await buildUnifiedStaging(source, { nx: 256, ny: 256, nz: 1 });
