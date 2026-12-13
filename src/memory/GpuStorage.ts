@@ -17,7 +17,7 @@ export class GpuStorage {
     public readonly gpuAtomicBuffer?: GPUBuffer;
     public readonly gpuGlobalBuffer?: GPUBuffer;
     public readonly gpuGlobalStagingBuffer?: GPUBuffer;
-    public readonly stagingBuffer: GPUBuffer;
+    private _stagingBuffer?: GPUBuffer;
     private _outputTexture?: GPUTexture;
 
     constructor(
@@ -59,12 +59,35 @@ export class GpuStorage {
             });
         }
 
-        // Unified staging buffer for D2H readback
-        this.stagingBuffer = options.stagingBuffer || device.createBuffer({
-            label: 'hypercube_unified_staging',
-            size: Math.max(layout.standardByteLength + layout.atomicByteLength, 65536),
-            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
-        });
+        // Unified staging buffer is lazy unless caller supplied one explicitly
+        if (options.stagingBuffer) {
+            this._stagingBuffer = options.stagingBuffer;
+        }
+    }
+
+    public get hasStagingBuffer(): boolean {
+        return this._stagingBuffer !== undefined;
+    }
+
+    /**
+     * Lazy D2H staging buffer allocation (allocated only when CPU readback is requested).
+     */
+    public get stagingBuffer(): GPUBuffer {
+        if (!this._stagingBuffer) {
+            this._stagingBuffer = this.device.createBuffer({
+                label: 'hypercube_unified_staging',
+                size: Math.max(this.layout.standardByteLength + this.layout.atomicByteLength, 65536),
+                usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+            });
+        }
+        return this._stagingBuffer;
+    }
+
+    public releaseStagingBuffer(): void {
+        if (this._stagingBuffer) {
+            this._stagingBuffer.destroy();
+            this._stagingBuffer = undefined;
+        }
     }
 
     /**
@@ -91,7 +114,7 @@ export class GpuStorage {
         this.gpuAtomicBuffer?.destroy();
         this.gpuGlobalBuffer?.destroy();
         this.gpuGlobalStagingBuffer?.destroy();
-        this.stagingBuffer.destroy();
+        this.releaseStagingBuffer();
         this._outputTexture?.destroy();
         this._outputTexture = undefined;
     }

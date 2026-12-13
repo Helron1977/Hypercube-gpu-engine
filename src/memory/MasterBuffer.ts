@@ -33,12 +33,13 @@ export interface HostMemory {
  */
 export class MasterBuffer implements IMasterBuffer {
     public readonly layout: MemoryLayout;
-    public readonly hostMemory: HostMemory;
 
+    private _hostMemory: HostMemory | null = null;
+    private readonly initialHostOptions?: MemoryAllocationOptions;
     private storage: GpuStorage;
-    private mapper: LogicalPartitionMapper;
+    private mapper: LogicalPartitionMapper | null = null;
     private transferEngine: MemoryTransferEngine;
-    private chunks: Map<string, GpuChunk> = new Map();
+    private _chunks: Map<string, GpuChunk> | null = null;
     private faceMappingCache: Map<string, any> = new Map();
 
     public readonly byteOffset: number = 0;
@@ -55,34 +56,61 @@ export class MasterBuffer implements IMasterBuffer {
     ) {
         this.layout = new MemoryLayout(vGrid, basePhysicalOffset);
         this.globalBufferSize = this.layout.globalByteLength;
+        this.initialHostOptions = options;
 
-        // Host memory allocation (with aliasing support)
-        const standard = this.allocate(options?.rawBuffer, this.layout.standardByteLength);
-        const atomic = this.allocate(options?.rawAtomicBuffer, this.layout.atomicByteLength);
-        const global = this.allocate(options?.rawGlobalBuffer, this.layout.globalByteLength);
-
-        this.hostMemory = { standard, atomic, global };
+        // Materialize host memory eagerly ONLY when caller explicitly provides host buffers
+        if (options?.rawBuffer || options?.rawAtomicBuffer || options?.rawGlobalBuffer) {
+            this.ensureHostMirror();
+        }
 
         const strideFaceBytes = this.layout.strideFace * 4;
         this.byteOffset = options?.byteOffset !== undefined ? options.byteOffset : (basePhysicalOffset * strideFaceBytes);
         this.atomicOffset = options?.atomicOffset !== undefined ? options.atomicOffset : (basePhysicalOffset * strideFaceBytes);
         this.globalOffset = options?.globalOffset || 0;
 
-        // 1. Initialize specialized engines
+        // 1. Initialize GPU storage and transfer engine (VRAM-first: 0 CPU RAM mirror until needed)
         const device = context.device;
         this.storage = new GpuStorage(device, this.layout, options);
-        this.mapper = new LogicalPartitionMapper(this.layout, this.hostMemory);
-        this.transferEngine = new MemoryTransferEngine(device, vGrid, this.layout, this.storage, this.hostMemory);
+        this.transferEngine = new MemoryTransferEngine(device, vGrid, this.layout, this.storage, () => this.ensureHostMirror());
 
-        // 2. Perform initial physical/virtual mapping
-        this.chunks = this.mapper.map();
-
-        // 3. Cache face mappings and host view offsets (matching LogicalPartitionMapper push order)
+        // 2. Cache face mappings and host view offsets (matching LogicalPartitionMapper push order)
         let hostViewOffset = 0;
         for (const mapping of this.layout.getFaceMappingsSnapshot()) {
             this.faceMappingCache.set(mapping.name, { mapping, hostViewOffset });
             hostViewOffset += (mapping.numSlots || 1) * (mapping.numComponents || 1);
         }
+    }
+
+    public get hasHostMirror(): boolean {
+        return this._hostMemory !== null;
+    }
+
+    public get hostMemory(): HostMemory {
+        return this.ensureHostMirror();
+    }
+
+    private ensureHostMirror(): HostMemory {
+        if (!this._hostMemory) {
+            const opts = this.initialHostOptions;
+            const standard = this.allocate(opts?.rawBuffer, this.layout.standardByteLength);
+            const atomic = this.allocate(opts?.rawAtomicBuffer, this.layout.atomicByteLength);
+            const global = this.allocate(opts?.rawGlobalBuffer, this.layout.globalByteLength);
+            this._hostMemory = { standard, atomic, global };
+            this.mapper = new LogicalPartitionMapper(this.layout, this._hostMemory);
+            this._chunks = this.mapper.map();
+        }
+        return this._hostMemory;
+    }
+
+    /**
+     * Releases the CPU RAM mirror and GPU D2H staging buffer to minimize memory footprint
+     * during GPU-only simulation/rendering loops. Re-materializes automatically on next CPU I/O.
+     */
+    public releaseHostMirror(): void {
+        this._hostMemory = null;
+        this.mapper = null;
+        this._chunks = null;
+        this.storage.releaseStagingBuffer();
     }
 
     private allocate(provided: ArrayBuffer | undefined, required: number): ArrayBuffer {
@@ -91,9 +119,9 @@ export class MasterBuffer implements IMasterBuffer {
 
     // --- IMasterBuffer Implementation ---
 
-    public get rawBuffer(): ArrayBuffer { return this.hostMemory.standard; }
-    public get rawAtomicBuffer(): ArrayBuffer { return this.hostMemory.atomic; }
-    public get rawGlobalBuffer(): ArrayBuffer { return this.hostMemory.global; }
+    public get rawBuffer(): ArrayBuffer { return this.ensureHostMirror().standard; }
+    public get rawAtomicBuffer(): ArrayBuffer { return this.ensureHostMirror().atomic; }
+    public get rawGlobalBuffer(): ArrayBuffer { return this.ensureHostMirror().global; }
 
     public get byteLength(): number { return this.layout.byteLength; }
     public get totalSlotsPerChunk(): number { return this.layout.totalSlotsPerChunk; }
@@ -103,10 +131,9 @@ export class MasterBuffer implements IMasterBuffer {
     public get gpuGlobalBuffer(): GPUBuffer | undefined { return this.storage.gpuGlobalBuffer; }
     public get gpuOutputTexture(): GPUTexture { return this.storage.outputTexture; }
 
-    // Offset properties for GpuDispatcher (removed duplicate getters, using readonly properties)
-
     public getChunk(chunkId: string): GpuChunk {
-        const chunk = this.chunks.get(chunkId);
+        this.ensureHostMirror();
+        const chunk = this._chunks!.get(chunkId);
         if (!chunk) throw new Error(`Chunk '${chunkId}' not found in MasterBuffer.`);
         return chunk;
     }
@@ -187,6 +214,9 @@ export class MasterBuffer implements IMasterBuffer {
     }
 
     public destroy(): void {
+        this._hostMemory = null;
+        this.mapper = null;
+        this._chunks = null;
         this.storage.destroy();
     }
 }

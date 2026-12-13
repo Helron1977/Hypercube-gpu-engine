@@ -15,8 +15,14 @@ export class MemoryTransferEngine {
         private vGrid: IVirtualGrid,
         private layout: MemoryLayout,
         private storage: GpuStorage,
-        private memory: HostMemory
+        private memoryOrProvider: HostMemory | (() => HostMemory)
     ) {}
+
+    private get memory(): HostMemory {
+        return typeof this.memoryOrProvider === 'function'
+            ? this.memoryOrProvider()
+            : this.memoryOrProvider;
+    }
 
     /**
      * Sync host buffer to GPU.
