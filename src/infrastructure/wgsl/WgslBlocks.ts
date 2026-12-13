@@ -208,11 +208,31 @@ export class WgslGlobalBlock implements WgslBlock {
 export class WgslReductionBlock implements WgslBlock {
     readonly id = 'reduction';
     readonly code: string;
-    constructor(wgThreads: number = 64) {
+    constructor(wgThreads: number = 64, deterministicPartials: boolean = false) {
         const size = Math.max(1, wgThreads);
         let init = 1;
         while ((init << 1) <= size) init <<= 1;
         const start = init === size ? (size >> 1) : init;
+        const treeLoop = `_hc_reduce_sram[lid] = val;
+    workgroupBarrier();
+    var stride = ${start}u;
+    loop {
+        if (stride == 0u) { break; }
+        if (lid < stride && (lid + stride) < ${size}u) { _hc_reduce_sram[lid] = _hc_reduce_sram[lid] + _hc_reduce_sram[lid + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }`;
+
+        if (deterministicPartials) {
+            this.code = `@group(0) @binding(1) var<storage, read_write> reduction_partials: array<f32>;
+var<workgroup> _hc_reduce_sram: array<f32, ${size}>;
+fn workgroupReduceSlot(slotIdx: u32, wgIdx: u32, lid: u32, val: f32) {
+    ${treeLoop}
+    if (lid == 0u) { reduction_partials[wgIdx * 4u + slotIdx] = _hc_reduce_sram[0u]; }
+}`;
+            return;
+        }
+
         this.code = `@group(0) @binding(1) var<storage, read_write> reduction_results: array<atomic<i32>>;
 var<workgroup> _hc_reduce_sram: array<f32, ${size}>;
 fn _hc_reduce_atomicAddF32(idx: u32, val: f32) {
@@ -227,15 +247,7 @@ fn _hc_reduce_atomicAddF32(idx: u32, val: f32) {
 fn atomicAdd_reduction(idx: u32, val: f32, scale: f32) { _ = scale; _hc_reduce_atomicAddF32(idx, val); }
 fn workgroupReduceAdd(idx: u32, lid: u32, val: f32, scale: f32) {
     _ = scale;
-    _hc_reduce_sram[lid] = val;
-    workgroupBarrier();
-    var stride = ${start}u;
-    loop {
-        if (stride == 0u) { break; }
-        if (lid < stride && (lid + stride) < ${size}u) { _hc_reduce_sram[lid] = _hc_reduce_sram[lid] + _hc_reduce_sram[lid + stride]; }
-        workgroupBarrier();
-        stride = stride >> 1u;
-    }
+    ${treeLoop}
     if (lid == 0u) { _hc_reduce_atomicAddF32(idx, _hc_reduce_sram[0u]); }
 }`;
     }

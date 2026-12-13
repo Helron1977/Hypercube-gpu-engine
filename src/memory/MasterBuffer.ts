@@ -43,6 +43,7 @@ export class MasterBuffer implements IMasterBuffer {
     private _outputTexture?: GPUTexture;
 
     private _hostMemory: HostMemory | null = null;
+    private _globalHostBuffer: ArrayBuffer | null = null;
     private _chunks: Map<string, GpuChunk> | null = null;
     private readonly faceMappingCache: Map<string, { mapping: any; hostViewOffset: number }> = new Map();
     private stagingLock: Promise<void> | null = null;
@@ -58,8 +59,11 @@ export class MasterBuffer implements IMasterBuffer {
         this.layout = new MemoryLayout(vGrid, basePhysicalOffset);
         this.globalBufferSize = this.layout.globalByteLength;
 
-        if (options?.rawBuffer || options?.rawAtomicBuffer || options?.rawGlobalBuffer) {
+        if (options?.rawBuffer || options?.rawAtomicBuffer) {
             this.ensureHostMirror();
+        }
+        if (options?.rawGlobalBuffer) {
+            this._globalHostBuffer = options.rawGlobalBuffer;
         }
 
         const strideFaceBytes = this.layout.strideFace * 4;
@@ -133,7 +137,7 @@ export class MasterBuffer implements IMasterBuffer {
             this._hostMemory = {
                 standard: alloc(this.options?.rawBuffer, this.layout.standardByteLength),
                 atomic: alloc(this.options?.rawAtomicBuffer, this.layout.atomicByteLength),
-                global: alloc(this.options?.rawGlobalBuffer, this.layout.globalByteLength)
+                global: this.rawGlobalBuffer
             };
             this._chunks = new LogicalPartitionMapper(this.layout, this._hostMemory).map();
         }
@@ -151,7 +155,14 @@ export class MasterBuffer implements IMasterBuffer {
 
     public get rawBuffer(): ArrayBuffer { return this.ensureHostMirror().standard; }
     public get rawAtomicBuffer(): ArrayBuffer { return this.ensureHostMirror().atomic; }
-    public get rawGlobalBuffer(): ArrayBuffer { return this.ensureHostMirror().global; }
+    public get rawGlobalBuffer(): ArrayBuffer {
+        if (!this._globalHostBuffer) {
+            const req = this.layout.globalByteLength;
+            const p = this.options?.rawGlobalBuffer;
+            this._globalHostBuffer = (p && p.byteLength >= req) ? p : new ArrayBuffer(req);
+        }
+        return this._globalHostBuffer;
+    }
     public get byteLength(): number { return this.layout.byteLength; }
     public get totalSlotsPerChunk(): number { return this.layout.totalSlotsPerChunk; }
     public get strideFace(): number { return this.layout.strideFace; }

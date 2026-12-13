@@ -56,16 +56,22 @@ describe('Blind Spots Certification — Halo 2D/3D Zero-Race & Extended @tile (T
             // Every chunk is 8x8 with ghost=1 -> 4 faces (4*8 = 32) + 4 corners (4) = 36 ghost cells per chunk -> 144 total
             expect(dstCounts.size).toBe(4 * 36);
 
-            // Every src offset must lie strictly inside its chunk's interior [1..8] x [1..8]
+            // Sequential X -> Y stages: Stage 0 reads strictly interior [1..8]x[1..8];
+            // Stage 1 reads [0..9]x[1..8] (interior + Stage 0 X-ghosts) and NEVER overlaps its own dsts.
             const { strideRow, strideChunkStandard } = engine.buffer.layout;
-            for (const { src } of pairs) {
-                const local = src % strideChunkStandard;
-                const y = Math.floor(local / strideRow);
-                const x = local % strideRow;
-                expect(x).toBeGreaterThanOrEqual(1);
-                expect(x).toBeLessThanOrEqual(8);
-                expect(y).toBeGreaterThanOrEqual(1);
-                expect(y).toBeLessThanOrEqual(8);
+            for (const stage of [0, 1]) {
+                const stTasks = tasks.filter((t: any) => t.stage === stage);
+                const stExp = expandTaskOffsets(stTasks);
+                for (const { src } of stExp.pairs) {
+                    expect(stExp.dstCounts.has(src), `Intra-stage RW race at offset ${src} in stage ${stage}`).toBe(false);
+                    const local = src % strideChunkStandard;
+                    const y = Math.floor(local / strideRow);
+                    const x = local % strideRow;
+                    expect(x).toBeGreaterThanOrEqual(stage === 0 ? 1 : 0);
+                    expect(x).toBeLessThanOrEqual(stage === 0 ? 8 : 9);
+                    expect(y).toBeGreaterThanOrEqual(1);
+                    expect(y).toBeLessThanOrEqual(8);
+                }
             }
 
             sync.destroy();
@@ -88,10 +94,10 @@ describe('Blind Spots Certification — Halo 2D/3D Zero-Race & Extended @tile (T
             const sync = new GpuBoundarySynchronizer({ device: engine.dispatcher.device, isInitialized: true } as any);
             const tasks = (sync as any).buildSyncTasks(engine.vGrid, engine.buffer.layout, 1, [0]);
 
-            // 8 chunks * 26 joints (6 faces + 12 edges + 8 corners) * 1 ghost layer = 208 tasks (NOT O(nz) ~ 1000+)
-            expect(tasks.length).toBe(8 * 26);
+            // Unified sequential X->Y->Z stages: 8 chunks * 6 axial faces * 1 ghost layer = 48 tasks (covers all 26 neighbors!)
+            expect(tasks.length).toBe(8 * 6);
 
-            const { dstCounts, pairs } = expandTaskOffsets(tasks);
+            const { dstCounts } = expandTaskOffsets(tasks);
             for (const [dst, count] of dstCounts.entries()) {
                 expect(count, `Duplicate 3D write at offset ${dst}`).toBe(1);
             }
@@ -100,18 +106,22 @@ describe('Blind Spots Certification — Halo 2D/3D Zero-Race & Extended @tile (T
             expect(dstCounts.size).toBe(8 * (10 * 10 * 10 - 8 * 8 * 8));
 
             const { strideRow, sliceSize, strideChunkStandard } = engine.buffer.layout;
-            for (const { src } of pairs) {
-                const local = src % strideChunkStandard;
-                const z = Math.floor(local / sliceSize);
-                const rem = local % sliceSize;
-                const y = Math.floor(rem / strideRow);
-                const x = rem % strideRow;
-                expect(x).toBeGreaterThanOrEqual(1);
-                expect(x).toBeLessThanOrEqual(8);
-                expect(y).toBeGreaterThanOrEqual(1);
-                expect(y).toBeLessThanOrEqual(8);
-                expect(z).toBeGreaterThanOrEqual(1);
-                expect(z).toBeLessThanOrEqual(8);
+            for (const stage of [0, 1, 2]) {
+                const stExp = expandTaskOffsets(tasks.filter((t: any) => t.stage === stage));
+                for (const { src } of stExp.pairs) {
+                    expect(stExp.dstCounts.has(src), `Intra-stage 3D RW race at offset ${src} in stage ${stage}`).toBe(false);
+                    const local = src % strideChunkStandard;
+                    const z = Math.floor(local / sliceSize);
+                    const rem = local % sliceSize;
+                    const y = Math.floor(rem / strideRow);
+                    const x = rem % strideRow;
+                    expect(x).toBeGreaterThanOrEqual(stage === 0 ? 1 : 0);
+                    expect(x).toBeLessThanOrEqual(stage === 0 ? 8 : 9);
+                    expect(y).toBeGreaterThanOrEqual(stage <= 1 ? 1 : 0);
+                    expect(y).toBeLessThanOrEqual(stage <= 1 ? 8 : 9);
+                    expect(z).toBeGreaterThanOrEqual(1);
+                    expect(z).toBeLessThanOrEqual(8);
+                }
             }
 
             sync.destroy();

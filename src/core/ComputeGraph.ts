@@ -195,7 +195,7 @@ export class ComputeGraph {
                 const wg = is3D ? 'HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z' : 'HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1';
                 const cond = is3D ? 'id.x < uniforms.nx && id.y < uniforms.ny && id.z < uniforms.nz' : 'id.x < uniforms.nx && id.y < uniforms.ny';
                 const args = is3D ? 'id.x, id.y, id.z' : 'id.x, id.y';
-                const defSrc = `@compute @workgroup_size(${wg})\nfn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) { var val = 0.0; if (${cond}) { val = read_${rs.face}(${args}); } workgroupReduceAdd(0u, lid, val, 1.0); }`;
+                const defSrc = `@compute @workgroup_size(${wg})\nfn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) { var val = 0.0; if (${cond}) { val = read_${rs.face}(${args}); } workgroupReduceSlot(0u, (wg.z * nwg.y + wg.y) * nwg.x + wg.x, lid, val); }`;
                 const gm = rs.targetGlobal ? this.vGrid.dataContract.getGlobal(rs.targetGlobal) : undefined;
                 const count = gm ? Math.min(gm.count, 4) : 1;
                 const values = await this.dispatcher.reduce(rs.name, (rs.kernel && kernels[rs.kernel]) || kernels[rs.name] || defSrc, count);

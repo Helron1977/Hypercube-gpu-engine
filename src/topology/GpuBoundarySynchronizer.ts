@@ -1,4 +1,4 @@
-import { IVirtualGrid, IBoundarySynchronizer, faceToDelta } from './VirtualGrid';
+import { IVirtualGrid, IBoundarySynchronizer, ChunkId } from './VirtualGrid';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { IGpuContext, BoundarySide } from '../infrastructure/types';
@@ -26,6 +26,14 @@ interface StageDispatch {
 }
 
 const MAX_DISPATCH_X = 65535;
+const AXIAL_FACES: Array<{ face: 'left' | 'right' | 'top' | 'bottom' | 'front' | 'back'; dx: number; dy: number; dz: number; stage: 0 | 1 | 2 }> = [
+    { face: 'left',   dx: -1, dy:  0, dz:  0, stage: 0 },
+    { face: 'right',  dx:  1, dy:  0, dz:  0, stage: 0 },
+    { face: 'top',    dx:  0, dy: -1, dz:  0, stage: 1 },
+    { face: 'bottom', dx:  0, dy:  1, dz:  0, stage: 1 },
+    { face: 'front',  dx:  0, dy:  0, dz: -1, stage: 2 },
+    { face: 'back',   dx:  0, dy:  0, dz:  1, stage: 2 }
+];
 
 const buildSyncWgsl = (sharded: boolean): string => `
 struct SyncParams {
@@ -138,6 +146,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         const k = `${t.srcChunk}_${t.dstChunk}`;
                         (grouped.get(k) || (grouped.set(k, []), grouped.get(k)!)).push(t);
                     }
+                    const dispatches: StageDispatch[] = [];
                     for (const [k, tasks] of grouped) {
                         const same = tasks[0].srcChunk === tasks[0].dstChunk;
                         const batchBuf = this.uploadTasks(tasks, `halo_s${stageIdx}_${slotKey}_${k}`);
@@ -145,8 +154,11 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         const bindGroup = same
                             ? this.device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: dstBuf } }, { binding: 2, resource: { buffer: batchBuf } }] })
                             : this.device.createBindGroup({ layout: this.shardedPipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: buffer.getChunkBuffer(tasks[0].srcChunk).buffer } }, { binding: 1, resource: { buffer: dstBuf } }, { binding: 2, resource: { buffer: batchBuf } }] });
-                        stages[stageIdx].push({ sameBuffer: same, bindGroup, batchBuf, taskCount: tasks.length });
+                        dispatches.push({ sameBuffer: same, bindGroup, batchBuf, taskCount: tasks.length });
                     }
+                    // Group by pipeline type to minimize setPipeline switches within the pass
+                    dispatches.sort((a, b) => Number(b.sameBuffer) - Number(a.sameBuffer));
+                    stages[stageIdx] = dispatches;
                 } else {
                     const batchBuf = this.uploadTasks(stTasks, `halo_s${stageIdx}_${slotKey}`);
                     const bindGroup = this.device.createBindGroup({
@@ -165,8 +177,10 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         const enc = encoder || this.device.createCommandEncoder({ label: 'halo_sync_encoder' });
         for (let sIdx = 0; sIdx < nonEmpty.length; sIdx++) {
             const pass = enc.beginComputePass({ label: `halo_sync_${slotKey}_s${sIdx}` });
+            let activePipe: GPUComputePipeline | null = null;
             for (const b of nonEmpty[sIdx]) {
-                pass.setPipeline(b.sameBuffer ? this.pipeline : this.shardedPipeline!);
+                const pipe = b.sameBuffer ? this.pipeline : this.shardedPipeline!;
+                if (pipe !== activePipe) { pass.setPipeline(pipe); activePipe = pipe; }
                 pass.setBindGroup(0, b.bindGroup);
                 pass.dispatchWorkgroups(Math.min(MAX_DISPATCH_X, b.taskCount), Math.ceil(b.taskCount / MAX_DISPATCH_X), 1);
             }
@@ -176,10 +190,12 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
     }
 
     /**
-     * Builds mathematically disjoint tasks partitioned into sequential stages:
-     *   Stage 0: inter-chunk / periodic joints + physical X boundaries (interior Y, Z)
-     *   Stage 1: physical Y boundaries across full X width [0..myNx+2*pad) -> populates XY corners
-     *   Stage 2: physical Z boundaries across full XY slice [0..myNx+2*pad)x[0..myNy+2*pad) -> populates 3D edges/corners
+     * Unified sequential axial halo exchange (X -> Y -> Z):
+     *   Stage 0 (X): all X joints, X periodic (incl. per-face), and X physical BCs over interior Y, Z.
+     *   Stage 1 (Y): all Y joints, Y periodic (incl. per-face), and Y physical BCs over fullX = [0..nx+2*pad),
+     *                automatically propagating all X ghosts into all 4 XY corners for ANY mixed BC combination.
+     *   Stage 2 (Z): in 3D, all Z transfers over fullXY = [0..nx+2*pad) x [0..ny+2*pad),
+     *                automatically propagating XY ghosts & corners into all 12 edges and 8 3D corners.
      */
     private buildSyncTasks(
         vGrid: IVirtualGrid,
@@ -193,73 +209,78 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         const list: SyncFaceTarget[] = targets.map(t => typeof t === 'number' ? { slot: t, component: 0 } : t);
         const is3D = vGrid.dimensions.nz > 1;
         const bounds: Record<string, any> = vGrid.config?.boundaries || {};
+        const { x: cxCount, y: cyCount, z: czCountRaw } = vGrid.chunkLayout || { x: 1, y: 1, z: 1 };
+        const czCount = czCountRaw || 1;
         const idxById = new Map(vGrid.chunks.map((c, i) => [c.id, i]));
+        const wrap = (v: number, m: number) => (v + m) % m;
 
-        const range = (dir: number, my: number, nb: number, active: boolean) =>
-            !active ? { src: 0, dst: 0, len: 1 }
-                : dir === 0 ? { src: pad, dst: pad, len: my }
-                : dir < 0 ? { src: nb, dst: 0, len: pad }
-                : { src: pad, dst: my + pad, len: pad };
-
-        const sideFor = (faceName: string | undefined, side: string, fallbackRole: string): BoundarySide => {
+        const sideFor = (faceName: string | undefined, side: string): BoundarySide => {
             const fb = faceName ? bounds.faces?.[faceName] : undefined;
-            return fb?.[side] || fb?.all || bounds[side] || bounds.all || { role: fallbackRole as any };
+            return fb?.[side] || fb?.all || bounds[side] || bounds.all || { role: 'wall' };
         };
         const sideVal = (s: BoundarySide | undefined, c: number) =>
             !s || s.value === undefined ? 0 : (Array.isArray(s.value) ? (s.value[c] ?? s.value[0] ?? 0) : s.value);
 
+        const activeFaces = is3D ? AXIAL_FACES : AXIAL_FACES.slice(0, 4);
+
         for (let i = 0; i < vGrid.chunks.length; i++) {
             const ch = vGrid.chunks[i];
             const myBase = sharded ? 0 : i * sc;
-            const myNx = ch.localDimensions?.nx ?? Math.floor(vGrid.dimensions.nx / vGrid.chunkLayout.x);
-            const myNy = ch.localDimensions?.ny ?? Math.floor(vGrid.dimensions.ny / vGrid.chunkLayout.y);
-            const myNz = is3D ? (ch.localDimensions?.nz ?? Math.floor(vGrid.dimensions.nz / vGrid.chunkLayout.z)) : 1;
+            const myNx = ch.localDimensions?.nx ?? Math.floor(vGrid.dimensions.nx / cxCount);
+            const myNy = ch.localDimensions?.ny ?? Math.floor(vGrid.dimensions.ny / cyCount);
+            const myNz = is3D ? (ch.localDimensions?.nz ?? Math.floor(vGrid.dimensions.nz / czCount)) : 1;
             const fullX = myNx + 2 * pad;
             const fullY = myNy + 2 * pad;
-            const zInt = is3D ? pad : 0, zLen = is3D ? myNz : 1;
+            const zInt = is3D ? pad : 0;
+            const zLen = is3D ? myNz : 1;
 
-            for (const joint of ch.joints) {
-                const [dx, dy, dz] = faceToDelta(joint.face);
-                if (!dx && !dy && !dz) continue;
-                if (!is3D && dz !== 0) continue;
+            for (const { face, dx, dy, dz, stage } of activeFaces) {
+                const ncx = ch.x + dx, ncy = ch.y + dy, ncz = (ch.z || 0) + dz;
+                const isInternalJoint = ncx >= 0 && ncx < cxCount && ncy >= 0 && ncy < cyCount && ncz >= 0 && ncz < czCount;
+                const nDir = dx || dy || dz;
+                const nExt = dx ? myNx : dy ? myNy : myNz;
 
-                if (joint.role === 'joint' && joint.neighborId) {
-                    const nbIdx = idxById.get(joint.neighborId);
-                    if (nbIdx === undefined) continue;
-                    const nb = vGrid.chunks[nbIdx];
-                    const theirBase = sharded ? 0 : nbIdx * sc;
-                    const rx = range(dx, myNx, nb.localDimensions?.nx ?? myNx, true);
-                    const ry = range(dy, myNy, nb.localDimensions?.ny ?? myNy, true);
-                    const rz = range(dz, myNz, is3D ? (nb.localDimensions?.nz ?? myNz) : 1, is3D);
+                const planeOff = (n: number) =>
+                    dz ? (n * ss)
+                    : dy ? (zInt * ss + n * sr)
+                    : (zInt * ss + pad * sr + n);
+                const countInner = dz ? fullX : dy ? fullX : myNy;
+                const strideInner = dz || dy ? 1 : sr;
+                const countOuter = dz ? fullY : zLen;
+                const strideOuter = dz ? sr : ss;
 
-                    for (const { slot } of list) {
-                        const mF = myBase + slot * sf, tF = theirBase + slot * sf;
-                        const kLen = dz !== 0 ? rz.len : dy !== 0 ? ry.len : rx.len;
-                        for (let k = 0; k < kLen; k++) {
-                            const sOff = tF + (rz.src + (dz ? k : 0)) * ss + (ry.src + (!dz && dy ? k : 0)) * sr + (rx.src + (!dz && !dy ? k : 0));
-                            const dOff = mF + (rz.dst + (dz ? k : 0)) * ss + (ry.dst + (!dz && dy ? k : 0)) * sr + (rx.dst + (!dz && !dy ? k : 0));
+                for (const { faceName, slot, component } of list) {
+                    const mF = myBase + slot * sf;
+                    const side = isInternalJoint ? undefined : sideFor(faceName, face);
+                    const isPeriodic = !isInternalJoint && side!.role === 'periodic';
+
+                    if (isInternalJoint || isPeriodic) {
+                        const nbId = ChunkId.from(wrap(ncx, cxCount), wrap(ncy, cyCount), wrap(ncz, czCount));
+                        const nbIdx = idxById.get(nbId);
+                        if (nbIdx === undefined) continue;
+                        const nb = vGrid.chunks[nbIdx];
+                        const theirBase = sharded ? 0 : nbIdx * sc;
+                        const tF = theirBase + slot * sf;
+                        const nbExt = dx ? (nb.localDimensions?.nx ?? myNx)
+                            : dy ? (nb.localDimensions?.ny ?? myNy)
+                            : (nb.localDimensions?.nz ?? myNz);
+
+                        for (let k = 0; k < pad; k++) {
+                            const srcN = nDir < 0 ? (nbExt + k) : (pad + k);
+                            const dstN = nDir < 0 ? k : (nExt + pad + k);
                             tasks.push({
-                                stage: 0, srcChunk: nbIdx, dstChunk: i, srcOffset: sOff, dstOffset: dOff,
-                                countInner: dz || dy ? rx.len : ry.len, strideInner: dz || dy ? 1 : sr,
-                                countOuter: dz ? ry.len : rz.len, strideOuter: dz ? sr : ss,
+                                stage, srcChunk: nbIdx, dstChunk: i,
+                                srcOffset: tF + planeOff(srcN), dstOffset: mF + planeOff(dstN),
+                                countInner, strideInner, countOuter, strideOuter,
                                 factor: 1.0, bias: 0.0
                             });
                         }
+                        continue;
                     }
-                    continue;
-                }
 
-                if ((dx ? 1 : 0) + (dy ? 1 : 0) + (dz ? 1 : 0) !== 1) continue;
-                const nDir = dx || dy || dz;
-                const nExt = dx ? myNx : dy ? myNy : myNz;
-                const stage: 0 | 1 | 2 = dx ? 0 : dy ? 1 : 2;
-
-                for (const { faceName, slot, component } of list) {
-                    const side = sideFor(faceName, joint.face, joint.role);
-                    const role = side.role || joint.role;
-                    const mF = myBase + slot * sf;
+                    // Physical outer domain boundary condition
+                    const role = side!.role || 'wall';
                     const val = sideVal(side, component);
-
                     for (let k = 0; k < pad; k++) {
                         const dstN = nDir < 0 ? pad - 1 - k : nExt + pad + k;
                         const edgeN = nDir < 0 ? pad : nExt + pad - 1;
@@ -269,24 +290,14 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         if (role === 'dirichlet' || role === 'inflow' || role === 'moving_wall') { srcN = dstN; factor = 0.0; bias = val; }
                         else if (role === 'neumann') { bias = (k + 1) * val; }
                         else if (role === 'outflow' || role === 'clamped') { /* edge copy */ }
-                        else if (role === 'symmetry') { srcN = mirrorN; factor = side.factor ?? 1.0; }
-                        else if (role === 'absorbing') { factor = side.factor ?? 0.0; bias = val; }
-                        else { srcN = mirrorN; factor = side.factor ?? -1.0; bias = 2.0 * val; }
+                        else if (role === 'symmetry') { srcN = mirrorN; factor = side!.factor ?? 1.0; }
+                        else if (role === 'absorbing') { factor = side!.factor ?? 0.0; bias = val; }
+                        else { srcN = mirrorN; factor = side!.factor ?? -1.0; bias = 2.0 * val; }
 
-                        // Stage 0 (X): y in [pad..pad+myNy), z in [zInt..zInt+zLen)
-                        // Stage 1 (Y): x in [0..fullX), z in [zInt..zInt+zLen)  -> fills XY corners from X ghosts
-                        // Stage 2 (Z): x in [0..fullX), y in [0..fullY)         -> fills XZ/YZ edges & XYZ corners
-                        const planeOff = (n: number) =>
-                            dz ? (n * ss)
-                            : dy ? (zInt * ss + n * sr)
-                            : (zInt * ss + pad * sr + n);
                         tasks.push({
                             stage, srcChunk: i, dstChunk: i,
                             srcOffset: mF + planeOff(srcN), dstOffset: mF + planeOff(dstN),
-                            countInner: dz ? fullX : dy ? fullX : myNy,
-                            strideInner: dz || dy ? 1 : sr,
-                            countOuter: dz ? fullY : zLen,
-                            strideOuter: dz ? sr : ss,
+                            countInner, strideInner, countOuter, strideOuter,
                             factor, bias
                         });
                     }

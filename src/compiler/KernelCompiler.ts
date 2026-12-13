@@ -91,7 +91,11 @@ fn getIndex3D(x: u32, y: u32, z: u32) -> u32 { return (z + ${g}) * ${ss} + (y + 
         if (usesGlobals && globals.length > 0) {
             composer.add(new WgslGlobalBlock(globals.map(gl => ({ name: gl.name, type: gl.type, pointerOffset: 0, numSlots: 1, count: gl.count }))));
         }
-        if (mode === 'Reduction') composer.add(new WgslReductionBlock(workgroupSize.x * workgroupSize.y * (is3D ? workgroupSize.z : 1)));
+        if (mode === 'Reduction') {
+            const strippedSrc = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+            const deterministicPartials = /\bworkgroupReduceSlot\b/.test(strippedSrc);
+            composer.add(new WgslReductionBlock(workgroupSize.x * workgroupSize.y * (is3D ? workgroupSize.z : 1), deterministicPartials));
+        }
 
         const header = composer.render();
         const target = `fn ${entryPoint}(`;

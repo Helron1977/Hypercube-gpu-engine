@@ -246,12 +246,12 @@ describe('Critique Point 2 + P1 (Batching) + P2 (Cached Halo Sync) — TDD', () 
 
             // 10 ticks on 2x1 chunks with ghosts=1:
             // Must use 1 CommandEncoder, 1 queue.submit!
-            // writeBuffer = 1 (uniform ring) + 2 (halo batch parity 0 & parity 1) = 3 total!
+            // writeBuffer = 1 (uniform ring) + 2 parities * 2 axial stages (X + Y) = 5 total!
             await engine.step(10);
             expect(engine.parityManager.currentTick).toBe(10);
             expect(encoderSpy).toHaveBeenCalledTimes(1);
             expect(submitSpy).toHaveBeenCalledTimes(1);
-            expect(writeSpy).toHaveBeenCalledTimes(3);
+            expect(writeSpy).toHaveBeenCalledTimes(5);
 
             // Next 10 ticks in steady state: 1 CommandEncoder, 1 submit, 0 writeBuffer!
             encoderSpy.mockClear();

@@ -140,10 +140,10 @@ export class GpuIoSubsystem {
         const cond = is3D ? 'id.x < uniforms.nx && id.y < uniforms.ny && id.z < uniforms.nz' : 'id.x < uniforms.nx && id.y < uniforms.ny';
         const args = is3D ? 'id.x, id.y, id.z' : 'id.x, id.y';
         const src = `@compute @workgroup_size(${wg})
-fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     var val = 0.0;
     if (${cond}) { val = read_${faceName}(${args}); }
-    workgroupReduceAdd(0u, lid, val, 1.0);
+    workgroupReduceSlot(0u, (wg.z * nwg.y + wg.y) * nwg.x + wg.x, lid, val);
 }`;
         return this.reduceField(faceName, src);
     }

@@ -756,4 +756,112 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
         expect(rhoOut[0]).toBe(7.0);
         cEng.destroy();
     });
+
+    it('should execute per-face periodic with ghosts>0, mixed wall-X/periodic-Y corners, and bit-exact deterministic sumField on real GPU', async () => {
+        // 1. Per-face periodic with ghosts=1: u is periodic in X while global & v are wall in X
+        const pfWgsl = `
+            // @grid 4x4
+            // @ghosts 1
+            // @boundary all wall
+            // @boundary u left periodic
+            // @boundary u right periodic
+            // @face u scalar pingpong sync
+            // @face v scalar pingpong sync
+            // @rule probe fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                if (id.x == 0u && id.y == 1u) {
+                    write_u(0u, 1u, read_bc_u(-1, 1));
+                    write_v(0u, 1u, read_bc_v(-1, 1));
+                } else {
+                    write_u(id.x, id.y, read_u(id.x, id.y));
+                    write_v(id.x, id.y, read_v(id.x, id.y));
+                }
+            }
+        `;
+        const pfEng = await GpuCoreFactory.build('S7PerFacePeriodicE2E', pfWgsl, {}, false, context);
+        const initUV = new Float32Array(16).fill(0);
+        initUV[1 * 4 + 0] = 11.0; // left edge
+        initUV[1 * 4 + 3] = 14.0; // right edge
+        await pfEng.writeFace('u', initUV);
+        await pfEng.writeFace('v', initUV);
+        await pfEng.step(1);
+        const uRes = await pfEng.readFace('u');
+        const vRes = await pfEng.readFace('v');
+        expect(uRes[1 * 4 + 0]).toBe(14.0);  // u wrapped periodically from x=3 -> 14.0!
+        expect(vRes[1 * 4 + 0]).toBe(-11.0); // v reflected by wall -> -11.0!
+        pfEng.destroy();
+
+        // 2. Mixed wall in X + periodic in Y with ghosts=1: verify all 4 halo corners are overwritten (no stale -999)
+        const mixWgsl = `
+            // @grid 4x4
+            // @ghosts 1
+            // @boundary left wall
+            // @boundary right wall
+            // @boundary top periodic
+            // @boundary bottom periodic
+            // @face u scalar pingpong sync
+            // @rule probeCorners fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                // Sample all 4 diagonal outer corners into the 4 inner corners
+                if (id.x == 0u && id.y == 0u) { write_u(0u, 0u, read_bc_u(-1, -1)); }
+                else if (id.x == 3u && id.y == 0u) { write_u(3u, 0u, read_bc_u(4, -1)); }
+                else if (id.x == 0u && id.y == 3u) { write_u(0u, 3u, read_bc_u(-1, 4)); }
+                else if (id.x == 3u && id.y == 3u) { write_u(3u, 3u, read_bc_u(4, 4)); }
+                else { write_u(id.x, id.y, read_u(id.x, id.y)); }
+            }
+        `;
+        const mixEng = await GpuCoreFactory.build('S7MixedCornersE2E', mixWgsl, {}, false, context);
+        // Poison entire raw buffer with -999 so any untouched corner stays -999!
+        const sr = mixEng.buffer.layout.strideRow;
+        const rawSlot0 = mixEng.buffer.getFaceData('chunk_0_0_0', 'u', 0);
+        rawSlot0.fill(-999);
+        const mixInner = new Float32Array(16).fill(0);
+        mixInner[0 * 4 + 0] = 2.0; // top-left
+        mixInner[0 * 4 + 3] = 3.0; // top-right
+        mixInner[3 * 4 + 0] = 5.0; // bottom-left
+        mixInner[3 * 4 + 3] = 7.0; // bottom-right
+        await mixEng.writeFace('u', mixInner, undefined, true);
+        // Re-poison the 4 ghost corners explicitly before syncToDevice
+        for (const s of [0, 1]) {
+            const f = mixEng.buffer.getFaceData('chunk_0_0_0', 'u', s);
+            f[0 * sr + 0] = -999; f[0 * sr + 5] = -999; f[5 * sr + 0] = -999; f[5 * sr + 5] = -999;
+        }
+        mixEng.io.syncToDevice();
+        await mixEng.step(1);
+        const mixOut = await mixEng.readFace('u');
+        // Wall in X flips sign, periodic in Y wraps row 3 <-> row 0:
+        expect(mixOut[0 * 4 + 0]).toBe(-5.0); // (-1,-1) = wall(-1, y=3) = -u(0,3) = -5
+        expect(mixOut[0 * 4 + 3]).toBe(-7.0); // (4,-1)  = wall(4,  y=3) = -u(3,3) = -7
+        expect(mixOut[3 * 4 + 0]).toBe(-2.0); // (-1,4)  = wall(-1, y=0) = -u(0,0) = -2
+        expect(mixOut[3 * 4 + 3]).toBe(-3.0); // (4,4)   = wall(4,  y=0) = -u(3,0) = -3
+        mixEng.destroy();
+
+        // 3. Bit-exact deterministic sumField across 5 runs on non-uniform float data
+        const detWgsl = `
+            // @grid 64x64
+            // @face u scalar pingpong
+            // @rule noop fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
+        `;
+        const detEng = await GpuCoreFactory.build('S7DeterministicSumE2E', detWgsl, {}, false, context);
+        const nonUniform = new Float32Array(64 * 64);
+        let expectedF64 = 0;
+        for (let i = 0; i < nonUniform.length; i++) {
+            const v = Math.fround((i + 1) * 0.1337 + Math.sin(i * 0.7) * 100.0);
+            nonUniform[i] = v;
+            expectedF64 += v;
+        }
+        await detEng.writeFace('u', nonUniform);
+        const results: number[] = [];
+        for (let r = 0; r < 5; r++) results.push(await detEng.sumField('u'));
+        // Bit-for-bit identical across all 5 GPU executions!
+        for (let r = 1; r < 5; r++) expect(results[r]).toBe(results[0]);
+        expect(Math.abs(results[0] - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-5);
+        detEng.destroy();
+    });
 });
