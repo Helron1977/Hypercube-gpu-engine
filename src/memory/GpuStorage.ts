@@ -1,4 +1,11 @@
 import { MemoryLayout } from './MemoryLayout';
+import { StorageMode } from '../infrastructure/types';
+
+export interface ChunkBufferSlice {
+    buffer: GPUBuffer;
+    offset: number;
+    size: number;
+}
 
 export interface GpuStorageOptions {
     gpuBuffer?: GPUBuffer;
@@ -6,14 +13,17 @@ export interface GpuStorageOptions {
     gpuGlobalBuffer?: GPUBuffer;
     gpuGlobalStagingBuffer?: GPUBuffer;
     stagingBuffer?: GPUBuffer;
+    storageMode?: StorageMode;
 }
 
 /**
- * GPU buffer storage (4-Pipe physical allocation).
- * Allocates buffers conditionally (0 bytes => no allocation) and outputTexture lazily on first display use.
+ * GPU buffer storage with hybrid auto-selected Packed / Sharded chunk allocation,
+ * lazy D2H staging buffer, and lazy display output texture.
  */
 export class GpuStorage {
+    public readonly storageMode: 'packed' | 'sharded';
     public readonly gpuBuffer?: GPUBuffer;
+    public readonly chunkBuffers: GPUBuffer[] = [];
     public readonly gpuAtomicBuffer?: GPUBuffer;
     public readonly gpuGlobalBuffer?: GPUBuffer;
     public readonly gpuGlobalStagingBuffer?: GPUBuffer;
@@ -25,13 +35,42 @@ export class GpuStorage {
         private layout: MemoryLayout,
         options: GpuStorageOptions = {}
     ) {
-        // Pipe 0: Standard buffer (conditional allocation)
+        const numChunks = layout.vGrid.chunks.length;
+        const chunkBytes = layout.strideChunkStandard * 4;
+        const requestedMode: StorageMode = options.storageMode || layout.vGrid.config?.storageMode || 'auto';
+
+        const maxBuffer = device.limits?.maxBufferSize || 268_435_456;
+        const maxBinding = device.limits?.maxStorageBufferBindingSize || 134_217_728;
+        const maxSingleLimit = Math.min(maxBuffer, maxBinding);
+
+        if (options.gpuBuffer) {
+            this.storageMode = 'packed';
+        } else if (requestedMode === 'sharded' && layout.standardByteLength > 0) {
+            this.storageMode = 'sharded';
+        } else if (requestedMode === 'auto' && numChunks > 1 && layout.standardByteLength > maxSingleLimit) {
+            this.storageMode = 'sharded';
+        } else {
+            this.storageMode = 'packed';
+        }
+
+        // Pipe 0: Standard buffer (Packed 1 buffer OR Sharded 1 GPUBuffer per chunk)
         if (options.gpuBuffer || layout.standardByteLength > 0) {
-            this.gpuBuffer = options.gpuBuffer || device.createBuffer({
-                label: 'hypercube_master_buffer',
-                size: layout.standardByteLength,
-                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-            });
+            if (this.storageMode === 'sharded') {
+                for (let i = 0; i < numChunks; i++) {
+                    this.chunkBuffers.push(device.createBuffer({
+                        label: `hypercube_chunk_buffer_${i}`,
+                        size: Math.max(chunkBytes, 16),
+                        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+                    }));
+                }
+                this.gpuBuffer = this.chunkBuffers[0];
+            } else {
+                this.gpuBuffer = options.gpuBuffer || device.createBuffer({
+                    label: 'hypercube_master_buffer',
+                    size: layout.standardByteLength,
+                    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+                });
+            }
         }
 
         // Pipe 1: Atomic buffer
@@ -59,10 +98,26 @@ export class GpuStorage {
             });
         }
 
-        // Unified staging buffer is lazy unless caller supplied one explicitly
         if (options.stagingBuffer) {
             this._stagingBuffer = options.stagingBuffer;
         }
+    }
+
+    /**
+     * Unified chunk buffer accessor for both Packed (single buffer + offset) and Sharded (1 buffer per chunk, offset 0).
+     */
+    public getChunkBuffer(chunkIdx: number, baseByteOffset: number = 0): ChunkBufferSlice {
+        const chunkBytes = this.layout.strideChunkStandard * 4;
+        if (this.storageMode === 'sharded') {
+            const buf = this.chunkBuffers[chunkIdx];
+            if (!buf) throw new Error(`[GpuStorage] Sharded buffer for chunk ${chunkIdx} not found.`);
+            return { buffer: buf, offset: 0, size: chunkBytes };
+        }
+        return {
+            buffer: this.gpuBuffer!,
+            offset: baseByteOffset + chunkIdx * chunkBytes,
+            size: chunkBytes
+        };
     }
 
     public get hasStagingBuffer(): boolean {
@@ -110,7 +165,12 @@ export class GpuStorage {
      * Destroy all allocated GPU resources.
      */
     public destroy(): void {
-        this.gpuBuffer?.destroy();
+        if (this.storageMode === 'sharded') {
+            for (const buf of this.chunkBuffers) buf.destroy();
+            this.chunkBuffers.length = 0;
+        } else {
+            this.gpuBuffer?.destroy();
+        }
         this.gpuAtomicBuffer?.destroy();
         this.gpuGlobalBuffer?.destroy();
         this.gpuGlobalStagingBuffer?.destroy();

@@ -53,7 +53,8 @@ export class GpuCoreFactory {
             chunks: configOverrides.chunks || report.directives.chunks || { x: 1, y: 1, z: 1 },
             boundaries,
             params: {},
-            engine: ruleName
+            engine: ruleName,
+            storageMode: configOverrides.storageMode
         };
 
         // Populate initial parameter values from directives, then apply overrides

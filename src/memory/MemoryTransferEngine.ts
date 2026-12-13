@@ -31,18 +31,33 @@ export class MemoryTransferEngine {
         const queue = this.device.queue;
         const physicalOffsetBytes = (this.layout.basePhysicalOffset * this.layout.strideFace * 4);
 
-        // Standard buffer
+        // Standard buffer (supports both Packed single-buffer and Sharded 1-buffer-per-chunk)
         if (this.storage.gpuBuffer && this.layout.standardByteLength > 0) {
-            queue.writeBuffer(
-                this.storage.gpuBuffer,
-                physicalOffsetBytes,
-                new Uint8Array(this.memory.standard),
-                0,
-                this.layout.standardByteLength
-            );
+            if (this.storage.storageMode === 'sharded') {
+                const chunkBytes = this.layout.strideChunkStandard * 4;
+                const numChunks = this.vGrid.chunks.length;
+                for (let c = 0; c < numChunks; c++) {
+                    const slice = this.storage.getChunkBuffer(c);
+                    queue.writeBuffer(
+                        slice.buffer,
+                        0,
+                        new Uint8Array(this.memory.standard, c * chunkBytes, chunkBytes),
+                        0,
+                        chunkBytes
+                    );
+                }
+            } else {
+                queue.writeBuffer(
+                    this.storage.gpuBuffer,
+                    physicalOffsetBytes,
+                    new Uint8Array(this.memory.standard),
+                    0,
+                    this.layout.standardByteLength
+                );
+            }
         }
 
-        // Atomic buffer (Currently assumes atomic aliasing is 1:1 or not offset)
+        // Atomic buffer
         if (this.storage.gpuAtomicBuffer && this.layout.atomicByteLength > 0) {
             queue.writeBuffer(
                 this.storage.gpuAtomicBuffer,
@@ -69,16 +84,25 @@ export class MemoryTransferEngine {
             if (faceIdx === -1) continue;
 
             const binding = this.layout.getBinding(faceIdx);
-            const gpuSource = (binding === 0) ? this.storage.gpuBuffer : this.storage.gpuAtomicBuffer;
-            if (!gpuSource) continue;
-
             const mapping = faceMappings[faceIdx];
             
             for (let sIdx = 0; sIdx < mapping.numSlots; sIdx++) {
                 for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
-                    const gpuOffset = this.layout.getPhysicalFaceOffset(chunkIdx, faceIdx, sIdx) * 4;
-                    const cpuOffset = this.layout.getLogicalFaceOffset(chunkIdx, faceIdx, sIdx) * 4;
                     const bytesPerSlot = mapping.numComponents * this.layout.strideFace * 4;
+                    const cpuOffset = this.layout.getLogicalFaceOffset(chunkIdx, faceIdx, sIdx) * 4;
+
+                    let gpuSource: GPUBuffer | undefined;
+                    let gpuOffset: number;
+
+                    if (binding === 0 && this.storage.storageMode === 'sharded') {
+                        const slice = this.storage.getChunkBuffer(chunkIdx);
+                        gpuSource = slice.buffer;
+                        gpuOffset = this.layout.getFaceOffset(0, faceIdx, sIdx) * 4;
+                    } else {
+                        gpuSource = (binding === 0) ? this.storage.gpuBuffer : this.storage.gpuAtomicBuffer;
+                        gpuOffset = this.layout.getPhysicalFaceOffset(chunkIdx, faceIdx, sIdx) * 4;
+                    }
+                    if (!gpuSource) continue;
 
                     encoder.copyBufferToBuffer(
                         gpuSource,

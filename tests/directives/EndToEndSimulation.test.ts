@@ -469,4 +469,56 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
         expect(total).toBeCloseTo(6144.0, 2);
         rEng.destroy();
     });
+
+    it('should execute Sharded (1 GPUBuffer per chunk) 2D 2x2 and 3D 2x2x2 periodic halo exchange on real GPU hardware', async () => {
+        // 1. 2D 2x2 Sharded (4 separate GPUBuffers)
+        const wgsl2D = `
+            // @grid 16x8
+            // @chunks 2x2
+            // @ghosts 1
+            // @boundary all periodic
+            // @face u scalar pingpong sync
+            // @rule shift fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                write_u(id.x, id.y, read_bc_u(i32(id.x) - 1, i32(id.y) - 1));
+            }
+        `;
+        const eng2D = await GpuCoreFactory.build('Sharded2DE2E', wgsl2D, { storageMode: 'sharded' } as any, false, context);
+        expect(eng2D.buffer.storageMode).toBe('sharded');
+        const init2D = new Float32Array(16 * 8).fill(0);
+        init2D[3 * 16 + 7] = 66.0; // bottom-right interior corner of chunk (0,0) -> crosses diagonal into chunk (1,1) at (8,4)!
+        await eng2D.io.writeFace('u', init2D, undefined, true);
+        await eng2D.step(1);
+        const out2D = await eng2D.io.readFace('u');
+        expect(out2D[4 * 16 + 8]).toBe(66.0);
+        eng2D.destroy();
+
+        // 2. 3D 2x2x2 Sharded (8 separate GPUBuffers)
+        const wgsl3D = `
+            // @grid 8x8x8
+            // @chunks 2x2x2
+            // @ghosts 1
+            // @boundary all periodic
+            // @face phi scalar pingpong sync
+            // @rule shift3d fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+                write_phi(id.x, id.y, id.z, read_bc_phi(i32(id.x) - 1, i32(id.y) - 1, i32(id.z) - 1));
+            }
+        `;
+        const eng3D = await GpuCoreFactory.build('Sharded3DE2E', wgsl3D, { storageMode: 'sharded' } as any, false, context);
+        expect(eng3D.buffer.storageMode).toBe('sharded');
+        const init3D = new Float32Array(8 * 8 * 8).fill(0);
+        init3D[3 * 64 + 3 * 8 + 3] = 91.0; // chunk (0,0,0) -> crosses 3D corner into chunk (1,1,1) at (4,4,4)!
+        init3D[7 * 64 + 7 * 8 + 7] = 33.0; // wraps periodically across 8 separate GPUBuffers to (0,0,0)!
+        await eng3D.io.writeFace('phi', init3D, undefined, true);
+        await eng3D.step(1);
+        const out3D = await eng3D.io.readFace('phi');
+        expect(out3D[4 * 64 + 4 * 8 + 4]).toBe(91.0);
+        expect(out3D[0]).toBe(33.0);
+        eng3D.destroy();
+    });
 });

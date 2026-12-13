@@ -5,6 +5,8 @@ import { IGpuContext } from '../gpu/IGpuContext';
 import { BoundarySide } from '../infrastructure/types';
 
 interface SyncTask {
+    srcChunk: number;
+    dstChunk: number;
     srcOffset: number;
     dstOffset: number;
     countInner: number;
@@ -18,6 +20,13 @@ interface SyncTask {
 interface SyncFaceTarget {
     slot: number;
     component: number;
+}
+
+interface ShardedPairBatch {
+    sameBuffer: boolean;
+    bindGroup: GPUBindGroup;
+    batchBuf: GPUBuffer;
+    taskCount: number;
 }
 
 const MAX_DISPATCH_X = 65535;
@@ -53,15 +62,17 @@ const FACE_DIR_MAP: Record<JointDescriptor['face'], [number, number, number]> = 
 
 /**
  * Synchronizes 2D and 3D chunk halos, 1-chunk periodic self-wraps, AND physical
- * ghost-cell boundary conditions (wall, dirichlet, neumann, inflow, outflow,
- * symmetry, absorbing, clamped, moving_wall) in a single zero-race GPU compute pass.
+ * ghost-cell boundary conditions in both Packed (single GPUBuffer) and Sharded
+ * (1 GPUBuffer per chunk) storage modes.
  */
 export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
     private device: GPUDevice;
     private pipeline?: GPUComputePipeline;
+    private shardedPipeline?: GPUComputePipeline;
     private batchBuffers: Map<string, GPUBuffer> = new Map();
     private batchBindGroups: Map<string, GPUBindGroup> = new Map();
     private batchTaskCounts: Map<string, number> = new Map();
+    private shardedBatches: Map<string, ShardedPairBatch[]> = new Map();
     private cachedTopologyKey: string = '';
     private cachedDataBuffer?: GPUBuffer;
 
@@ -82,7 +93,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         if (this.pipeline) return;
         if (typeof this.device.createComputePipeline !== 'function') return;
 
-        const wgsl = `
+        const singleBufWgsl = `
             struct SyncParams {
                 srcOffset: u32,
                 dstOffset: u32,
@@ -109,12 +120,75 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                 }
             }
         `;
-        const module = this.device.createShaderModule({ code: wgsl, label: 'GpuBoundarySynchronizer_Shader' });
+        const module = this.device.createShaderModule({ code: singleBufWgsl, label: 'GpuBoundarySynchronizer_Shader' });
         this.pipeline = this.device.createComputePipeline({
             layout: 'auto',
             compute: { module, entryPoint: 'main' },
             label: 'GpuBoundarySynchronizer_Pipeline'
         });
+
+        const shardedWgsl = `
+            struct SyncParams {
+                srcOffset: u32,
+                dstOffset: u32,
+                countInner: u32,
+                strideInner: u32,
+                countOuter: u32,
+                strideOuter: u32,
+                factor: f32,
+                bias: f32,
+            };
+            @group(0) @binding(0) var<storage, read> srcData: array<f32>;
+            @group(0) @binding(1) var<storage, read_write> dstData: array<f32>;
+            @group(0) @binding(2) var<storage, read> batch: array<SyncParams>;
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_id) local_id: vec3<u32>, @builtin(workgroup_id) wg_id: vec3<u32>) {
+                let taskIdx = wg_id.y * ${MAX_DISPATCH_X}u + wg_id.x;
+                if (taskIdx >= arrayLength(&batch)) { return; }
+                let p = batch[taskIdx];
+                let total = p.countInner * p.countOuter;
+                for (var i = local_id.x; i < total; i = i + 64u) {
+                    let outer = i / p.countInner;
+                    let inner = i % p.countInner;
+                    let delta = outer * p.strideOuter + inner * p.strideInner;
+                    dstData[p.dstOffset + delta] = srcData[p.srcOffset + delta] * p.factor + p.bias;
+                }
+            }
+        `;
+        const shardedMod = this.device.createShaderModule({ code: shardedWgsl, label: 'GpuBoundarySynchronizer_ShardedShader' });
+        this.shardedPipeline = this.device.createComputePipeline({
+            layout: 'auto',
+            compute: { module: shardedMod, entryPoint: 'main' },
+            label: 'GpuBoundarySynchronizer_ShardedPipeline'
+        });
+    }
+
+    private uploadTasks(tasks: SyncTask[], label: string): GPUBuffer {
+        const bytesPerTask = 32; // 6 x u32 + 2 x f32
+        const batchSize = Math.ceil((tasks.length * bytesPerTask) / 256) * 256;
+        const batchBuf = this.device.createBuffer({
+            size: batchSize,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            label
+        });
+
+        const raw = new ArrayBuffer(tasks.length * bytesPerTask);
+        const u32 = new Uint32Array(raw);
+        const f32 = new Float32Array(raw);
+        for (let i = 0; i < tasks.length; i++) {
+            const t = tasks[i];
+            const base = i * 8;
+            u32[base + 0] = t.srcOffset;
+            u32[base + 1] = t.dstOffset;
+            u32[base + 2] = t.countInner;
+            u32[base + 3] = t.strideInner;
+            u32[base + 4] = t.countOuter;
+            u32[base + 5] = t.strideOuter;
+            f32[base + 6] = t.factor;
+            f32[base + 7] = t.bias;
+        }
+        this.device.queue.writeBuffer(batchBuf, 0, u32);
+        return batchBuf;
     }
 
     public syncAll(
@@ -156,50 +230,92 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
 
         if (syncTargets.length === 0) return;
 
+        const isSharded = buffer.storageMode === 'sharded';
         const boundariesKey = JSON.stringify(vGrid.config?.boundaries || {});
-        const topologyKey = `${vGrid.chunks.length}_${vGrid.dimensions.nx}_${vGrid.dimensions.ny}_${vGrid.dimensions.nz}_${padding}_${layout.strideRow}_${layout.sliceSize}_${layout.strideFace}_${layout.strideChunkStandard}_${boundariesKey}`;
+        const topologyKey = `${isSharded ? 'S' : 'P'}_${vGrid.chunks.length}_${vGrid.dimensions.nx}_${vGrid.dimensions.ny}_${vGrid.dimensions.nz}_${padding}_${layout.strideRow}_${layout.sliceSize}_${layout.strideFace}_${layout.strideChunkStandard}_${boundariesKey}`;
         if (topologyKey !== this.cachedTopologyKey || gpuBuffer !== this.cachedDataBuffer) {
             this.clearBatchCaches();
             this.cachedTopologyKey = topologyKey;
             this.cachedDataBuffer = gpuBuffer;
         }
 
-        // Key cache strictly by physical slot list so 'read' at parity 0 shares the exact buffer with 'write' at parity 1
         const slotKey = syncTargets.map(t => `${t.slot}:${t.component}`).join(',');
+
+        // --- SHARDED MODE (1 GPUBuffer per chunk) ---
+        if (isSharded) {
+            let pairBatches = this.shardedBatches.get(slotKey);
+            if (!pairBatches) {
+                const allTasks = this.buildSyncTasks(vGrid, layout, padding, syncTargets, true);
+                const grouped = new Map<string, SyncTask[]>();
+                for (const t of allTasks) {
+                    const pairKey = `${t.srcChunk}_${t.dstChunk}`;
+                    let arr = grouped.get(pairKey);
+                    if (!arr) { arr = []; grouped.set(pairKey, arr); }
+                    arr.push(t);
+                }
+
+                pairBatches = [];
+                for (const [pairKey, tasks] of grouped.entries()) {
+                    const srcChunk = tasks[0].srcChunk;
+                    const dstChunk = tasks[0].dstChunk;
+                    const sameBuffer = srcChunk === dstChunk;
+                    const batchBuf = this.uploadTasks(tasks, `halo_sharded_${slotKey}_${pairKey}`);
+                    const dstSlice = buffer.getChunkBuffer(dstChunk);
+
+                    let bindGroup: GPUBindGroup;
+                    if (sameBuffer) {
+                        bindGroup = this.device.createBindGroup({
+                            layout: this.pipeline.getBindGroupLayout(0),
+                            entries: [
+                                { binding: 0, resource: { buffer: dstSlice.buffer } },
+                                { binding: 2, resource: { buffer: batchBuf } }
+                            ]
+                        });
+                    } else {
+                        const srcSlice = buffer.getChunkBuffer(srcChunk);
+                        bindGroup = this.device.createBindGroup({
+                            layout: this.shardedPipeline!.getBindGroupLayout(0),
+                            entries: [
+                                { binding: 0, resource: { buffer: srcSlice.buffer } },
+                                { binding: 1, resource: { buffer: dstSlice.buffer } },
+                                { binding: 2, resource: { buffer: batchBuf } }
+                            ]
+                        });
+                    }
+                    pairBatches.push({ sameBuffer, bindGroup, batchBuf, taskCount: tasks.length });
+                }
+                this.shardedBatches.set(slotKey, pairBatches);
+            }
+
+            if (pairBatches.length === 0) return;
+
+            const activeEncoder = encoder || this.device.createCommandEncoder({ label: 'halo_sharded_encoder' });
+            const pass = activeEncoder.beginComputePass({ label: `halo_sharded_${slotKey}` });
+            for (const b of pairBatches) {
+                pass.setPipeline(b.sameBuffer ? this.pipeline : this.shardedPipeline!);
+                pass.setBindGroup(0, b.bindGroup);
+                pass.dispatchWorkgroups(Math.min(MAX_DISPATCH_X, b.taskCount), Math.ceil(b.taskCount / MAX_DISPATCH_X), 1);
+            }
+            pass.end();
+
+            if (!encoder) {
+                this.device.queue.submit([activeEncoder.finish()]);
+            }
+            return;
+        }
+
+        // --- PACKED MODE (single GPUBuffer) ---
         let bindGroup = this.batchBindGroups.get(slotKey);
         let taskCount = this.batchTaskCounts.get(slotKey);
 
         if (!bindGroup || taskCount === undefined) {
-            const syncTasks = this.buildSyncTasks(vGrid, layout, padding, syncTargets);
+            const syncTasks = this.buildSyncTasks(vGrid, layout, padding, syncTargets, false);
             taskCount = syncTasks.length;
             this.batchTaskCounts.set(slotKey, taskCount);
 
             if (taskCount === 0) return;
 
-            const bytesPerTask = 32; // 6 x u32 + 2 x f32
-            const batchSize = Math.ceil((taskCount * bytesPerTask) / 256) * 256;
-            const batchBuf = this.device.createBuffer({
-                size: batchSize,
-                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-                label: `halo_batch_${slotKey}`
-            });
-
-            const raw = new ArrayBuffer(taskCount * bytesPerTask);
-            const u32 = new Uint32Array(raw);
-            const f32 = new Float32Array(raw);
-            for (let i = 0; i < taskCount; i++) {
-                const t = syncTasks[i];
-                const base = i * 8;
-                u32[base + 0] = t.srcOffset;
-                u32[base + 1] = t.dstOffset;
-                u32[base + 2] = t.countInner;
-                u32[base + 3] = t.strideInner;
-                u32[base + 4] = t.countOuter;
-                u32[base + 5] = t.strideOuter;
-                f32[base + 6] = t.factor;
-                f32[base + 7] = t.bias;
-            }
-            this.device.queue.writeBuffer(batchBuf, 0, u32);
+            const batchBuf = this.uploadTasks(syncTasks, `halo_batch_${slotKey}`);
 
             bindGroup = this.device.createBindGroup({
                 layout: this.pipeline.getBindGroupLayout(0),
@@ -233,13 +349,14 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
     /**
      * Builds mathematically disjoint 2D-strided tasks for:
      * 1) Inter-chunk joints & periodic self-wraps (6 faces, 12 edges, 8 corners)
-     * 2) Outer domain physical boundary conditions (wall, dirichlet, neumann, inflow, outflow, symmetry, absorbing, clamped, moving_wall)
+     * 2) Outer domain physical boundary conditions
      */
     private buildSyncTasks(
         vGrid: IVirtualGrid,
         layout: { strideRow: number; sliceSize: number; strideFace: number; strideChunkStandard: number },
         padding: number,
-        syncFaceTargets: Array<number | SyncFaceTarget>
+        syncFaceTargets: Array<number | SyncFaceTarget>,
+        shardedLocalOffsets: boolean = false
     ): SyncTask[] {
         const syncTasks: SyncTask[] = [];
         const { strideRow, sliceSize, strideFace, strideChunkStandard } = layout;
@@ -275,7 +392,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
 
         for (let i = 0; i < vGrid.chunks.length; i++) {
             const chunk = vGrid.chunks[i];
-            const myBase = i * strideChunkStandard;
+            const myBase = shardedLocalOffsets ? 0 : i * strideChunkStandard;
             const myNx = chunk.localDimensions?.nx ?? Math.floor(vGrid.dimensions.nx / vGrid.chunkLayout.x);
             const myNy = chunk.localDimensions?.ny ?? Math.floor(vGrid.dimensions.ny / vGrid.chunkLayout.y);
             const myNz = is3D ? (chunk.localDimensions?.nz ?? Math.floor(vGrid.dimensions.nz / vGrid.chunkLayout.z)) : 1;
@@ -291,7 +408,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                     const neighborIdx = chunkIndexById.get(joint.neighborId);
                     if (neighborIdx === undefined) continue;
                     const neighbor = vGrid.chunks[neighborIdx];
-                    const theirBase = neighborIdx * strideChunkStandard;
+                    const theirBase = shardedLocalOffsets ? 0 : neighborIdx * strideChunkStandard;
 
                     const nbNx = neighbor.localDimensions?.nx ?? myNx;
                     const nbNy = neighbor.localDimensions?.ny ?? myNy;
@@ -308,6 +425,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         if (dz !== 0) {
                             for (let kz = 0; kz < rz.len; kz++) {
                                 syncTasks.push({
+                                    srcChunk: neighborIdx, dstChunk: i,
                                     srcOffset: tF + (rz.src + kz) * sliceSize + ry.src * strideRow + rx.src,
                                     dstOffset: mF + (rz.dst + kz) * sliceSize + ry.dst * strideRow + rx.dst,
                                     countInner: rx.len, strideInner: 1,
@@ -318,6 +436,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         } else if (dy !== 0) {
                             for (let ky = 0; ky < ry.len; ky++) {
                                 syncTasks.push({
+                                    srcChunk: neighborIdx, dstChunk: i,
                                     srcOffset: tF + rz.src * sliceSize + (ry.src + ky) * strideRow + rx.src,
                                     dstOffset: mF + rz.dst * sliceSize + (ry.dst + ky) * strideRow + rx.dst,
                                     countInner: rx.len, strideInner: 1,
@@ -328,6 +447,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         } else {
                             for (let kx = 0; kx < rx.len; kx++) {
                                 syncTasks.push({
+                                    srcChunk: neighborIdx, dstChunk: i,
                                     srcOffset: tF + rz.src * sliceSize + ry.src * strideRow + (rx.src + kx),
                                     dstOffset: mF + rz.dst * sliceSize + ry.dst * strideRow + (rx.dst + kx),
                                     countInner: ry.len, strideInner: strideRow,
@@ -407,6 +527,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
 
                         if (dz !== 0) {
                             syncTasks.push({
+                                srcChunk: i, dstChunk: i,
                                 srcOffset: mF + srcN * sliceSize + padding * strideRow + padding,
                                 dstOffset: mF + dstN * sliceSize + padding * strideRow + padding,
                                 countInner: myNx, strideInner: 1,
@@ -415,6 +536,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                             });
                         } else if (dy !== 0) {
                             syncTasks.push({
+                                srcChunk: i, dstChunk: i,
                                 srcOffset: mF + zInterior * sliceSize + srcN * strideRow + padding,
                                 dstOffset: mF + zInterior * sliceSize + dstN * strideRow + padding,
                                 countInner: myNx, strideInner: 1,
@@ -423,6 +545,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                             });
                         } else {
                             syncTasks.push({
+                                srcChunk: i, dstChunk: i,
                                 srcOffset: mF + zInterior * sliceSize + padding * strideRow + srcN,
                                 dstOffset: mF + zInterior * sliceSize + padding * strideRow + dstN,
                                 countInner: myNy, strideInner: strideRow,
@@ -444,6 +567,11 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         this.batchBuffers.clear();
         this.batchBindGroups.clear();
         this.batchTaskCounts.clear();
+
+        for (const list of this.shardedBatches.values()) {
+            for (const b of list) b.batchBuf.destroy();
+        }
+        this.shardedBatches.clear();
     }
 
     public destroy(): void {
@@ -451,5 +579,6 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         this.cachedTopologyKey = '';
         this.cachedDataBuffer = undefined;
         this.pipeline = undefined;
+        this.shardedPipeline = undefined;
     }
 }

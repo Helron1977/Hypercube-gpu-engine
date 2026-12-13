@@ -139,6 +139,8 @@ export interface VirtualObject {
     isBaked?: boolean;
 }
 
+export type StorageMode = 'auto' | 'packed' | 'sharded';
+
 export interface HypercubeConfig<TParams = any> {
     dimensions: Dimension3D;
     chunks: {
@@ -149,6 +151,7 @@ export interface HypercubeConfig<TParams = any> {
     boundaries: GridBoundaries;
     engine: string;
     params: TParams;
+    storageMode?: StorageMode;
     maxRules?: number;
     objects?: VirtualObject[];
 }

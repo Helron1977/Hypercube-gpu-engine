@@ -1,10 +1,13 @@
 import { IVirtualGrid, IPhysicalChunk, IMasterBuffer, GpuChunk } from '../topology/GridAbstractions';
 import { MemoryLayout } from './MemoryLayout';
-import { GpuStorage } from './GpuStorage';
+import { GpuStorage, ChunkBufferSlice } from './GpuStorage';
 import { LogicalPartitionMapper } from './LogicalPartitionMapper';
 import { MemoryTransferEngine } from './MemoryTransferEngine';
 import { IGpuContext } from '../gpu/IGpuContext';
 import { ParityManager } from '../infrastructure/ParityManager';
+import { StorageMode } from '../infrastructure/types';
+
+export type { ChunkBufferSlice };
 
 export interface MemoryAllocationOptions {
     gpuBuffer?: GPUBuffer;
@@ -17,6 +20,7 @@ export interface MemoryAllocationOptions {
     globalOffset?: number;
     byteOffset?: number;
     atomicOffset?: number;
+    storageMode?: StorageMode;
 }
 
 /**
@@ -122,6 +126,11 @@ export class MasterBuffer implements IMasterBuffer {
     public get rawBuffer(): ArrayBuffer { return this.ensureHostMirror().standard; }
     public get rawAtomicBuffer(): ArrayBuffer { return this.ensureHostMirror().atomic; }
     public get rawGlobalBuffer(): ArrayBuffer { return this.ensureHostMirror().global; }
+
+    public get storageMode(): 'packed' | 'sharded' { return this.storage.storageMode; }
+    public getChunkBuffer(chunkIdx: number): ChunkBufferSlice {
+        return this.storage.getChunkBuffer(chunkIdx, this.byteOffset);
+    }
 
     public get byteLength(): number { return this.layout.byteLength; }
     public get totalSlotsPerChunk(): number { return this.layout.totalSlotsPerChunk; }

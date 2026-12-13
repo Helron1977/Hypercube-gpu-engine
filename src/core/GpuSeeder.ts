@@ -152,14 +152,14 @@ export class GpuSeeder {
             const localY = y - origin.y;
             const localZ = z - origin.z;
             const chunkOffsetAbsolute = this.buffer.getFaceOffset(chunkIdx, 0, 0);
-            const chunkOffsetBytes = chunkOffsetAbsolute * 4;
+            const slice = this.buffer.getChunkBuffer(chunkIdx);
 
             let bindGroup = this.seedBindGroups.get(chunkIdx);
             if (!bindGroup) {
                 bindGroup = this.device.createBindGroup({
                     layout: this.seedPipeline.getBindGroupLayout(0),
                     entries: [
-                        { binding: 0, resource: { buffer: this.buffer.gpuBuffer, offset: chunkOffsetBytes, size: chunkSizeBytes } },
+                        { binding: 0, resource: { buffer: slice.buffer, offset: slice.offset, size: slice.size } },
                         { binding: 1, resource: { buffer: this.seedUniformBuffer!, offset: 0, size: 64 } }
                     ]
                 });
@@ -236,13 +236,14 @@ export class GpuSeeder {
             const origin = this.vGrid.getChunkOrigin(vChunk);
             const { nx, ny } = vChunk.localDimensions;
             const chunkOffset = this.buffer.getFaceOffset(chunkIdx, 0, 0);
+            const slice = this.buffer.getChunkBuffer(chunkIdx);
 
             let bindGroup = this.shapeBindGroups.get(chunkIdx);
             if (!bindGroup) {
                 bindGroup = this.device.createBindGroup({
                     layout: this.shapeRasterPipeline.getBindGroupLayout(0),
                     entries: [
-                        { binding: 0, resource: { buffer: this.buffer.gpuBuffer, offset: chunkOffset * 4, size: chunkSizeBytes } },
+                        { binding: 0, resource: { buffer: slice.buffer, offset: slice.offset, size: slice.size } },
                         { binding: 1, resource: { buffer: this.shapes.gpuBuffer, offset: 0, size: 1024 * 128 } },
                         { binding: 2, resource: { buffer: this.shapeUniformBuffer!, offset: 0, size: 64 } }
                     ]

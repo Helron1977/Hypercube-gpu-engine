@@ -114,6 +114,7 @@ export class GpuRenderer {
     private hasCustomLut: boolean = false;
 
     private rasterBindGroup: GPUBindGroup | null = null;
+    private shardedRasterBindGroups: Map<number, GPUBindGroup> = new Map();
     private rasterCachedBuffer: GPUBuffer | null = null;
     private rasterCachedTexture: GPUTexture | null = null;
 
@@ -237,6 +238,47 @@ export class GpuRenderer {
         this.device.queue.writeBuffer(this.rasterUniformBuffer, 0, u);
 
         const outputTexture = this.buffer.gpuOutputTexture;
+        if (this.buffer.storageMode === 'sharded') {
+            if (this.rasterCachedBuffer !== this.buffer.gpuBuffer || this.rasterCachedTexture !== outputTexture) {
+                this.shardedRasterBindGroups.clear();
+                this.rasterCachedBuffer = this.buffer.gpuBuffer;
+                this.rasterCachedTexture = outputTexture;
+            }
+            const activeChunkZ = nz > 1 ? Math.floor(sliceZ / Math.max(1, chunkNz)) : 0;
+            for (let i = 0; i < this.vGrid.chunks.length; i++) {
+                const vc = this.vGrid.chunks[i];
+                if (nz > 1 && vc.z !== activeChunkZ) continue;
+                const slice = this.buffer.getChunkBuffer(i);
+                let bg = this.shardedRasterBindGroups.get(i);
+                if (!bg) {
+                    bg = this.device.createBindGroup({
+                        layout: this.rasterPipeline.getBindGroupLayout(0),
+                        entries: [
+                            { binding: 0, resource: { buffer: slice.buffer, offset: 0, size: slice.size } },
+                            { binding: 1, resource: outputTexture.createView() },
+                            { binding: 2, resource: { buffer: this.rasterUniformBuffer, offset: 0, size: 64 } },
+                            { binding: 3, resource: { buffer: this.lutBuffer!, offset: 0, size: 256 * 4 * 4 } }
+                        ]
+                    });
+                    this.shardedRasterBindGroups.set(i, bg);
+                }
+                u[0] = vc.localDimensions.nx;
+                u[1] = vc.localDimensions.ny;
+                u[2] = 1;
+                u[3] = 1;
+                u[8] = 0;
+                this.device.queue.writeBuffer(this.rasterUniformBuffer, 0, u);
+                const enc = encoder || this.device.createCommandEncoder({ label: `raster_sharded_${i}` });
+                const pass = enc.beginComputePass();
+                pass.setPipeline(this.rasterPipeline);
+                pass.setBindGroup(0, bg);
+                pass.dispatchWorkgroups(Math.ceil(vc.localDimensions.nx / 8), Math.ceil(vc.localDimensions.ny / 8));
+                pass.end();
+                if (!encoder) this.device.queue.submit([enc.finish()]);
+            }
+            return;
+        }
+
         if (!this.rasterBindGroup || this.rasterCachedBuffer !== this.buffer.gpuBuffer || this.rasterCachedTexture !== outputTexture) {
             this.rasterBindGroup = this.device.createBindGroup({
                 layout: this.rasterPipeline.getBindGroupLayout(0),

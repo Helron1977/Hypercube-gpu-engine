@@ -124,8 +124,11 @@ export class Reduction implements IReduction {
         let bg = perPipeline.get(key);
         if (bg) return bg;
 
+        const slice = typeof buffer.getChunkBuffer === 'function'
+            ? buffer.getChunkBuffer(meta.globalIdx)
+            : { buffer: buffer.gpuBuffer, offset: meta.dataOffset, size: meta.dataSize };
         const entries: GPUBindGroupEntry[] = [
-            { binding: 0, resource: { buffer: buffer.gpuBuffer, offset: meta.dataOffset, size: meta.dataSize } },
+            { binding: 0, resource: { buffer: slice.buffer, offset: slice.offset, size: slice.size } },
             { binding: 4, resource: { buffer: staging.uniformBuffer!, offset: meta.uniformOffset, size: stride } },
             { binding: 1, resource: { buffer: this.forceResultsBuffer! } }
         ];

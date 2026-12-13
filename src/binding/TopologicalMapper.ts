@@ -166,7 +166,10 @@ export class TopologicalMapper implements IPhysicalMapper {
         ];
 
         if (chunk.dataSize > 0 && this.buffer.gpuBuffer) {
-            entries.push({ binding: 0, resource: { buffer: this.buffer.gpuBuffer, offset: dataOffset, size: chunk.dataSize } });
+            const slice = typeof (this.buffer as any).getChunkBuffer === 'function'
+                ? (this.buffer as any).getChunkBuffer(vChunk.uid)
+                : { buffer: this.buffer.gpuBuffer, offset: dataOffset, size: chunk.dataSize };
+            entries.push({ binding: 0, resource: { buffer: slice.buffer, offset: slice.offset, size: slice.size } });
         }
 
         if (pipeline.usesAtomics && this.buffer.gpuAtomicBuffer && chunk.atomicDataSize > 0) {
