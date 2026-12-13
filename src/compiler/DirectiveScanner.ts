@@ -28,6 +28,9 @@ export interface ShaderReport {
 const KNOWN_FACE_MODIFIERS = new Set(['sync', 'synced', 'pingpong']);
 const FACE_TYPE_NORMALIZATION: Record<string, string> = {
     scalar: 'scalar',
+    f16: 'f16x2',
+    f16x2: 'f16x2',
+    f16x4: 'f16x4',
     vec2: 'vec2',
     vec3: 'vec3',
     vec4: 'vec4',

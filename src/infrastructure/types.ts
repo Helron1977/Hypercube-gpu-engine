@@ -43,7 +43,7 @@ export interface GridBoundaries {
     all?: BoundarySide;
 }
 
-export type FaceType = 'scalar' | 'vec2' | 'vec3' | 'vec4' | 'vector' | 'tensor' | 'macro' | 'field' | 'mask' | 'tensor3D' | 'atomic_i32' | 'atomic_u32' | 'atomic_f32';
+export type FaceType = 'scalar' | 'f32' | 'f16' | 'f16x2' | 'f16x4' | 'u32' | 'i32' | 'vec2' | 'vec3' | 'vec4' | 'vector' | 'tensor' | 'macro' | 'field' | 'mask' | 'tensor3D' | 'atomic_i32' | 'atomic_u32' | 'atomic_f32';
 
 export interface EngineFace {
     name: string;

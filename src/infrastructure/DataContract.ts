@@ -116,8 +116,8 @@ export class DataContract {
 
             const numComponents = face.numComponents !== undefined
                 ? face.numComponents
-                : (face.type === 'scalar' ? 1
-                    : face.type === 'vec2' ? 2
+                : (face.type === 'scalar' || face.type === 'f32' || face.type === 'u32' || face.type === 'i32' || face.type === 'f16' || face.type === 'f16x2' ? 1
+                    : (face.type === 'vec2' || face.type === 'f16x4') ? 2
                         : (face.type === 'vec3' || face.type === 'vector') ? 3
                             : face.type === 'vec4' ? 4
                                 : face.type === 'tensor' ? (this.is3D ? 27 : 9)

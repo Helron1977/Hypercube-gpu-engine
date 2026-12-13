@@ -521,4 +521,69 @@ describeGpu('End-to-End Sovereign Certification (Real Native WebGPU)', () => {
         expect(out3D[0]).toBe(33.0);
         eng3D.destroy();
     });
+
+    it('should execute f16x2 (pack2x16float), f16x4, and u32 bitcast faces on real GPU hardware', async () => {
+        const wgsl = `
+            // @grid 8x8
+            // @face ab f16x2 pingpong
+            // @face st f16x4 pingpong
+            // @face mask u32
+            // @rule step fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let m = read_mask(id.x, id.y);
+                let ab = read_ab(id.x, id.y);
+                let st = read_st(id.x, id.y);
+                if ((m & 1u) != 0u) {
+                    write_ab(id.x, id.y, vec2<f32>(ab.x + 2.0, ab.y - 1.5));
+                    write_st(id.x, id.y, st + vec4<f32>(1.0, 2.0, 3.0, 4.0));
+                    write_mask(id.x, id.y, m | 0x80u);
+                } else {
+                    write_ab(id.x, id.y, ab);
+                    write_st(id.x, id.y, st);
+                }
+            }
+        `;
+        const { packF16x2, unpackF16x2 } = await import('../../src/index');
+        const eng = await GpuCoreFactory.build('TypedFacesGpuE2E', wgsl, {}, false, context);
+
+        // Initialize cell (2,3) with mask=1, ab=(1.5, 4.0), st=(0.5, 1.0, 1.5, 2.0)
+        const maskU32 = new Uint32Array(64).fill(0);
+        maskU32[3 * 8 + 2] = 1;
+        await eng.io.writeFace('mask', new Float32Array(maskU32.buffer), undefined, true);
+
+        const abInit = new Float32Array(64).fill(0);
+        abInit[3 * 8 + 2] = packF16x2(1.5, 4.0);
+        await eng.io.writeFace('ab', abInit, undefined, true);
+
+        const st0 = new Float32Array(64).fill(0);
+        const st1 = new Float32Array(64).fill(0);
+        st0[3 * 8 + 2] = packF16x2(0.5, 1.0);
+        st1[3 * 8 + 2] = packF16x2(1.5, 2.0);
+        await eng.io.writeFace('st', st0, undefined, true, 0);
+        await eng.io.writeFace('st', st1, undefined, true, 1);
+
+        await eng.step(1);
+
+        const abOut = await eng.io.readFace('ab');
+        const [a, b] = unpackF16x2(abOut[3 * 8 + 2]);
+        expect(a).toBeCloseTo(3.5, 2);
+        expect(b).toBeCloseTo(2.5, 2);
+
+        const stOut0 = await eng.io.readFace('st', undefined, 0);
+        const stOut1 = await eng.io.readFace('st', undefined, 1);
+        const [s0, s1] = unpackF16x2(stOut0[3 * 8 + 2]);
+        const [s2, s3] = unpackF16x2(stOut1[3 * 8 + 2]);
+        expect(s0).toBeCloseTo(1.5, 2);
+        expect(s1).toBeCloseTo(3.0, 2);
+        expect(s2).toBeCloseTo(4.5, 2);
+        expect(s3).toBeCloseTo(6.0, 2);
+
+        const maskOutF32 = await eng.io.readFace('mask');
+        const maskOutU32 = new Uint32Array(maskOutF32.buffer, maskOutF32.byteOffset, maskOutF32.length);
+        expect(maskOutU32[3 * 8 + 2]).toBe(0x81);
+
+        eng.destroy();
+    });
 });
