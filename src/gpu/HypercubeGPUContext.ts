@@ -1,4 +1,5 @@
-import { IGpuContext } from './IGpuContext';
+import { IGpuContext } from '../infrastructure/types';
+export type { IGpuContext };
 
 function ensureGlobalEnums() {
     if (typeof globalThis !== 'undefined') {

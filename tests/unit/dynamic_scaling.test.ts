@@ -3,7 +3,7 @@ import { GpuDispatcher } from '../../src/core/GpuDispatcher';
 import { VirtualGrid } from '../../src/topology/VirtualGrid';
 import { MasterBuffer } from '../../src/memory/MasterBuffer';
 import { ParityManager } from '../../src/infrastructure/ParityManager';
-import { IGpuContext } from '../../src/gpu/IGpuContext';
+import { IGpuContext } from '../../src/index';
 import { HypercubeConfig, EngineDescriptor } from '../../src/infrastructure/types';
 
 describe('GpuDispatcher: Workgroup Scaling Verification', () => {

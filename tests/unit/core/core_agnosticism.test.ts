@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import * as CoreApi from '../../../src/index';
 import { GpuCoreFactory } from '../../../src/core/GpuCoreFactory';
-import { UniformStaging } from '../../../src/binding/UniformStaging';
+import { UniformStaging } from '../../../src/binding/UniformRing';
 import { VirtualGrid } from '../../../src/topology/VirtualGrid';
 import { DataContract } from '../../../src/infrastructure/DataContract';
 import { ParityManager } from '../../../src/infrastructure/ParityManager';

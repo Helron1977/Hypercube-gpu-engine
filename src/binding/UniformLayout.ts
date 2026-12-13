@@ -1,10 +1,8 @@
-import { IUniformLayout } from '../core/interfaces/IBinding';
-
 /**
  * BINDING: UniformLayout [V8]
  * Compact 16-byte-aligned var<uniform> ABI with vec4-packed params/faces.
  */
-export interface UniformLayout extends IUniformLayout {
+export interface UniformLayout {
     NX: number;
     NY: number;
     NZ: number;

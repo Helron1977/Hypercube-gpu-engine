@@ -1,5 +1,4 @@
-import { IVirtualGrid, GpuChunk } from '../topology/GridAbstractions';
-import { ChunkId } from '../topology/ChunkId';
+import { IVirtualGrid, GpuChunk, ChunkId } from '../topology/VirtualGrid';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { GpuDispatcher } from './GpuDispatcher';
 import { ParityManager } from '../infrastructure/ParityManager';

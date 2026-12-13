@@ -1,4 +1,4 @@
-import { IVirtualGrid } from '../topology/GridAbstractions';
+import { IVirtualGrid } from '../topology/VirtualGrid';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 

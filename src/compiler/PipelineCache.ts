@@ -1,16 +1,10 @@
-import { PipelineMetadata, WorkgroupSize } from '../core/interfaces/ICommon';
-import { IPipelineCache } from '../core/interfaces/ICompiler';
+import { PipelineMetadata, WorkgroupSize } from '../infrastructure/types';
 import { WgslHasher } from '../gpu/WgslHasher';
 import { KernelCompiler, CompileGeometrySpec } from './KernelCompiler';
 import { FaceMapping, GlobalMapping } from '../infrastructure/DataContract';
-import { IUniformLayout } from '../core/interfaces/IBinding';
+import { UniformLayout } from '../binding/UniformLayout';
 
-/**
- * COMPILER: PipelineCache
- * Compute pipeline cache with structural hashing.
- * Now integrated with KernelCompiler [V8].
- */
-export class PipelineCache implements IPipelineCache {
+export class PipelineCache {
     private pipelines: Map<string, PipelineMetadata> = new Map();
     private pending: Map<string, Promise<PipelineMetadata>> = new Map();
     private currentDevice?: GPUDevice;
@@ -53,7 +47,7 @@ export class PipelineCache implements IPipelineCache {
         ruleName: string,
         source: string,
         faces: FaceMapping[],
-        layout: IUniformLayout,
+        layout: UniformLayout,
         globals: GlobalMapping[],
         paramNames: string[] = [],
         workgroupSize: WorkgroupSize = { x: 8, y: 8, z: 1 },

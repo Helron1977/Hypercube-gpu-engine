@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { DirectiveScanner } from '../../src/compiler/DirectiveScanner';
-import { UniformStaging } from '../../src/binding/UniformStaging';
+import { UniformStaging } from '../../src/index';
 import { VirtualGrid } from '../../src/topology/VirtualGrid';
 import { MasterBuffer } from '../../src/memory/MasterBuffer';
 import { ParityManager } from '../../src/infrastructure/ParityManager';

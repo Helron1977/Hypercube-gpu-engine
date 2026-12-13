@@ -1,5 +1,5 @@
 import { GpuCoreFactory } from '../../../src/core/GpuCoreFactory';
-import { ChunkId } from '../../../src/topology/ChunkId';
+import { ChunkId } from '../../../src/index';
 
 describe('Hypercube Infrastructure: Atomic Precision (v7.8)', () => {
 

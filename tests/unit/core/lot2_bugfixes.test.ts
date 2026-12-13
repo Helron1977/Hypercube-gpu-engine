@@ -12,7 +12,7 @@ import { HypercubeGPUContext } from '../../../src/gpu/HypercubeGPUContext';
 import { GpuBoundarySynchronizer } from '../../../src/topology/GpuBoundarySynchronizer';
 import { ShapeSubsystem } from '../../../src/core/ShapeSubsystem';
 import { SessionManager } from '../../../mcp/SessionManager';
-import { ChunkId } from '../../../src/topology/ChunkId';
+import { ChunkId } from '../../../src/index';
 
 describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
 

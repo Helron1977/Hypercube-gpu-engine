@@ -1,23 +1,15 @@
-import { HypercubeConfig, EngineDescriptor, HypercubeParams } from '../infrastructure/types';
+import { HypercubeConfig, EngineDescriptor, HypercubeParams, IGpuContext } from '../infrastructure/types';
 import { VirtualGrid } from '../topology/VirtualGrid';
-import { MasterBuffer, MemoryAllocationOptions } from '../memory/MasterBuffer';
+import { MasterBuffer } from '../memory/MasterBuffer';
 import { GpuDispatcher } from './GpuDispatcher';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { GpuEngine } from './GpuEngine';
 import { HypercubeGPUContext } from '../gpu/HypercubeGPUContext';
-import { IGpuContext } from '../gpu/IGpuContext';
-
-// BRIDGE IMPLEMENTATIONS
-import { UniformStaging } from '../binding/UniformStaging';
-import { TopologicalMapper } from '../binding/TopologicalMapper';
+import { UniformRing } from '../binding/UniformRing';
 import { DataContract } from '../infrastructure/DataContract';
 import { DirectiveScanner } from '../compiler/DirectiveScanner';
 
 export class GpuCoreFactory {
-    /**
-     * Unified build entry point.
-     * Orchestrates the entire simulation lifecycle from WGSL source.
-     */
     public static async build<TParams extends HypercubeParams = any, TFaces = any>(
         ruleName: string,
         source: string,
@@ -25,28 +17,20 @@ export class GpuCoreFactory {
         debug: boolean = false,
         externalContext?: IGpuContext
     ): Promise<GpuEngine<TParams, TFaces>> {
-
-        // 1. Initialize Context
         const context = externalContext || new HypercubeGPUContext();
-        if (!context.isInitialized) {
-            await context.initialize(undefined, debug);
-        }
+        if (!context.isInitialized) await context.initialize(undefined, debug);
 
-        // 2. Infer metadata from source (Directives)
-        const scanner = new DirectiveScanner();
-        const report = scanner.scan(source);
-
-        // 3. Map inferred directives to standard config
+        const report = new DirectiveScanner().scan(source);
         const autoGrid = report.directives.grid || { x: 1, y: 1, z: 1 };
         const dimensions = {
             nx: configOverrides.dimensions?.nx || autoGrid.x,
             ny: configOverrides.dimensions?.ny || autoGrid.y,
             nz: configOverrides.dimensions?.nz || autoGrid.z
         };
-        const hasDirectiveBoundaries = report.directives.boundaries && Object.keys(report.directives.boundaries).length > 0;
+        const hasDirBounds = report.directives.boundaries && Object.keys(report.directives.boundaries).length > 0;
         const boundaries = configOverrides.boundaries
-            ? { ...(hasDirectiveBoundaries ? report.directives.boundaries : {}), ...configOverrides.boundaries }
-            : (hasDirectiveBoundaries ? report.directives.boundaries : { all: { role: 'wall' } });
+            ? { ...(hasDirBounds ? report.directives.boundaries : {}), ...configOverrides.boundaries }
+            : (hasDirBounds ? report.directives.boundaries : { all: { role: 'wall' } });
 
         const config: HypercubeConfig<any> = {
             dimensions,
@@ -57,80 +41,44 @@ export class GpuCoreFactory {
             storageMode: configOverrides.storageMode
         };
 
-        // Populate initial parameter values from directives, then apply overrides
-        for (const [key, p] of Object.entries(report.directives.params)) {
-            config.params[key] = (typeof p === 'object' && p !== null && 'value' in p)
-                ? (p as { value: number }).value
-                : p as number;
-        }
+        const unwrap = (v: any) => (typeof v === 'object' && v !== null && 'value' in v) ? v.value : v;
+        for (const [k, p] of Object.entries(report.directives.params)) config.params[k] = unwrap(p);
         if (configOverrides.params) {
-            for (const [key, p] of Object.entries(configOverrides.params)) {
-                if (p !== undefined) {
-                    config.params[key] = (typeof p === 'object' && p !== null && 'value' in p)
-                        ? (p as { value: number }).value
-                        : p;
-                }
-            }
+            for (const [k, p] of Object.entries(configOverrides.params)) if (p !== undefined) config.params[k] = unwrap(p);
         }
 
-        // 4. Map inferred faces to EngineFace descriptors (preserve declared types)
-        const engineFaces: any[] = report.directives.faces.map((f) => {
+        const engineFaces: any[] = report.directives.faces.map(f => {
             const isPP = !!(f.isPingPong || f.isSynchronized);
-            return {
-                name: f.name,
-                type: f.type || 'scalar',
-                isSynchronized: isPP,
-                isPingPong: isPP,
-                numSlots: isPP ? 2 : 1
-            };
+            return { name: f.name, type: f.type || 'scalar', isSynchronized: isPP, isPingPong: isPP, numSlots: isPP ? 2 : 1 };
         });
 
         const rules: any[] = [];
         const workflow: any[] = [];
-        const detectedRules = report.directives.rules && report.directives.rules.length > 0 ? report.directives.rules : [{ name: ruleName, entryPoint: 'main' }];
-
-        for (const r of detectedRules) {
-            rules.push({ type: r.name, entryPoint: r.entryPoint, source: source, faces: [], params: {} });
+        const detected = report.directives.rules.length > 0 ? report.directives.rules : [{ name: ruleName, entryPoint: 'main' }];
+        for (const r of detected) {
+            rules.push({ type: r.name, entryPoint: r.entryPoint, source, faces: [], params: {} });
             if (!r.name.toLowerCase().match(/init|seed|reset/)) {
                 workflow.push({ type: 'compute', name: `step_${r.name}`, kernel: r.name });
-                // If the simulation uses ghosts, we MUST sync them after each compute step
-                if (report.directives.ghosts > 0) {
-                    workflow.push({ type: 'sync', name: 'sync_halo' });
-                }
+                if (report.directives.ghosts > 0) workflow.push({ type: 'sync', name: 'sync_halo' });
             }
         }
 
         const engineDesc: EngineDescriptor = {
-            name: ruleName,
-            version: '7.0',
-            faces: engineFaces,
-            globals: report.directives.globals,
-            colormap: report.directives.colormap,
-            rules,
-            workflow,
-            requirements: {
-                ghostCells: report.directives.ghosts || 0,
-                pingPong: engineFaces.some(f => f.isPingPong),
-                is3D: dimensions.nz > 1
-            }
+            name: ruleName, version: '8.0', faces: engineFaces,
+            globals: report.directives.globals, colormap: report.directives.colormap,
+            rules, workflow,
+            requirements: { ghostCells: report.directives.ghosts || 0, pingPong: engineFaces.some(f => f.isPingPong), is3D: dimensions.nz > 1 }
         };
 
-        const engine = await GpuCoreFactory.assemble(context, config, engineDesc);
-
-        // Register the rule source
+        const engine = await GpuCoreFactory.assemble<TParams, TFaces>(context, config, engineDesc);
         const sources: Record<string, string> = {};
         if (rules.length === 0) sources['main'] = source;
-        else for (const r of rules) { sources[r.type] = source; }
-
+        else for (const r of rules) sources[r.type] = source;
         await engine.use(sources);
         engine.sourceReport = report;
         return engine;
     }
 
-    /**
-     * Unified build method.
-     * Supports both direct WGSL builds (ruleName, source) and descriptor-style instantiation.
-     */
     public async build<TParams extends HypercubeParams = any, TFaces = any>(
         configOrRule: HypercubeConfig<TParams> | string,
         descriptorOrSource: EngineDescriptor<TParams> | string,
@@ -139,38 +87,18 @@ export class GpuCoreFactory {
         if (typeof configOrRule === 'string') {
             return GpuCoreFactory.build(configOrRule, descriptorOrSource as string, contextOrOverrides as any);
         }
-
-        // Legacy / Explicit Descriptor Build
-        const config = configOrRule as HypercubeConfig<TParams>;
-        const descriptor = descriptorOrSource as EngineDescriptor<TParams>;
         const context = (contextOrOverrides as IGpuContext) || new HypercubeGPUContext();
-
-        if (!context.isInitialized && typeof (context as any).initialize === 'function') {
-            await context.initialize();
-        }
-
-        return GpuCoreFactory.assemble(context, config, descriptor);
+        if (!context.isInitialized && typeof (context as any).initialize === 'function') await context.initialize();
+        return GpuCoreFactory.assemble(context, configOrRule, descriptorOrSource as EngineDescriptor<TParams>);
     }
 
-    /**
-     * Reintroduces loadManifest to the factory API.
-     */
-    public async loadManifest(url: string): Promise<any> {
-        return GpuCoreFactory.loadManifest(url);
-    }
-
-    /**
-     * Static manifest loader.
-     */
+    public async loadManifest(url: string): Promise<any> { return GpuCoreFactory.loadManifest(url); }
     public static async loadManifest(url: string): Promise<any> {
-        const response = await fetch(url);
-        if (!response.ok) throw new Error(`Could not load manifest from ${url}: ${response.statusText}`);
-        return response.json();
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`Could not load manifest from ${url}: ${res.statusText}`);
+        return res.json();
     }
 
-    /**
-     * Internal assembly logic (Shared between V6 and V7 modes).
-     */
     private static async assemble<TParams extends HypercubeParams = any, TFaces = any>(
         context: IGpuContext,
         config: HypercubeConfig<TParams>,
@@ -179,16 +107,36 @@ export class GpuCoreFactory {
         const contract = new DataContract(descriptor);
         const vGrid = new VirtualGrid(config, descriptor, contract);
         const parityManager = new ParityManager(contract);
-
-        const buffer = new MasterBuffer(vGrid, parityManager as any, context as any);
+        const buffer = new MasterBuffer(vGrid, parityManager, context);
         parityManager.refresh();
-
-        const staging = new UniformStaging(vGrid, buffer as any, parityManager as any);
-        const mapper = new TopologicalMapper(context.device, buffer as any, staging);
-
-        const dispatcher = new GpuDispatcher(vGrid, buffer as any, mapper, parityManager as any, context as any);
-        const engine = new GpuEngine(vGrid, buffer as any, dispatcher, parityManager as any, context as any);
-
-        return engine as any;
+        const uniforms = new UniformRing(vGrid, buffer, parityManager, context.device);
+        const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parityManager, context);
+        return new GpuEngine<TParams, TFaces>(vGrid, buffer, dispatcher, parityManager, context);
     }
+}
+
+export class Hypercube {
+    private static globalContext: IGpuContext | null = null;
+
+    public static async init(debug: boolean = false): Promise<void> {
+        if (!this.globalContext) {
+            this.globalContext = new HypercubeGPUContext();
+            await this.globalContext.initialize(undefined, debug);
+        }
+    }
+
+    public static async spawn<TParams extends HypercubeParams = any>(
+        source: string,
+        config: { id?: string; resolution: [number, number] | [number, number, number]; params?: Partial<TParams>; debug?: boolean }
+    ): Promise<GpuEngine<TParams>> {
+        await this.init(config.debug);
+        const [nx, ny, nz] = config.resolution.length === 2 ? [...config.resolution, 1] : config.resolution;
+        return GpuCoreFactory.build<TParams>(
+            config.id || 'spawned-sim', source,
+            { dimensions: { nx, ny, nz }, params: (config.params || {}) as TParams },
+            false, this.globalContext!
+        );
+    }
+
+    public static terminate(): void { this.globalContext = null; }
 }

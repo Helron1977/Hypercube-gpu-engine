@@ -15,7 +15,7 @@ import {
     CompileGeometrySpec
 } from '../infrastructure/wgsl/WgslBlocks';
 export type { CompileGeometrySpec };
-import { WorkgroupSize } from '../core/interfaces/ICommon';
+import { WorkgroupSize } from '../infrastructure/types';
 import { DirectiveScanner } from './DirectiveScanner';
 
 export interface FastAuditResult {

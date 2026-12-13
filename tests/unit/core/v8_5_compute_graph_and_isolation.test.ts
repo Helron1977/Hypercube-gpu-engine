@@ -20,7 +20,7 @@ describe('Lot V8.5 — Compiled ComputeGraph & Strict Browser/Node Isolation (TD
             }
         `;
         const engine = await GpuCoreFactory.build('CompiledGraphTest', source);
-        const graph = (engine.workflow as any).graph;
+        const graph = engine.graph;
         expect(graph).toBeInstanceOf(ComputeGraph);
 
         const resolveSpy = vi.spyOn(engine.dispatcher.mapper, 'resolve');

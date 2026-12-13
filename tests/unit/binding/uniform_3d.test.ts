@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { GpuCoreFactory } from '../../../src/core/GpuCoreFactory';
-import { UniformStaging } from '../../../src/binding/UniformStaging';
+import { GpuCoreFactory, UniformRing } from '../../../src/index';
 
 describe('Binding Domain: 3D Uniform Staging', () => {
     let factory: GpuCoreFactory;

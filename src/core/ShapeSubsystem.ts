@@ -1,4 +1,4 @@
-import { IGpuContext } from '../gpu/IGpuContext';
+import { IGpuContext } from '../infrastructure/types';
 import { MasterBuffer } from '../memory/MasterBuffer';
 
 /**

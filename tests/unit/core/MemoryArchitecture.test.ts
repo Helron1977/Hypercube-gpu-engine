@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { MemoryLayout } from '../../../src/memory/MemoryLayout';
 import { DataContract } from '../../../src/infrastructure/DataContract';
-import { IVirtualGrid } from '../../../src/topology/GridAbstractions';
+import { IVirtualGrid } from '../../../src/index';
 
 describe('MemoryArchitecture Certification', () => {
 

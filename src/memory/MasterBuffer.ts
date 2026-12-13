@@ -1,8 +1,7 @@
-import { IVirtualGrid, IPhysicalChunk, IMasterBuffer, GpuChunk } from '../topology/GridAbstractions';
+import { IVirtualGrid, IPhysicalChunk, IMasterBuffer, GpuChunk } from '../topology/VirtualGrid';
 import { MemoryLayout, LogicalPartitionMapper, HostMemory } from './MemoryLayout';
-import { IGpuContext } from '../gpu/IGpuContext';
+import { IGpuContext, StorageMode } from '../infrastructure/types';
 import { ParityManager } from '../infrastructure/ParityManager';
-import { StorageMode } from '../infrastructure/types';
 
 export type { HostMemory };
 

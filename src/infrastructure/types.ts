@@ -155,3 +155,51 @@ export interface HypercubeConfig<TParams = any> {
     maxRules?: number;
     objects?: VirtualObject[];
 }
+
+export interface IGpuContext {
+    readonly device: GPUDevice;
+    readonly adapter: GPUAdapter;
+    readonly limits: GPUSupportedLimits;
+    readonly isInitialized: boolean;
+    readonly isNative: boolean;
+    readonly isMock: boolean;
+    readonly debug?: boolean;
+    initialize(mockDevice?: any, debug?: boolean): Promise<void>;
+    createComputePipelineAsync(source: string, label: string, entryPoint: string): Promise<GPUComputePipeline>;
+    alignToUniform(size: number): number;
+}
+
+export interface WorkgroupSize {
+    x: number;
+    y: number;
+    z: number;
+}
+
+export interface PipelineMetadata {
+    pipeline: GPUComputePipeline;
+    type: string;
+    usesAtomics: boolean;
+    usesGlobals: boolean;
+    entryPoint: string;
+}
+
+export interface WgslHeaderResult {
+    code: string;
+    usesAtomics: boolean;
+    usesGlobals: boolean;
+    toString(): string;
+}
+
+export interface ChunkDispatchMetadata {
+    vChunk: any;
+    uniformOffset: number;
+    dataOffset: number;
+    dataSize: number;
+    atomicDataOffset: number;
+    atomicDataSize: number;
+    globalIdx: number;
+    offsetX: number;
+    offsetY: number;
+    offsetZ: number;
+    topology: { leftRole: number; rightRole: number; topRole: number; bottomRole: number; frontRole: number; backRole: number };
+}

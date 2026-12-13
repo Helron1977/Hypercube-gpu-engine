@@ -1,7 +1,7 @@
-import { IVirtualGrid, IBoundarySynchronizer, JointDescriptor } from './GridAbstractions';
+import { IVirtualGrid, IBoundarySynchronizer, JointDescriptor } from './VirtualGrid';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
-import { IGpuContext } from '../gpu/IGpuContext';
+import { IGpuContext } from '../infrastructure/types';
 import { BoundarySide } from '../infrastructure/types';
 
 interface SyncTask {

@@ -1,9 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { GpuDispatcher } from '../../../src/core/GpuDispatcher';
-import { DataContract } from '../../../src/infrastructure/DataContract';
-import { MasterBuffer } from '../../../src/memory/MasterBuffer';
-import { ParityManager } from '../../../src/infrastructure/ParityManager';
-import { IGpuContext } from '../../../src/gpu/IGpuContext';
+import { GpuDispatcher, DataContract, MasterBuffer, ParityManager, IGpuContext } from '../../../src/index';
 
 describe('GpuDispatcher Rasterize Bug Reproduction', () => {
     let device: GPUDevice;

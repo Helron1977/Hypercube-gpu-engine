@@ -2,7 +2,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { SessionManager } from "./SessionManager.js";
-import { ChunkId } from "../src/topology/ChunkId.js";
+import { ChunkId } from "../src/topology/VirtualGrid.js";
 
 /**
  * MCP SERVER [V2.1 - SOVEREIGN]

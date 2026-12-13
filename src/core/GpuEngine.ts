@@ -1,35 +1,25 @@
-import { IVirtualGrid } from '../topology/GridAbstractions';
-import { HypercubeParams } from '../infrastructure/types';
+import { IVirtualGrid } from '../topology/VirtualGrid';
+import { HypercubeParams, IGpuContext } from '../infrastructure/types';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { GpuDispatcher } from './GpuDispatcher';
 import { ParityManager } from '../infrastructure/ParityManager';
-import { IGpuContext } from '../gpu/IGpuContext';
-import { SimulationModel } from './SimulationModel';
 import { GpuIoSubsystem } from './GpuIoSubsystem';
-import { GpuParamSubsystem } from './GpuParamSubsystem';
-import { WorkflowManager } from './WorkflowManager';
+import { ComputeGraph } from './ComputeGraph';
 import { ShapeSubsystem } from './ShapeSubsystem';
 
-/**
- * GpuEngine
- * Primary orchestrator for the Hypercube simulation.
- * Handles kernel compilation and dispatch coordination.
- */
-export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
+interface ParamMeta { value: number; min?: number; max?: number; }
 
+export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
     private registeredKernels: Record<string, string> = {};
     private compilationPending: Promise<void> | null = null;
     private auditLock: Promise<void> = Promise.resolve();
+    private paramStore: Record<string, number> = {};
+    private paramMeta: Map<string, ParamMeta> = new Map();
 
     public readonly io: GpuIoSubsystem;
-    public readonly paramManager: GpuParamSubsystem<TParams>;
-    public readonly workflow: WorkflowManager;
+    public readonly graph: ComputeGraph;
     public readonly shapes: ShapeSubsystem;
     public readonly params: TParams & { set: (name: keyof TParams, value: number) => TParams };
-
-    /**
-     * Compilation report and inferred directives from the latest build.
-     */
     public sourceReport?: any;
 
     constructor(
@@ -39,133 +29,112 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         public readonly parityManager: ParityManager,
         private readonly context: IGpuContext
     ) {
-        if (!context || !context.isInitialized) {
-            throw new Error("[GpuEngine] GPU Context must be initialized.");
-        }
+        if (!context || !context.isInitialized) throw new Error('[GpuEngine] GPU Context must be initialized.');
 
         this.io = new GpuIoSubsystem(this.vGrid, this.buffer, this.dispatcher, this.parityManager);
-        this.paramManager = new GpuParamSubsystem<TParams>(this.vGrid.dataContract, this.dispatcher, this.vGrid.config?.params || {});
-        this.workflow = new WorkflowManager(this.context, this.vGrid, this.buffer, this.dispatcher, this.parityManager);
+        this.graph = new ComputeGraph(this.context, this.vGrid, this.buffer, this.dispatcher, this.parityManager);
         this.shapes = this.dispatcher.shapes;
 
-        this.params = this.paramManager.proxy;
+        const initVals = (this.vGrid.config?.params || {}) as Record<string, any>;
+        for (const name of this.dispatcher.getRequiredParamNames()) {
+            const raw = initVals[name] ?? 0;
+            if (typeof raw === 'object' && raw !== null && 'value' in raw) {
+                this.paramMeta.set(name, { value: raw.value, min: raw.min, max: raw.max });
+                this.paramStore[name] = raw.value;
+            } else {
+                this.paramMeta.set(name, { value: raw });
+                this.paramStore[name] = raw;
+            }
+        }
+
+        const setParam = (name: string, value: number) => {
+            const meta = this.paramMeta.get(name);
+            if (!meta) return;
+            let v = value;
+            if (meta.min !== undefined) v = Math.max(meta.min, v);
+            if (meta.max !== undefined) v = Math.min(meta.max, v);
+            meta.value = v;
+            this.paramStore[name] = v;
+        };
+
+        this.params = new Proxy(this.paramStore, {
+            get: (t, prop) => prop === 'set'
+                ? (name: string, val: number) => { setParam(name, val); return this.params; }
+                : (t as any)[prop],
+            set: (_t, prop, val) => { setParam(prop as string, val); return true; }
+        }) as any;
     }
 
-    /**
-     * @deprecated Use engine.paramManager.semanticModel
-     */
-    public get model(): SimulationModel {
-        return this.paramManager.semanticModel;
-    }
+    public get workflow(): ComputeGraph { return this.graph; }
+    public get isMock(): boolean { return this.context.isMock; }
 
-    public get isMock(): boolean {
-        return this.context.isMock;
+    public get paramManager() {
+        return {
+            set: (name: keyof TParams, value: number) => { (this.params as any).set(name, value); },
+            getValues: () => this.paramStore as TParams,
+            sync: async (overrides: Partial<TParams> = {}) => { await this.dispatcher.dispatch(0, {}, { ...this.paramStore, ...overrides } as TParams); }
+        };
     }
 
     public async use(kernels: Record<string, string>): Promise<void> {
         this.registeredKernels = { ...this.registeredKernels, ...kernels };
         this.dispatcher.invalidateActiveMetadata();
-
+        this.graph.invalidate();
         this.compilationPending = this.executeWithAudit(async () => {
             await this.dispatcher.prepareKernels(this.registeredKernels);
             this.dispatcher.precomputeDispatchFlags();
         });
-
         await this.compilationPending;
     }
 
     public async step(paramsOrCount: TParams | number = 1, kernels?: Record<string, string>): Promise<void> {
-        if (this.compilationPending) {
-            await this.compilationPending;
-        }
-
+        if (this.compilationPending) await this.compilationPending;
         await this.executeWithAudit(async () => {
-            let activeKernels = kernels || this.registeredKernels;
-            if (Object.keys(activeKernels).length === 0) {
-                // Directive Fallback: If no kernels registered, try to use 'main' if available
-                if (this.registeredKernels['main']) {
-                    activeKernels = { 'main': this.registeredKernels['main'] };
-                } else {
-                    throw new Error("GpuEngine: No kernels registered.");
-                }
+            let active = kernels || this.registeredKernels;
+            if (Object.keys(active).length === 0) {
+                if (this.registeredKernels['main']) active = { main: this.registeredKernels['main'] };
+                else throw new Error('GpuEngine: No kernels registered.');
             }
-
-            const baseValues = this.paramManager.getValues();
-
             if (typeof paramsOrCount === 'number') {
-                await this.workflow.executeBatch(paramsOrCount, activeKernels, baseValues);
+                await this.graph.executeBatch(paramsOrCount, active, this.paramStore as TParams);
             } else {
-                const mergedParams = { ...baseValues, ...paramsOrCount } as TParams;
-                await this.workflow.executeBatch(1, activeKernels, mergedParams);
+                await this.graph.executeBatch(1, active, { ...this.paramStore, ...paramsOrCount } as TParams);
             }
         });
     }
 
-    /**
-     * Executes a specific rule once (e.g. for seeding or reset) without advancing the simulation tick.
-     */
     public async initialize(ruleName: string = 'init'): Promise<void> {
-        if (this.compilationPending) {
-            await this.compilationPending;
-        }
-
-        const source = this.registeredKernels[ruleName];
-        if (!source) {
-            console.warn(`[GpuEngine] No initialization rule found for name: ${ruleName}`);
-            return;
-        }
-
+        if (this.compilationPending) await this.compilationPending;
+        const src = this.registeredKernels[ruleName];
+        if (!src) { console.warn(`[GpuEngine] No initialization rule found for name: ${ruleName}`); return; }
         await this.executeWithAudit(async () => {
-            // Execute directly via dispatcher to bypass workflow frequency/tick logic
-            const rules = this.vGrid.dataContract.rules;
-            const ruleIndex = rules.findIndex(r => r.type === ruleName);
-
-            await this.dispatcher.dispatch(this.parityManager.currentTick, { [ruleName]: source }, this.paramManager.getValues(), undefined, ruleIndex);
+            const ruleIndex = this.vGrid.dataContract.rules.findIndex(r => r.type === ruleName);
+            await this.dispatcher.dispatch(this.parityManager.currentTick, { [ruleName]: src }, this.paramStore as TParams, undefined, ruleIndex);
             this.parityManager.increment();
         });
     }
 
     public async executeTransient(name: string, source: string, overrides?: HypercubeParams): Promise<void> {
-        if (this.compilationPending) {
-            await this.compilationPending;
-        }
-
-        await this.executeWithAudit(async () => {
-            await this.dispatcher.dispatchOneShot(source, name, overrides);
-        });
+        if (this.compilationPending) await this.compilationPending;
+        await this.executeWithAudit(async () => { await this.dispatcher.dispatchOneShot(source, name, overrides); });
     }
 
-    public setColorLut(rgba256: Uint8Array): void {
-        this.dispatcher.setColorLut(rgba256);
-    }
+    public setColorLut(rgba256: Uint8Array): void { this.dispatcher.setColorLut(rgba256); }
 
-    /**
-     * NATIVE RENDER PATH [V9]
-     * Renders the internal GPU state directly to the provided canvas.
-     * If faceName is provided, it performs a zero-copy GPU rasterization before display.
-     */
     public async render(canvas: HTMLCanvasElement, faceName?: string): Promise<void> {
         if (this.compilationPending) await this.compilationPending;
         await this.executeWithAudit(async () => {
-            const batchEncoder = this.dispatcher.device.createCommandEncoder({ label: 'render_batch_encoder' });
-            if (faceName) {
-                await (this.dispatcher as any).rasterize(faceName, batchEncoder);
-            }
-            await (this.dispatcher as any).render(canvas, batchEncoder);
-            this.dispatcher.device.queue.submit([batchEncoder.finish()]);
+            const enc = this.dispatcher.device.createCommandEncoder({ label: 'render_batch_encoder' });
+            if (faceName) await this.dispatcher.rasterize(faceName, enc);
+            await this.dispatcher.render(canvas, enc);
+            this.dispatcher.device.queue.submit([enc.finish()]);
         });
     }
 
-    /**
-     * SOVEREIGN SEEDING [V12]
-     * Exposes GPU-native additive injection to the high-level API.
-     */
     public async seed(faceName: string, x: number, y: number, radius: number, value: number, z: number = 0): Promise<void> {
         if (this.compilationPending) await this.compilationPending;
         await this.dispatcher.seed(faceName, x, y, radius, value, z);
     }
-
-    // --- Unified High-Level Facade (no need to navigate sub-objects) ---
 
     public async writeFace(faceName: string, data: Float32Array | number[], parity?: number, fillAllSlots: boolean = true, component: number = 0): Promise<void> {
         return this.io.writeFace(faceName, data, parity, fillAllSlots, component);
@@ -175,17 +144,10 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         return this.io.readFace(faceName, parity, component);
     }
 
-    public async sumField(faceName: string): Promise<number> {
-        return this.io.sumField(faceName);
-    }
-
-    public async rasterize(faceName: string, encoder?: GPUCommandEncoder, options?: { sliceZ?: number; component?: number }): Promise<void> {
-        return this.dispatcher.rasterize(faceName, encoder, options);
-    }
-
-    public releaseHostMirror(): void {
-        this.buffer.releaseHostMirror();
-    }
+    public async sumField(faceName: string): Promise<number> { return this.io.sumField(faceName); }
+    public async rasterize(faceName: string, encoder?: GPUCommandEncoder, options?: { sliceZ?: number; component?: number }): Promise<void> { return this.dispatcher.rasterize(faceName, encoder, options); }
+    public releaseHostMirror(): void { this.buffer.releaseHostMirror(); }
+    public async ready(): Promise<void> {}
 
     public destroy(): void {
         this.buffer.destroy();
@@ -193,39 +155,24 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         this.io.clearPool();
     }
 
-    public async ready(): Promise<void> { }
-
     private async executeWithAudit(fn: () => Promise<void>): Promise<void> {
-        if (!this.context.debug) {
-            await fn();
-            return;
-        }
+        if (!this.context.debug) { await fn(); return; }
+        const prev = this.auditLock;
+        let release!: () => void;
+        this.auditLock = new Promise(r => { release = r; });
+        await prev;
 
-        const previousLock = this.auditLock;
-        let resolveLock: () => void;
-        this.auditLock = new Promise(r => resolveLock = r);
-
-        await previousLock;
-
-        let errorPromise: Promise<GPUError | null> | null = null;
+        let errPromise: Promise<GPUError | null> | null = null;
         try {
-            const device = this.context.device;
-            const canAudit = typeof device.pushErrorScope === 'function' && !this.context.isNative;
-            if (canAudit) device.pushErrorScope('validation');
-            try {
-                await fn();
-            } finally {
-                if (canAudit) errorPromise = device.popErrorScope();
-            }
-        } finally {
-            resolveLock!();
-        }
+            const dev = this.context.device;
+            const canAudit = typeof dev.pushErrorScope === 'function' && !this.context.isNative;
+            if (canAudit) dev.pushErrorScope('validation');
+            try { await fn(); } finally { if (canAudit) errPromise = dev.popErrorScope(); }
+        } finally { release(); }
 
-        if (errorPromise) {
-            const error = await errorPromise;
-            if (error) {
-                throw new Error(`[Hypercube GPU Validation] ${error.message}`);
-            }
+        if (errPromise) {
+            const err = await errPromise;
+            if (err) throw new Error(`[Hypercube GPU Validation] ${err.message}`);
         }
     }
 }

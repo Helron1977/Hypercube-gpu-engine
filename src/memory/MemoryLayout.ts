@@ -1,4 +1,4 @@
-import { IVirtualGrid, IPhysicalChunk, GpuChunk } from '../topology/GridAbstractions';
+import { IVirtualGrid, IPhysicalChunk, GpuChunk } from '../topology/VirtualGrid';
 import { FaceMapping, GlobalMapping } from '../infrastructure/DataContract';
 
 export interface MappingContext {

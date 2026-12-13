@@ -1,10 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { GpuDispatcher } from '../../../src/core/GpuDispatcher';
-import { WorkflowManager } from '../../../src/core/WorkflowManager';
-import { DataContract } from '../../../src/infrastructure/DataContract';
-import { MasterBuffer } from '../../../src/memory/MasterBuffer';
-import { ParityManager } from '../../../src/infrastructure/ParityManager';
-import { IGpuContext } from '../../../src/gpu/IGpuContext';
+import { GpuDispatcher, ComputeGraph as WorkflowManager, DataContract, MasterBuffer, ParityManager, IGpuContext } from '../../../src/index';
 
 describe('DispatchSovereignty Certification', () => {
     let device: GPUDevice;
