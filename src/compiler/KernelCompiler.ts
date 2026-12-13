@@ -102,8 +102,8 @@ fn getIndex3D(x: u32, y: u32, z: u32) -> u32 { return (z + ${g}) * ${ss} + (y + 
             .replace(/\buniforms\.params\[([^\]]+)\](?!\[)/g, '_hc_param($1)')
             .replace(/\buniforms\.faces\[([^\]]+)\](?!\[)/g, '_hc_face($1)');
 
-        const fullCode = header + renamed;
-        const headerLineCount = header.split('\n').length - 1;
+        const fullCode = header + '\n' + renamed;
+        const headerLineCount = header.split('\n').length;
         if (debug) console.log(`\n--- [KernelCompiler SOURCE: ${id}] ---\n${fullCode}\n--- END SOURCE ---\n`);
 
         const audit = this.fastAudit(fullCode);

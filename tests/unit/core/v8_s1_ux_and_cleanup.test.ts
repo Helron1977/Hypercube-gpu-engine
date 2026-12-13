@@ -19,6 +19,8 @@ describe('Lot S1 — UX Polish (Line Remapping, Typed Accessors, Unified Engine 
 
         const compiled = compiler.compile('ErrTest', userSrc, faces, layout);
         expect(compiled.headerLineCount).toBeGreaterThan(10);
+        // Line 1 of userSrc must start cleanly on its own line (col 1) at index headerLineCount
+        expect(compiled.code.split('\n')[compiled.headerLineCount]).toBe('@compute @workgroup_size(8, 8, 1)');
 
         const reportedCompiledLine = compiled.headerLineCount + 3; // line 3 in userSrc!
         const fakeDevice: any = {
