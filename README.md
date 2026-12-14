@@ -48,9 +48,11 @@ engine.destroy();
 - **2D 5-pt `f32` `2048²` (`ghosts=0`)**: `0.123 ms/step` — `272 GB/s` actual VRAM traffic (vs `0.132 ms` hand-written raw WGSL).
 - **2D 5-pt `f16x2` `2048²` (2 packed fields, explicit IEEE-754 RNE pre-rounding + WGSL core `pack2x16float`, no `shader-f16` required)**: `0.136 ms/step` — **`247 GB/s` actual VRAM traffic** (`495 GB/s` uncompressed `f32`-equivalent). Explicit RNE eliminates driver RTZ drift (`0.0` measured error vs CPU RNE after 100 coupled steps, down from `0.028` / 5 % bias without RNE).
 - **3D 7-pt `f32` `128³` (`ghosts=0`)**: `0.083 ms/step` — `203 GB/s` actual VRAM traffic (vs `0.097 ms` naive raw WGSL).
-- **3D > 2 GB auto-sharded (`512³`, 2 ping-pong `f32` faces = `2.32 GB` allocated > `maxBufferSize=2.15 GB`, `8 × 276 MiB` chunks)**:
-  - Without halo (`ghosts=0`, 8 sharded chunks, `2.15 GB/step` R+W): **`5.87 ms/step`** (`366 GB/s`, 82 % of peak).
-  - With 3D halo (`ghosts=1`, `sync` on 2 faces + 7-pt stencil): **`18.73 ms/step`** (`115 GB/s` across both faces, ~`57 GB/s` per face). Isolated `syncAll` accounts for `10.81 ms/step` (each 258×258 halo plane currently runs in a single 64-thread workgroup — known optimization target for 3D sharded). Primarily targets native Node/Dawn.
+- **3D > 2 GB capacity mode (auto-sharded, `storageMode: 'auto'`, primarily targeting native Node/Dawn)**:
+  - **512³ × 2 ping-pong `f32` faces (`2.32 GB` allocated > `maxBufferSize=2.15 GB`, `8 × 276 MiB` chunks)**:
+    - Without halo (`ghosts=0`, 8 sharded chunks, `2.15 GB/step` R+W): **`5.83 ms/step`** (`368 GB/s`, 82 % of peak).
+    - With 3D halo (`ghosts=1`, `sync` 2 faces + 7-pt stencil, 256-thread `wg.z`-parallelized halo): **`9.74 ms/step`** (**`220 GB/s`** useful traffic, 49 % of peak; isolated `syncAll = 2.19 ms/step`, ~`×1.23` vs `compute7ptOnly`).
+  - **D3Q19 256³ (`19` ping-pong `f32` components = `2.96 GB` allocated, `2.55 GB/step` R+W, `8 × 370 MiB` chunks, `ghosts=1`)**: **`14.97 ms/step`** (**`170 GB/s`** useful traffic, `1.12 GLUPS`; isolated 19-component halo `syncAll = 4.29 ms/step`, `28.6 %` of step time, `hasHostMirror = false`).
 - **In-loop 2-pass GPU reduction (`2048²`)**: `0.112 ms/step` (`1D 256` threads + `256`-thread fixed-order finalize).
 - **Determinism scope**: Bit-exact across repeated runs on the **same GPU/driver** (fixed tree reduction order, no atomics). Cross-GPU bit-exactness is not guaranteed (FMA contraction and rounding may differ across drivers/vendors).
 - **Browser verification**: Verified in Chrome WebGPU (`vendor=nvidia, arch=turing`, `maxBufferSize=2147.5 MB`, `shader-f16=false`): Golden 1 (`maxAbsErr=1.19e-7`), Golden 2 (`maxAbsErr=5.96e-8`), `f16x2` (`maxErr=3.42e-3`), and 3D `sharded 2×2×2` (`maxAbsErr=2.38e-7`, `hasHostMirror=false`), 0 console errors. Not yet verified on Intel/AMD/Apple GPUs; browser smoke test is currently standalone (`tests/gpu/browser_smoke.html`, not yet wired into automated Playwright CI).

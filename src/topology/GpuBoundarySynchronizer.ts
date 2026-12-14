@@ -23,6 +23,7 @@ interface StageDispatch {
     bindGroup: GPUBindGroup;
     batchBuf: GPUBuffer;
     taskCount: number;
+    wgZ: number;
 }
 
 const MAX_DISPATCH_X = 65535;
@@ -44,14 +45,17 @@ ${sharded
     ? `@group(0) @binding(0) var<storage, read> srcData: array<f32>;\n@group(0) @binding(1) var<storage, read_write> dstData: array<f32>;`
     : `@group(0) @binding(0) var<storage, read_write> data: array<f32>;`}
 @group(0) @binding(2) var<storage, read> batch: array<SyncParams>;
-@compute @workgroup_size(64)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let idx = wg.y * ${MAX_DISPATCH_X}u + wg.x;
     if (idx >= arrayLength(&batch)) { return; }
     let p = batch[idx];
     let total = p.countInner * p.countOuter;
-    for (var i = lid.x; i < total; i = i + 64u) {
-        let delta = (i / p.countInner) * p.strideOuter + (i % p.countInner) * p.strideInner;
+    let step = nwg.z * 256u;
+    for (var i = wg.z * 256u + lid.x; i < total; i = i + step) {
+        let outer = i / p.countInner;
+        let inner = i - outer * p.countInner;
+        let delta = outer * p.strideOuter + inner * p.strideInner;
         ${sharded ? 'dstData' : 'data'}[p.dstOffset + delta] = ${sharded ? 'srcData' : 'data'}[p.srcOffset + delta] * p.factor + p.bias;
     }
 }`;
@@ -154,7 +158,10 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         const bindGroup = same
                             ? this.device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: dstBuf } }, { binding: 2, resource: { buffer: batchBuf } }] })
                             : this.device.createBindGroup({ layout: this.shardedPipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: buffer.getChunkBuffer(tasks[0].srcChunk).buffer } }, { binding: 1, resource: { buffer: dstBuf } }, { binding: 2, resource: { buffer: batchBuf } }] });
-                        dispatches.push({ sameBuffer: same, bindGroup, batchBuf, taskCount: tasks.length });
+                        let maxTotal = 0;
+                        for (const t of tasks) { const tot = t.countInner * t.countOuter; if (tot > maxTotal) maxTotal = tot; }
+                        const wgZ = Math.min(MAX_DISPATCH_X, Math.max(1, Math.ceil(maxTotal / 256)));
+                        dispatches.push({ sameBuffer: same, bindGroup, batchBuf, taskCount: tasks.length, wgZ });
                     }
                     // Group by pipeline type to minimize setPipeline switches within the pass
                     dispatches.sort((a, b) => Number(b.sameBuffer) - Number(a.sameBuffer));
@@ -165,7 +172,10 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                         layout: this.pipeline.getBindGroupLayout(0),
                         entries: [{ binding: 0, resource: { buffer: buffer.gpuBuffer } }, { binding: 2, resource: { buffer: batchBuf } }]
                     });
-                    stages[stageIdx].push({ sameBuffer: true, bindGroup, batchBuf, taskCount: stTasks.length });
+                    let maxTotal = 0;
+                    for (const t of stTasks) { const tot = t.countInner * t.countOuter; if (tot > maxTotal) maxTotal = tot; }
+                    const wgZ = Math.min(MAX_DISPATCH_X, Math.max(1, Math.ceil(maxTotal / 256)));
+                    stages[stageIdx].push({ sameBuffer: true, bindGroup, batchBuf, taskCount: stTasks.length, wgZ });
                 }
             }
             this.stagePlans.set(slotKey, stages);
@@ -182,7 +192,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                 const pipe = b.sameBuffer ? this.pipeline : this.shardedPipeline!;
                 if (pipe !== activePipe) { pass.setPipeline(pipe); activePipe = pipe; }
                 pass.setBindGroup(0, b.bindGroup);
-                pass.dispatchWorkgroups(Math.min(MAX_DISPATCH_X, b.taskCount), Math.ceil(b.taskCount / MAX_DISPATCH_X), 1);
+                pass.dispatchWorkgroups(Math.min(MAX_DISPATCH_X, b.taskCount), Math.ceil(b.taskCount / MAX_DISPATCH_X), b.wgZ);
             }
             pass.end();
         }
