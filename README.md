@@ -9,17 +9,17 @@ Structured-grid WebGPU compute framework for numerical simulations in the browse
 - **Single-Source Boundary Rules**: `resolveBoundarySide` / `resolveBoundaryRule` shared between axial `X -> Y -> Z` GPU halo exchange (`ghosts > 0`) and zero-ghost inline `read_bc_*` accessors (`ghosts === 0`), with per-face overrides.
 - **Exact WGSL Line Remapping**: Compiler header injection preserves user WGSL line/column diagnostics.
 
-## Boundary Roles
+## Boundary Roles (Multi-Ghost Semantics, layer distance `d = 1..ghosts`)
 
-| Role | Mathematical Rule | Intended Use |
+| Role | Mathematical Rule (for ghost distance `d >= 1`) | Intended Use |
 | :--- | :--- | :--- |
-| `wall` | Antisymmetric mirror: `ghost = -inner + 2 * value` (default `factor = -1`) | No-slip velocity components. **Do not use for zero-flux scalars (density/pressure)** — use `neumann 0` or `symmetry` instead. |
-| `neumann` | Normal gradient: `ghost = edge + dist * value` (`value = 0` → zero-flux copy) | Scalar fields (density, pressure, concentration) with insulated/zero-flux borders. |
-| `symmetry` | Symmetric mirror: `ghost = +inner` (`factor = +1`) | Reflective symmetry planes for scalar or tangential components. |
-| `dirichlet` / `inflow` / `moving_wall` | Fixed value: `ghost = value` | Prescribed boundary values. |
+| `wall` | Antisymmetric mirror: `ghost(d) = -inner(d - 1) + 2 * value` (default `factor = -1`) | No-slip velocity components. **Do not use for zero-flux scalars (density/pressure)** — use `neumann 0` or `symmetry` instead. |
+| `neumann` | Linear normal gradient: `ghost(d) = edge + d * value` (`value = 0` → zero-flux copy for all `d`) | Scalar fields (density, pressure, concentration) with insulated/zero-flux borders. |
+| `symmetry` | Symmetric mirror: `ghost(d) = +inner(d - 1)` (`factor = +1`) | Reflective symmetry planes for scalar or tangential components. |
+| `dirichlet` / `inflow` / `moving_wall` | Constant fixed value: `ghost(d) = value` for all `d` | Prescribed boundary values. |
 | `periodic` | Toroidal wrap across opposite domain boundaries | Periodic domains (global or per-face). |
-| `outflow` / `clamped` | Edge copy: `ghost = edge` | Open outflow / clamped borders. |
-| `absorbing` | Damped edge: `ghost = factor * edge + value` (default `factor = 0`) | Absorbing / sponge borders. |
+| `outflow` / `clamped` | Zero-order edge copy: `ghost(d) = edge` for all `d` | Open outflow / clamped borders. |
+| `absorbing` | Constant damped edge: `ghost(d) = factor * edge + value` for all `d` (default `factor = 0`; note: for `ghosts >= 2`, layer `d = 2` repeats layer `d = 1`, not a progressive sponge ramp). | Simple damped borders (for graded sponge layers, apply damping inside the compute kernel). |
 
 ## Core API
 
@@ -37,19 +37,21 @@ engine.destroy();
 ## Tooling
 - `npm run build`: Vite library bundle + TypeScript declarations (`tsconfig.build.json`).
 - `npm test`: Full headless Vitest suite (unit, directives, stress).
-- `npm run test:golden`: Dedicated Golden GPU vs CPU reference suite (`tests/gpu/golden_gpu_vs_cpu.test.ts` — odd-step 2D halo sharded, 2D inline, 3D 7-pt, `f16x2`, 3D > 2 GB halo across 8 chunk seams, random float reduce, `wall`/`neumann`/`symmetry`/`absorbing` + `ghosts=2` + uneven chunks).
-- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden certification suite (requires real GPU).
-- `tests/gpu/browser_smoke.html`: Standalone browser WebGPU smoke test loading `/dist/hypercube-gpu-core.js` (Golden 1 & Golden 2).
+- `npm run test:golden`: Dedicated Golden GPU vs CPU reference suite (`tests/gpu/golden_gpu_vs_cpu.test.ts` — 9 tests: odd-step 2D halo sharded, 2D inline, 3D 7-pt, `f16x2`, 3D > 2 GB halo across 8 chunk seams + 3D periodic wrap, random float reduce, `wall`/`neumann`/`symmetry`/`absorbing` + `ghosts=2` + uneven chunks, 9-pt diagonal `wall × periodic`, and 144 M-cell `wgY > 1` 1D reduction).
+- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden certification suite (26 GPU tests, requires real GPU).
+- `tests/gpu/browser_smoke.html`: Standalone browser WebGPU smoke test loading `/dist/hypercube-gpu-core.js` (Golden 1, Golden 2, `f16x2` with `shader-f16=false`, and 3D `sharded 2×2×2`).
 - `npm run build:mcp`: esbuild production bundle for the MCP server (`dist/mcp_bundle.min.js`).
 
 ## Verified Hardware Measurements (Single Reference GPU: NVIDIA RTX 2080, 448 GB/s peak)
 - **2D 5-pt `f32` `2048²` (`ghosts=0`)**: `0.123 ms/step` — `272 GB/s` actual VRAM traffic (vs `0.132 ms` hand-written raw WGSL).
-- **2D 5-pt `f16x2` `2048²` (2 packed fields)**: `0.129 ms/step` — **`260 GB/s` actual VRAM traffic** (`520 GB/s` uncompressed `f32`-equivalent).
+- **2D 5-pt `f16x2` `2048²` (2 packed fields, WGSL core `pack2x16float`, no `shader-f16` required)**: `0.129 ms/step` — **`260 GB/s` actual VRAM traffic** (`520 GB/s` uncompressed `f32`-equivalent). Note: WGSL `pack2x16float` allows RTZ or RNE rounding per driver (`~0.5 ULP/step` bias across long coupled runs, measured `0.028` max drift at 100 steps vs RNE CPU).
 - **3D 7-pt `f32` `128³` (`ghosts=0`)**: `0.083 ms/step` — `203 GB/s` actual VRAM traffic (vs `0.097 ms` naive raw WGSL).
-- **3D > 2 GB auto-sharded (`512³`, 2 ping-pong `f32` faces = `2.32 GB` allocated > `maxBufferSize=2.15 GB`, `8 × 276 MiB` chunks, `ghosts=1`)**: `20.38 ms/step` — **`105 GB/s` useful traffic** across both R+W faces (`2.15 GB/step`, ~`53 GB/s` per face, ~`24 %` of peak; ~`3.4×` overhead vs theoretical bandwidth ceiling due to 48 inter-chunk halo tasks + 8 chunk dispatches). Primarily targets native Node/Dawn.
+- **3D > 2 GB auto-sharded (`512³`, 2 ping-pong `f32` faces = `2.32 GB` allocated > `maxBufferSize=2.15 GB`, `8 × 276 MiB` chunks)**:
+  - Without halo (`ghosts=0`, 8 sharded chunks, `2.15 GB/step` R+W): **`5.69 ms/step`** (`377 GB/s`, 84 % of peak).
+  - With 3D halo (`ghosts=1`, `sync` on 2 faces + 7-pt stencil): **`19.65 ms/step`** (`109 GB/s` across both faces, ~`55 GB/s` per face; measured `+13.96 ms/step` overhead from 3D halo exchange + 7-pt reads). Primarily targets native Node/Dawn.
 - **In-loop 2-pass GPU reduction (`2048²`)**: `0.112 ms/step` (`1D 256` threads + `256`-thread fixed-order finalize).
 - **Determinism scope**: Bit-exact across repeated runs on the **same GPU/driver** (fixed tree reduction order, no atomics). Cross-GPU bit-exactness is not guaranteed (FMA contraction and rounding may differ across drivers/vendors).
-- **Browser verification**: Smoke-tested in Chrome WebGPU (`vendor=nvidia, arch=turing`, `maxBufferSize=2147.5 MB`): Golden 1 (`maxAbsErr=1.19e-7`, `relSumErr=6.96e-8`, `hasHostMirror=false`) and Golden 2 (`maxAbsErr=5.96e-8`, `relTotalErr=1.94e-8`), 0 console errors. Not yet verified on Intel/AMD/Apple GPUs.
+- **Browser verification**: Verified in Chrome WebGPU (`vendor=nvidia, arch=turing`, `maxBufferSize=2147.5 MB`, `shader-f16=false`): Golden 1 (`maxAbsErr=1.19e-7`), Golden 2 (`maxAbsErr=5.96e-8`), `f16x2` (`maxErr=3.42e-3`), and 3D `sharded 2×2×2` (`maxAbsErr=2.38e-7`, `hasHostMirror=false`), 0 console errors. Not yet verified on Intel/AMD/Apple GPUs; browser smoke test is currently standalone (`tests/gpu/browser_smoke.html`, not yet wired into automated Playwright CI).
 
 ## Documentation
 - [Architecture Specification](./docs/ARCHITECTURE.md)

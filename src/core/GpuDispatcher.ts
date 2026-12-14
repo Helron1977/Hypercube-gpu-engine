@@ -134,6 +134,7 @@ export class GpuDispatcher {
         }
         pass.end();
         this.device.queue.submit([enc.finish()]);
+        this.ghostsDirty = true;
     }
 
     private calculateWorkgroupLimits(): void {

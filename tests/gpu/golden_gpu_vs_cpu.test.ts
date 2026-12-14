@@ -361,13 +361,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         eng.destroy();
     });
 
-    it('5. 3D > 2 GB auto-sharded (512^3, 2.32 GB VRAM, ghosts=1, ODD 3 steps): non-uniform 7-pt diffusion across all 8 chunk boundaries matches CPU reference & f64 sum', async () => {
-        if ((context.device.limits.maxStorageBufferBindingSize || 0) < 300 * 1024 * 1024) return;
+    it('5. 3D > 2 GB auto-sharded (512^3, 2.32 GB VRAM, ghosts=1, ODD 3 steps): non-uniform 7-pt diffusion across all 8 chunk seams AND 3D domain periodic wrap (x=511<->0) matches CPU & f64 sum', async (ctx) => {
+        if ((context.device.limits.maxStorageBufferBindingSize || 0) < 300 * 1024 * 1024) {
+            ctx.skip();
+            return;
+        }
 
         const STEPS = 3; // odd step count!
         const ALPHA = 0.1;
-        // Compact non-uniform support [250..261]^3 straddling all 8 chunks (boundary at 255 <-> 256 on X, Y, Z)
-        const BOX_MIN = 246, BOX_SIZE = 20; // [246..265]^3 guarantees zero boundary effects over 3 steps
+        // Box A: center 8-chunk corner [250..261]^3 (straddles x/y/z = 255 <-> 256)
+        // Box B: domain periodic X seam gx in [508..511] U [0..3], gy/gz in [250..261] (straddles x = 511 <-> 0 AND y/z = 255 <-> 256)
+        const BOX_MIN = 246, BOX_SIZE = 20;
 
         const descriptor: any = {
             name: 'Golden3DOver2GBHalo',
@@ -376,7 +380,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 { name: 'u', type: 'scalar', isSynchronized: true, isPingPong: true },
                 { name: 'v', type: 'scalar', isSynchronized: false, isPingPong: true }
             ],
-            globals: [{ name: 'probe', type: 'f32', count: 64 }],
+            globals: [
+                { name: 'probeCenter', type: 'f32', count: 64 },
+                { name: 'probePeriodic', type: 'f32', count: 64 }
+            ],
             rules: [{ type: 'heat3d', entryPoint: 'main', source: '' }],
             requirements: { ghostCells: 1, pingPong: true, is3D: true }
         };
@@ -401,8 +408,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         expect(eng.buffer.layout.standardByteLength).toBeGreaterThan(2 * 1024 * 1024 * 1024);
         expect(eng.buffer.hasHostMirror).toBe(false);
 
-        // GPU one-shot initialization of non-uniform floating-point impulse straddling [250..261]^3
-        // (writes both ping-pong slots so slot 0 starts exact with zero CPU HostMirror)
+        // GPU one-shot init (automatically sets ghostsDirty = true!)
         const initWgsl = `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
@@ -411,16 +417,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let gz = id.z + uniforms.offsetZ;
     var val = 0.0;
     if (gx >= 250u && gx <= 261u && gy >= 250u && gy <= 261u && gz >= 250u && gz <= 261u) {
-        let fx = f32(gx - 250u);
-        let fy = f32(gy - 250u);
-        let fz = f32(gz - 250u);
+        let fx = f32(gx - 250u); let fy = f32(gy - 250u); let fz = f32(gz - 250u);
         val = 1.5 + 0.7 * sin(fx * 0.73 + 0.1) + 0.5 * cos(fy * 0.61 - 0.2) + 0.4 * sin(fz * 0.53 + 0.3);
+    } else if ((gx >= 508u || gx <= 3u) && gy >= 250u && gy <= 261u && gz >= 250u && gz <= 261u) {
+        let lx = select(gx + 4u, gx - 508u, gx >= 508u);
+        let fx = f32(lx); let fy = f32(gy - 250u); let fz = f32(gz - 250u);
+        val = 2.0 + 0.6 * cos(fx * 0.81 + 0.2) + 0.4 * sin(fy * 0.49) - 0.3 * cos(fz * 0.57);
     }
     write_u_T0(id.x, id.y, id.z, val);
     write_u_T1(id.x, id.y, id.z, val);
 }`;
         await eng.dispatcher.dispatchOneShot(initWgsl, 'init_impulse');
-        eng.dispatcher.ghostsDirty = true;
+        // No manual ghostsDirty = true needed: dispatchOneShot marks ghosts dirty automatically!
 
         await eng.use({
             heat3d: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
@@ -439,7 +447,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         expect(eng.parityManager.currentTick).toBe(STEPS);
         expect(eng.buffer.hasHostMirror).toBe(false);
 
-        // Extract the 4x4x4 = 64 voxels [254..257]^3 directly across all 8 chunks into global 'probe'
         const probeWgsl = `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
@@ -448,55 +455,77 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let gz = id.z + uniforms.offsetZ;
     if (gx >= 254u && gx <= 257u && gy >= 254u && gy <= 257u && gz >= 254u && gz <= 257u) {
         let idx = (gz - 254u) * 16u + (gy - 254u) * 4u + (gx - 254u);
-        write_global_probe(idx, read_u(id.x, id.y, id.z));
+        write_global_probeCenter(idx, read_u(id.x, id.y, id.z));
+    }
+    if ((gx >= 510u || gx <= 1u) && gy >= 254u && gy <= 257u && gz >= 254u && gz <= 257u) {
+        let px = select(gx + 2u, gx - 510u, gx >= 510u);
+        let idx = (gz - 254u) * 16u + (gy - 254u) * 4u + px;
+        write_global_probePeriodic(idx, read_u(id.x, id.y, id.z));
     }
 }`;
-        await eng.dispatcher.dispatchOneShot(probeWgsl, 'probe_8chunk_corner');
-        const gpuProbe = await eng.io.readGlobal('probe');
+        await eng.dispatcher.dispatchOneShot(probeWgsl, 'probe_8chunk_and_periodic');
+        const gpuCenter = await eng.io.readGlobal('probeCenter');
+        const gpuPeriodic = await eng.io.readGlobal('probePeriodic');
         const gpuSum = await eng.sumField('u');
 
-        // Pure CPU reference on the exact 20x20x20 sub-box [246..265]^3 (zero outside)
+        // Pure CPU reference for Box A (center) and Box B (periodic x=511<->0 seam)
         const S = BOX_SIZE, S2 = S * S;
-        let cpuCur = new Float32Array(S * S * S);
-        let cpuNext = new Float32Array(S * S * S);
-        for (let gz = 250; gz <= 261; gz++) {
-            for (let gy = 250; gy <= 261; gy++) {
-                for (let gx = 250; gx <= 261; gx++) {
-                    const fx = gx - 250, fy = gy - 250, fz = gz - 250;
-                    const val = Math.fround(1.5 + 0.7 * Math.sin(fx * 0.73 + 0.1) + 0.5 * Math.cos(fy * 0.61 - 0.2) + 0.4 * Math.sin(fz * 0.53 + 0.3));
-                    cpuCur[(gz - BOX_MIN) * S2 + (gy - BOX_MIN) * S + (gx - BOX_MIN)] = val;
-                }
+        const solveBox = (initFn: (lx: number, ly: number, lz: number) => number) => {
+            let cur = new Float32Array(S * S * S);
+            let next = new Float32Array(S * S * S);
+            for (let z = 0; z < S; z++) for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+                cur[z * S2 + y * S + x] = initFn(x, y, z);
             }
-        }
-        for (let s = 0; s < STEPS; s++) {
-            cpuNext.fill(0);
-            for (let z = 1; z < S - 1; z++) {
-                for (let y = 1; y < S - 1; y++) {
-                    for (let x = 1; x < S - 1; x++) {
-                        const i = z * S2 + y * S + x;
-                        const c = cpuCur[i];
-                        const n = cpuCur[i - 1] + cpuCur[i + 1] + cpuCur[i - S] + cpuCur[i + S] + cpuCur[i - S2] + cpuCur[i + S2];
-                        cpuNext[i] = Math.fround(c + Math.fround(ALPHA * Math.fround(n - 6.0 * c)));
-                    }
+            for (let s = 0; s < STEPS; s++) {
+                next.fill(0);
+                for (let z = 1; z < S - 1; z++) for (let y = 1; y < S - 1; y++) for (let x = 1; x < S - 1; x++) {
+                    const i = z * S2 + y * S + x;
+                    const c = cur[i];
+                    const n = cur[i - 1] + cur[i + 1] + cur[i - S] + cur[i + S] + cur[i - S2] + cur[i + S2];
+                    next[i] = Math.fround(c + Math.fround(ALPHA * Math.fround(n - 6.0 * c)));
                 }
+                [cur, next] = [next, cur];
             }
-            [cpuCur, cpuNext] = [cpuNext, cpuCur];
-        }
-        let cpuSumF64 = 0;
-        for (let i = 0; i < cpuCur.length; i++) cpuSumF64 += cpuCur[i];
+            return cur;
+        };
 
-        // Verify ALL 64 voxels straddling the 8-chunk corner (8 voxels per chunk across X/Y/Z halos!)
-        let maxAbsErr = 0;
+        // Box A: gx = BOX_MIN + lx
+        const cpuA = solveBox((lx, ly, lz) => {
+            const gx = BOX_MIN + lx, gy = BOX_MIN + ly, gz = BOX_MIN + lz;
+            if (gx >= 250 && gx <= 261 && gy >= 250 && gy <= 261 && gz >= 250 && gz <= 261) {
+                const fx = gx - 250, fy = gy - 250, fz = gz - 250;
+                return Math.fround(1.5 + 0.7 * Math.sin(fx * 0.73 + 0.1) + 0.5 * Math.cos(fy * 0.61 - 0.2) + 0.4 * Math.sin(fz * 0.53 + 0.3));
+            }
+            return 0;
+        });
+        // Box B: wrapped gx = (502 + lx) % 512 -> seam 511<->0 is at lx = 9<->10; impulse lx in [6..13] (508..511, 0..3)
+        const cpuB = solveBox((lx, ly, lz) => {
+            const gy = BOX_MIN + ly, gz = BOX_MIN + lz;
+            if (lx >= 6 && lx <= 13 && gy >= 250 && gy <= 261 && gz >= 250 && gz <= 261) {
+                const fx = lx - 6, fy = gy - 250, fz = gz - 250;
+                return Math.fround(2.0 + 0.6 * Math.cos(fx * 0.81 + 0.2) + 0.4 * Math.sin(fy * 0.49) - 0.3 * Math.cos(fz * 0.57));
+            }
+            return 0;
+        });
+
+        let cpuSumF64 = 0;
+        for (let i = 0; i < cpuA.length; i++) cpuSumF64 += cpuA[i] + cpuB[i];
+
+        let maxErrCenter = 0, maxErrPeriodic = 0;
         for (let dz = 0; dz < 4; dz++) {
             for (let dy = 0; dy < 4; dy++) {
                 for (let dx = 0; dx < 4; dx++) {
                     const pIdx = dz * 16 + dy * 4 + dx;
-                    const cIdx = (254 + dz - BOX_MIN) * S2 + (254 + dy - BOX_MIN) * S + (254 + dx - BOX_MIN);
-                    maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuProbe[pIdx] - cpuCur[cIdx]));
+                    const cIdxA = (254 + dz - BOX_MIN) * S2 + (254 + dy - BOX_MIN) * S + (254 + dx - BOX_MIN);
+                    // Probe B: px=0..3 corresponds to gx=510,511,0,1 -> lx=8,9,10,11
+                    const cIdxB = (254 + dz - BOX_MIN) * S2 + (254 + dy - BOX_MIN) * S + (8 + dx);
+                    maxErrCenter = Math.max(maxErrCenter, Math.abs(gpuCenter[pIdx] - cpuA[cIdxA]));
+                    maxErrPeriodic = Math.max(maxErrPeriodic, Math.abs(gpuPeriodic[pIdx] - cpuB[cIdxB]));
                 }
             }
         }
-        expect(maxAbsErr).toBeLessThan(1e-5);
+        expect(maxErrCenter).toBeLessThan(1e-5);
+        expect(maxErrPeriodic).toBeLessThan(1e-5);
         expect(Math.abs(gpuSum - cpuSumF64) / Math.abs(cpuSumF64)).toBeLessThan(1e-5);
         expect(eng.buffer.hasHostMirror).toBe(false);
 
@@ -556,8 +585,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         expect(gpuReduce2).toBe(gpuReduce1);
         expect(sumField2).toBe(sumField1);
 
-        // Explicit relative tolerances vs f64 CPU reference on 65,536 non-integer floats
-        expect(Math.abs(gpuReduce1 - cpuF64) / Math.abs(cpuF64)).toBeLessThan(1e-5);
+        // Explicit relative tolerances vs f64 CPU reference on 65,536 non-integer floats:
+        // - gpuReduce1 finalizes workgroup partials in f32 on GPU -> tolerance 2e-6
+        // - sumField1 finalizes workgroup partials in f64 on CPU -> tolerance 1e-6
+        expect(Math.abs(gpuReduce1 - cpuF64) / Math.abs(cpuF64)).toBeLessThan(2e-6);
         expect(Math.abs(sumField1 - cpuF64) / Math.abs(cpuF64)).toBeLessThan(1e-6);
 
         eng.destroy();
@@ -657,6 +688,127 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let maxAbsErr = 0;
         for (let i = 0; i < NX * NY; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
         expect(maxAbsErr).toBeLessThan(1e-5);
+
+        eng.destroy();
+    });
+
+    it('8. 9-point diagonal stencil (Moore / x±1, y±1) on sharded 2x2 with mixed wall X + periodic Y over ODD 9 steps matches CPU reference (verifies physical & inter-chunk corners)', async () => {
+        const NX = 24, NY = 24, STEPS = 9;
+        const src = `
+            // @grid 24x24
+            // @chunks 2x2
+            // @ghosts 1
+            // @boundary left wall
+            // @boundary right wall
+            // @boundary top periodic
+            // @boundary bottom periodic
+            // @face u scalar pingpong sync
+            // @rule moore fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let x = i32(id.x); let y = i32(id.y);
+                let c = read_u(id.x, id.y);
+                let axial = read_bc_u(x-1, y) + read_bc_u(x+1, y) + read_bc_u(x, y-1) + read_bc_u(x, y+1);
+                let diag  = read_bc_u(x-1, y-1) + read_bc_u(x+1, y-1) + read_bc_u(x-1, y+1) + read_bc_u(x+1, y+1);
+                write_u(id.x, id.y, 0.4 * c + 0.1 * axial + 0.05 * diag);
+            }
+        `;
+        const eng = await GpuCoreFactory.build('Golden9PtMixedCorners', src, { storageMode: 'sharded' }, false, context);
+        const init = new Float32Array(NX * NY);
+        for (let y = 0; y < NY; y++) {
+            for (let x = 0; x < NX; x++) {
+                // Strong values near physical corners (0,0), (23,0), (0,23), (23,23) and chunk junction (11..12, 11..12)
+                init[y * NX + x] = Math.fround(1.0 + 0.8 * Math.sin(x * 0.45 + 0.3) * Math.cos(y * 0.51 - 0.2));
+            }
+        }
+
+        let cpuCur = new Float32Array(init);
+        let cpuNext = new Float32Array(NX * NY);
+        const sampleMixed = (arr: Float32Array, x: number, y: number): number => {
+            const wy = ((y % NY) + NY) % NY; // periodic in Y
+            if (x < 0) return -arr[wy * NX + 0];            // wall (-1 mirror) on left
+            if (x >= NX) return -arr[wy * NX + (NX - 1)];   // wall (-1 mirror) on right
+            return arr[wy * NX + x];
+        };
+        for (let s = 0; s < STEPS; s++) {
+            for (let y = 0; y < NY; y++) {
+                for (let x = 0; x < NX; x++) {
+                    const c = cpuCur[y * NX + x];
+                    const axial = sampleMixed(cpuCur, x - 1, y) + sampleMixed(cpuCur, x + 1, y) + sampleMixed(cpuCur, x, y - 1) + sampleMixed(cpuCur, x, y + 1);
+                    const diag = sampleMixed(cpuCur, x - 1, y - 1) + sampleMixed(cpuCur, x + 1, y - 1) + sampleMixed(cpuCur, x - 1, y + 1) + sampleMixed(cpuCur, x + 1, y + 1);
+                    cpuNext[y * NX + x] = Math.fround(0.4 * c + 0.1 * axial + 0.05 * diag);
+                }
+            }
+            [cpuCur, cpuNext] = [cpuNext, cpuCur];
+        }
+
+        await eng.writeFace('u', init);
+        await eng.step(STEPS);
+        const gpuField = await eng.readFace('u');
+
+        let maxAbsErr = 0;
+        for (let i = 0; i < NX * NY; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
+        expect(maxAbsErr).toBeLessThan(1e-5);
+
+        eng.destroy();
+    });
+
+    it('9. 1D reduction wgY > 1 overflow path (12000x12000 = 144M floats = 576 MB -> 70,313 workgroups, wgX=65535 wgY=2) matches f64 analytical sum', async (ctx) => {
+        if ((context.device.limits.maxBufferSize || 0) < 600 * 1024 * 1024) {
+            ctx.skip();
+            return;
+        }
+
+        const NX = 12000, NY = 12000; // 144,000,000 cells -> ceil(144M / 2048) = 70,313 workgroups > 65,535!
+        const descriptor: any = {
+            name: 'GoldenReduceWgYOverflow',
+            version: '8.0',
+            faces: [{ name: 'u', type: 'scalar', isSynchronized: false, isPingPong: false }],
+            globals: [{ name: 'total', type: 'f32', count: 1 }],
+            rules: [{ type: 'noop', entryPoint: 'main', source: '' }],
+            workflow: [{ type: 'reduce', name: 'sum_u', face: 'u', targetGlobal: 'total' }],
+            requirements: { ghostCells: 0, pingPong: false, is3D: false }
+        };
+        const config: any = {
+            dimensions: { nx: NX, ny: NY, nz: 1 },
+            chunks: { x: 1, y: 1, z: 1 },
+            boundaries: { all: { role: 'wall' } },
+            params: {},
+            engine: 'GoldenReduceWgYOverflow'
+        };
+
+        const contract = new DataContract(descriptor);
+        const vGrid = new VirtualGrid(config, descriptor, contract);
+        const parity = new ParityManager(contract);
+        const buffer = new MasterBuffer(vGrid, parity, context);
+        const uniforms = new UniformRing(vGrid, buffer, parity, context.device);
+        const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
+        const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, context);
+
+        // Initialize 144M non-integer cells directly on GPU (separable function -> exact O(NX+NY) f64 CPU reference!)
+        const initWgsl = `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+    let v = 0.5 + 0.25 * sin(f32(id.x) * 0.01) * cos(f32(id.y) * 0.01);
+    write_u(id.x, id.y, v);
+}`;
+        await eng.dispatcher.dispatchOneShot(initWgsl, 'init_144m');
+        await eng.use({ noop: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1) fn main() {}` });
+
+        // Exercise BOTH 2-pass GPU reduce AND sumField across wgY=2 (wgX=65535, wgY=2 -> 131,070 slots)
+        await eng.step(1);
+        const gpuReduce = (await eng.io.readGlobal('total'))[0];
+        const gpuSumField = await eng.sumField('u');
+
+        let sumSinX = 0, sumCosY = 0;
+        for (let x = 0; x < NX; x++) sumSinX += Math.sin(x * 0.01);
+        for (let y = 0; y < NY; y++) sumCosY += Math.cos(y * 0.01);
+        const expectedF64 = 0.5 * NX * NY + 0.25 * sumSinX * sumCosY;
+
+        expect(Math.abs(gpuReduce - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-4);
+        expect(Math.abs(gpuSumField - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-5);
+        expect(eng.buffer.hasHostMirror).toBe(false);
 
         eng.destroy();
     });

@@ -18,13 +18,16 @@
   <script type="module">
     import {
       HypercubeGPUContext,
+      GpuCoreFactory,
       DataContract,
       VirtualGrid,
       ParityManager,
       MasterBuffer,
       UniformRing,
       GpuDispatcher,
-      GpuEngine
+      GpuEngine,
+      packF16x2,
+      unpackF16x2
     } from '/dist/hypercube-gpu-core.js';
 
     const logEl = document.getElementById('log');
@@ -193,7 +196,102 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (maxAbsErr >= 1e-5 || relTotalErr >= 1e-5 || relSumErr >= 1e-6) throw new Error('Golden 2 failed tolerance');
       }
 
-      statusEl.textContent = 'STATUS: PASS (Golden 1 & Golden 2 verified in browser WebGPU)';
+      // --- Golden 3 (Browser): 2D f16x2 packed (uses WGSL core pack2x16float, NO shader-f16 extension required!) ---
+      {
+        const NX = 32, NY = 32, STEPS = 11;
+        const src = `
+          // @grid 32x32
+          // @ghosts 0
+          // @boundary all periodic
+          // @face uv f16x2 pingpong
+          // @rule step fn main
+          @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+          fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+            let x = i32(id.x); let y = i32(id.y);
+            let c = read_uv(id.x, id.y);
+            let n = (read_bc_uv(x-1,y) + read_bc_uv(x+1,y) + read_bc_uv(x,y-1) + read_bc_uv(x,y+1)) * 0.25;
+            write_uv(id.x, id.y, vec2<f32>(c.x + 0.2 * (n.x - c.x), c.y + 0.1 * (c.x - c.y)));
+          }
+        `;
+        const eng = await GpuCoreFactory.build('BrowserF16x2', src, {}, false, ctx);
+        const initPairs = new Float32Array(NX * NY * 2);
+        const packedInit = new Float32Array(NX * NY);
+        for (let i = 0; i < NX * NY; i++) {
+          packedInit[i] = packF16x2(Math.fround(0.5 + 0.4 * Math.sin(i * 0.13)), Math.fround(0.2 + 0.3 * Math.cos(i * 0.07)));
+          const [qu, qv] = unpackF16x2(packedInit[i]);
+          initPairs[i * 2] = qu; initPairs[i * 2 + 1] = qv;
+        }
+        let cpuCur = new Float32Array(initPairs), cpuNext = new Float32Array(initPairs.length);
+        const wx = (x) => (x + NX) % NX, wy = (y) => (y + NY) % NY;
+        for (let s = 0; s < STEPS; s++) {
+          for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+            const idx = y * NX + x, cx = cpuCur[idx * 2], cy = cpuCur[idx * 2 + 1];
+            const avgX = 0.25 * (cpuCur[(y * NX + wx(x - 1)) * 2] + cpuCur[(y * NX + wx(x + 1)) * 2] + cpuCur[(wy(y - 1) * NX + x) * 2] + cpuCur[(wy(y + 1) * NX + x) * 2]);
+            const [qu, qv] = unpackF16x2(packF16x2(cx + 0.2 * (avgX - cx), cy + 0.1 * (cx - cy)));
+            cpuNext[idx * 2] = qu; cpuNext[idx * 2 + 1] = qv;
+          }
+          [cpuCur, cpuNext] = [cpuNext, cpuCur];
+        }
+        await eng.writeFace('uv', packedInit);
+        await eng.step(STEPS);
+        const gpuPacked = await eng.readFace('uv');
+        let maxErr = 0;
+        for (let i = 0; i < NX * NY; i++) {
+          const [gu, gv] = unpackF16x2(gpuPacked[i]);
+          maxErr = Math.max(maxErr, Math.abs(gu - cpuCur[i * 2]), Math.abs(gv - cpuCur[i * 2 + 1]));
+        }
+        log(`Golden 3 (Browser f16x2 pack2x16float, 11 steps, shader-f16=${ctx.device.features.has('shader-f16')}): maxErr=${maxErr.toExponential(3)}`);
+        eng.destroy();
+        if (maxErr >= 5.5e-3) throw new Error('Browser f16x2 failed tolerance');
+      }
+
+      // --- Golden 4 (Browser): 3D sharded 2x2x2 (16^3, ghosts=1, periodic, 7-pt heat, ODD 5 steps) ---
+      {
+        const N = 16, N2 = N * N, ALPHA = 0.1, STEPS = 5;
+        const src = `
+          // @grid 16x16x16
+          // @chunks 2x2x2
+          // @ghosts 1
+          // @boundary all periodic
+          // @face u scalar pingpong sync
+          // @param alpha 0.1
+          // @rule heat3d fn main
+          @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+          fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+            let x = i32(id.x); let y = i32(id.y); let z = i32(id.z);
+            let c = read_u(id.x, id.y, id.z);
+            let n = read_bc_u(x-1,y,z)+read_bc_u(x+1,y,z)+read_bc_u(x,y-1,z)+read_bc_u(x,y+1,z)+read_bc_u(x,y,z-1)+read_bc_u(x,y,z+1);
+            write_u(id.x, id.y, id.z, c + get_params().alpha * (n - 6.0 * c));
+          }
+        `;
+        const eng = await GpuCoreFactory.build('Browser3DSharded', src, { storageMode: 'sharded' }, false, ctx);
+        const init = new Float32Array(N * N * N);
+        for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+          init[z * N2 + y * N + x] = Math.fround(1.0 + 0.5 * Math.sin(x * 0.4) * Math.cos(y * 0.3) * Math.sin(z * 0.5 + 0.2));
+        }
+        let cpuCur = new Float32Array(init), cpuNext = new Float32Array(init.length);
+        const w = (v) => (v + N) % N;
+        for (let s = 0; s < STEPS; s++) {
+          for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+            const i = z * N2 + y * N + x, c = cpuCur[i];
+            const n = cpuCur[z*N2+y*N+w(x-1)] + cpuCur[z*N2+y*N+w(x+1)] + cpuCur[z*N2+w(y-1)*N+x] + cpuCur[z*N2+w(y+1)*N+x] + cpuCur[w(z-1)*N2+y*N+x] + cpuCur[w(z+1)*N2+y*N+x];
+            cpuNext[i] = Math.fround(c + Math.fround(ALPHA * Math.fround(n - 6.0 * c)));
+          }
+          [cpuCur, cpuNext] = [cpuNext, cpuCur];
+        }
+        await eng.writeFace('u', init);
+        await eng.step(STEPS);
+        const gpuField = await eng.readFace('u');
+        let maxAbsErr = 0;
+        for (let i = 0; i < init.length; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
+        log(`Golden 4 (Browser 3D sharded 2x2x2, 16^3, ghosts=1, 5 steps): maxAbsErr=${maxAbsErr.toExponential(3)} mode=${eng.buffer.storageMode} hasHostMirror=${eng.buffer.hasHostMirror}`);
+        eng.destroy();
+        if (maxAbsErr >= 1e-5 || eng.buffer.storageMode !== 'sharded' || eng.buffer.hasHostMirror) throw new Error('Browser 3D sharded failed');
+      }
+
+      statusEl.textContent = 'STATUS: PASS (Golden 1, 2, f16x2 & 3D sharded verified in browser WebGPU)';
       statusEl.className = 'pass';
     }
 
