@@ -1,219 +1,97 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Hypercube GPU Core: Technical Specification</title>
+  <title>Hypercube GPU Core v8.0 — Technical Specification</title>
   <style>
     :root {
       --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       --font-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
-      --background: #ffffff;
+      --bg: #ffffff;
       --border: #e1e4e8;
-      --text-primary: #24292e;
-      --text-secondary: #586069;
+      --text: #24292e;
+      --muted: #586069;
       --accent: #0366d6;
-      --accent-soft: #f1f8ff;
     }
-
-    body {
-      font-family: var(--font-sans);
-      background: var(--background);
-      color: var(--text-primary);
-      line-height: 1.5;
-      padding: 40px;
-    }
-
-    .container {
-      max-width: 900px;
-      width: 100%;
-      margin: 0 auto;
-      overflow-x: hidden;
-    }
-
-    header {
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 20px;
-      margin-bottom: 40px;
-    }
-
-    h1 { font-size: 24px; font-weight: 600; }
-    h2 { font-size: 20px; font-weight: 600; margin-top: 40px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
-    h3 { font-size: 16px; font-weight: 600; margin-top: 24px; color: var(--text-primary); }
-
-    p { margin-bottom: 16px; }
-
-    pre {
-      background: #f6f8fa;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 16px;
-      font-size: 13px;
-      font-family: var(--font-mono);
-      overflow-x: auto;
-      max-width: 100%;
-      margin-bottom: 24px;
-    }
-
-    code {
-      font-family: var(--font-mono);
-      font-size: 85%;
-      background: rgba(27,31,35,0.05);
-      padding: 0.2em 0.4em;
-      border-radius: 3px;
-      word-break: break-all;
-    }
-
-    .nav {
-      display: flex;
-      gap: 16px;
-      margin-bottom: 40px;
-    }
-
-    .nav a {
-      color: var(--accent);
-      text-decoration: none;
-      font-size: 14px;
-    }
-
-    .sec { margin-bottom: 60px; }
-
-    table { 
-      width: 100%; 
-      border-collapse: collapse; 
-      margin: 16px 0; 
-      table-layout: fixed; 
-      word-wrap: break-word; 
-    }
-    
+    body { font-family: var(--font-sans); background: var(--bg); color: var(--text); line-height: 1.55; padding: 36px; }
+    .container { max-width: 920px; margin: 0 auto; }
+    header { border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 32px; }
+    h1 { font-size: 24px; margin: 0 0 6px; }
+    h2 { font-size: 19px; margin-top: 36px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    nav { display: flex; gap: 18px; margin-bottom: 28px; }
+    nav a { color: var(--accent); text-decoration: none; font-size: 14px; }
+    pre { background: #f6f8fa; border: 1px solid var(--border); border-radius: 6px; padding: 14px; font-size: 13px; font-family: var(--font-mono); overflow-x: auto; }
+    code { font-family: var(--font-mono); font-size: 86%; background: rgba(27,31,35,0.05); padding: 0.15em 0.35em; border-radius: 3px; }
+    table { width: 100%; border-collapse: collapse; margin: 14px 0; }
     th { text-align: left; background: #f6f8fa; }
-    th, td { padding: 8px 12px; border: 1px solid var(--border); font-size: 14px; overflow: hidden; }
+    th, td { padding: 8px 10px; border: 1px solid var(--border); font-size: 14px; }
   </style>
 </head>
-
 <body>
   <div class="container">
     <header>
-      <h1>Hypercube GPU Core Specification</h1>
-      <p>Technical reference for v7.0.0-core framework and V7.2 abstraction.</p>
+      <h1>Hypercube GPU Core — v8.0 Specification</h1>
+      <p style="color: var(--muted); margin: 0;">Deterministic WebGPU compute framework for structured-grid simulations (browser &amp; native Node/Dawn).</p>
     </header>
 
-    <div class="nav">
-      <a href="#architecture">Architecture (4-Pipe / V7.2)</a>
-      <a href="#memory">Memory Management</a>
-      <a href="#macros">WGSL Bindings</a>
-    </div>
+    <nav>
+      <a href="#bindings">Group 0 Bindings</a>
+      <a href="#storage">Hybrid Storage</a>
+      <a href="#boundaries">Boundary Roles</a>
+      <a href="#api">Core API</a>
+    </nav>
 
-    <section id="architecture" class="sec">
-      <h2>Architecture: 4-Pipe & V7.2 Refactoring</h2>
-      <p>The system enforces a rigid 4-Pipe pipeline abstraction to eliminate race conditions and memory collisions in WebGPU compute passes:</p>
-      <ul>
-        <li><strong>main_pipe</strong>: Main state data array (bindings 0) - Stores physical variables (scalars, tensors).</li>
-        <li><strong>sync_pipe</strong>: Topology transfers & halo buffers (binding 2) - Manages ghost cells.</li>
-        <li><strong>topology_pipe</strong>: Grid indices (binding 1 uniforms) - Holds <code>nx</code>, <code>ny</code>, <code>nz</code> constraints.</li>
-        <li><strong>control_pipe</strong>: Atomic and globals (bindings 3 and 4) - Used for reductions and cross-pipeline signaling.</li>
-      </ul>
-      <h3>Towards V7.2 Abstraction</h3>
-      <p>The monolithic <code>MasterBuffer</code> is deprecated progressively in favor of a domain-driven decoupling:</p>
-      <ul>
-        <li><strong>GpuStorage</strong>: Pure VRAM lifecycle ownership. Handles WebGPU buffer creation and destruction.</li>
-        <li><strong>MemoryTransferEngine</strong>: Strict async I/O mapping for Host-to-Device and Device-to-Host transfers.</li>
-        <li><strong>LogicalPartitionMapper</strong>: Host-side mathematical indices resolution (TDD compatible without WebGPU context).</li>
-      </ul>
-    </section>
-
-    <section id="lifecycle" class="sec">
-      <h2>Framework Usage & Lifecycle</h2>
-      <p>The standard simulation lifecycle requires strict initialization and declarative manifests.</p>
-      <pre><code>import { GpuCoreFactory, HypercubeGPUContext } from 'hypercube-v7-core';
-
-// 1. Initialize Context
-const context = new HypercubeGPUContext();
-await context.initialize(); // Supports WebGPU or mock node adapter
-
-// 2. Define Architecture via Manifest
-const descriptor = {
-    name: "FluidDynamics",
-    faces: [
-        { name: "rho", type: "scalar", isPingPong: true, isSynchronized: true },
-        { name: "flux", type: "atomic_f32", numSlots: 1 }
-    ],
-    rules: [
-        { type: "Advect", faces: ["rho"], usesGlobals: false },
-        { type: "Resolve", faces: ["flux"], usesAtomics: true }
-    ],
-    requirements: { ghostCells: 1, is3D: true }
-};
-
-// 3. Build Engine
-const factory = new GpuCoreFactory();
-const engine = await factory.build(config, descriptor, context);
-
-// 4. Inject Shaders
-await engine.use({
-    "Advect": wgslSourceAdvect,
-    "Resolve": wgslSourceResolve
-});
-
-// 5. Execute Pipeline
-await engine.step(1);
-
-// 6. Extract Data
-const density = await engine.io.readFace("rho"); // Returns Float32Array
-</code></pre>
-    </section>
-
-    <section id="memory" class="sec">
-      <h2>Memory Alignment Constraints</h2>
-      <p>To adhere to WebGPU standards and architectural limits of multi-chunking:</p>
-      <ul>
-        <li><strong>Uniform Alignment</strong>: Hard-coded strict 256 bytes per chunk allocation for offset mapping limits (`minUniformBufferOffsetAlignment`).</li>
-        <li><strong>Row Strides</strong>: 16-float stride length minimum.</li>
-        <li><strong>3D Bounds</strong>: Grid dimensions <code>chunks</code> are strictly mandatory for initialization to prevent silent z-masking.</li>
-        <li><strong>Padding</strong>: VRAM is padded automatically by <code>MemoryLayout</code>. Host-extraction requires <code>LogicalPartitionMapper</code> filtering.</li>
-      </ul>
-    </section>
-
-    <section id="macros" class="sec">
-      <h2>WGSL Resource Bindings & Macros (V7.1 Standards)</h2>
-      <p>The WGSL header generator automatically maps memory according to the Engine Descriptor. Hand-written shaders must rely on auto-injected bindings:</p>
-      <pre><code>// --- INJECTED BY CORE ---
-@group(0) @binding(0) var&lt;storage, read_write&gt; main_pipe: array&lt;f32&gt;;
-@group(0) @binding(1) var&lt;uniform&gt; uniforms: Uniforms;
-@group(0) @binding(2) var&lt;storage, read&gt; _hypercube_reserved: array&lt;u32&gt;; // Halo Topology
-@group(0) @binding(3) var&lt;storage, read_write&gt; sync_pipe: array&lt;atomic&lt;i32&gt;&gt;;
-@group(0) @binding(4) var&lt;storage, read_write&gt; control_pipe: array&lt;f32&gt;;
-// ------------------------</code></pre>
-      
-      <h3>Available Accessor Macros</h3>
-      <table border="1">
-        <thead>
-          <tr><th>Macro</th><th>Description</th></tr>
-        </thead>
+    <section id="bindings">
+      <h2>1. Group 0 Bindings</h2>
+      <table>
+        <thead><tr><th>Binding</th><th>WGSL Name</th><th>Space &amp; Type</th><th>Role</th></tr></thead>
         <tbody>
-          <tr><td><code>read_X_Now(x,y,z)</code></td><td>Reads current buffer value of face X.</td></tr>
-          <tr><td><code>write_X_Next(x,y,z, val)</code></td><td>Writes to next buffer value of face X (ping-pong).</td></tr>
-          <tr><td><code>atomicAdd_X_Now(x,y,z, val)</code></td><td>Cross-OS Float32 CAS emulation for atomics.</td></tr>
-          <tr><td><code>getPhysicalNx()</code></td><td>Grid size including ghost cells.</td></tr>
-          <tr><td><code>getIndex3D(x,y,z)</code></td><td>Linear memory index resolution.</td></tr>
-          <tr><td><code>get_params().VAR</code></td><td>Read dynamic simulation parameters.</td></tr>
-          <tr><td><code>@workgroup_size(HYPERCUBE_WG_X, ...)</code></td><td>Mandatory dynamic workgroup dimensions.</td></tr>
+          <tr><td>0</td><td><code>main_pipe</code></td><td><code>storage, read_write</code> <code>array&lt;f32&gt;</code></td><td>Standard field storage (per-chunk slice).</td></tr>
+          <tr><td>1</td><td><code>sync_pipe</code> / <code>reduction_partials</code></td><td><code>storage, read_write</code></td><td>Atomic faces (Simulation) or workgroup partial sums (Reduction).</td></tr>
+          <tr><td>3</td><td><code>global_pipe</code></td><td><code>storage, read_write</code></td><td>Shared globals &amp; 2-pass GPU reduction target globals.</td></tr>
+          <tr><td>4</td><td><code>uniforms</code></td><td><code>uniform</code> <code>Uniforms</code></td><td>Hardware constant-cache <code>vec4</code>-packed metadata and parity pointers.</td></tr>
         </tbody>
       </table>
-      
-      <h3>Dynamic Workgroup Sizing</h3>
-      <p>Hypercube Kernels are generated as <strong>Workgroup Templates</strong>. To allow the framework to optimize grid occupancy and handle varying device limits, you must not use integer litterals for the workgroup size.</p>
-      <pre><code>// MANDATORY SYNTAX
-@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
-fn main(...) { ... }
-
-// SHARED MEMORY (SRAM) - Thread-group aware
-var&lt;workgroup&gt; cache: array&lt;f32, HYPERCUBE_WG_X * HYPERCUBE_WG_Y&gt;;</code></pre>
-    </section>
     </section>
 
+    <section id="storage">
+      <h2>2. VRAM-First Hybrid Storage &amp; Execution</h2>
+      <ul>
+        <li><strong><code>MasterBuffer</code></strong>: Supports <code>packed</code> (single buffer) and <code>sharded</code> (1 <code>GPUBuffer</code> per chunk, auto-selected when exceeding <code>maxBufferSize</code>). Zero full-grid CPU mirror on GPU steps or direct <code>writeFace</code>/<code>readFace</code>.</li>
+        <li><strong><code>UniformRing</code></strong>: Pre-populates <code>parityPeriod = lcm(numSlots)</code> uniform frames for single-slot, ping-pong (2), and triple-buffered (3) faces.</li>
+        <li><strong><code>ComputeGraph</code></strong>: Single compiled plan shared between batched multi-tick execution (1 <code>GPUCommandEncoder</code>) and per-tick execution.</li>
+        <li><strong><code>Reduction</code></strong>: 1D 256-thread coalesced Pass 1 (8 elements/thread) + 256-thread deterministic SRAM tree Pass 2 writing directly to <code>gpuGlobalBuffer</code>.</li>
+      </ul>
+    </section>
+
+    <section id="boundaries">
+      <h2>3. Single-Source Boundary Roles</h2>
+      <table>
+        <thead><tr><th>Role</th><th>Rule</th><th>Intended Use</th></tr></thead>
+        <tbody>
+          <tr><td><code>wall</code></td><td><code>ghost = -inner + 2*value</code> (<code>factor = -1</code>)</td><td>No-slip velocity reflection. Use <code>neumann 0</code> or <code>symmetry</code> for zero-flux scalars.</td></tr>
+          <tr><td><code>neumann</code></td><td><code>ghost = edge + dist*value</code></td><td>Zero-flux / constant normal gradient scalars (density, pressure).</td></tr>
+          <tr><td><code>symmetry</code></td><td><code>ghost = +inner</code> (<code>factor = +1</code>)</td><td>Symmetric reflection plane.</td></tr>
+          <tr><td><code>dirichlet</code> / <code>inflow</code> / <code>moving_wall</code></td><td><code>ghost = value</code></td><td>Fixed prescribed boundary values.</td></tr>
+          <tr><td><code>periodic</code></td><td>Toroidal wrap</td><td>Periodic domains (global or per-face).</td></tr>
+          <tr><td><code>outflow</code> / <code>clamped</code></td><td><code>ghost = edge</code></td><td>Zero-order extrapolation.</td></tr>
+          <tr><td><code>absorbing</code></td><td><code>ghost = factor*edge + value</code></td><td>Damped absorbing boundary.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="api">
+      <h2>4. Core TypeScript API</h2>
+      <pre>import { GpuCoreFactory } from 'hypercube-gpu-core';
+
+const engine = await GpuCoreFactory.build('Sim2D', wgslSource);
+await engine.writeFace('u', initialData);
+await engine.step(64);
+const out = await engine.readFace('u');
+const sum = await engine.sumField('u');
+engine.destroy();</pre>
+    </section>
   </div>
 </body>
-
 </html>

@@ -45,12 +45,9 @@ export class SessionManager {
 
         const count = Math.max(1, Math.floor(steps));
         if (params && Object.keys(params).length > 0) {
-            for (let i = 0; i < count; i++) {
-                await session.engine.step(params);
-            }
-        } else {
-            await session.engine.step(count);
+            Object.assign(session.engine.params, params);
         }
+        await session.engine.step(count);
     }
 
     private normalizeOverrides(overrides: any): any {

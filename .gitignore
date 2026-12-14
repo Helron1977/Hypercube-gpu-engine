@@ -2,8 +2,11 @@
 node_modules/
 dist/
 build/
+.vitest-attachments/
 /debug/
 *.log
+*.7z
+*.tgz
 perf_log.txt
 hypercube-v7-architecture.html
 walkthrough.md

@@ -1,48 +1,59 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "Hypercube Manifest (v7.5)",
-  "description": "Validation schema for Hypercube GPU Core configuration.",
+  "title": "Hypercube Manifest (v8.0-core)",
+  "description": "Validation schema for Hypercube GPU Core v8.0 configuration and engine descriptors.",
   "type": "object",
   "required": ["engine", "dimensions", "faces", "rules"],
   "properties": {
-    "engine": { 
-      "type": "string", 
-      "description": "Identifier name of the simulation engine." 
+    "engine": {
+      "type": "string",
+      "description": "Identifier name of the simulation engine."
+    },
+    "storageMode": {
+      "enum": ["auto", "packed", "sharded"],
+      "default": "auto",
+      "description": "VRAM storage strategy (auto selects sharded when exceeding single-buffer GPU limits)."
     },
     "dimensions": {
       "type": "object",
-      "required": ["nx", "ny", "nz"],
+      "required": ["nx", "ny"],
       "properties": {
         "nx": { "type": "integer", "minimum": 1 },
         "ny": { "type": "integer", "minimum": 1 },
-        "nz": { "type": "integer", "minimum": 1 }
+        "nz": { "type": "integer", "minimum": 1, "default": 1 }
       }
+    },
+    "chunks": {
+      "type": "object",
+      "properties": {
+        "x": { "type": "integer", "minimum": 1, "default": 1 },
+        "y": { "type": "integer", "minimum": 1, "default": 1 },
+        "z": { "type": "integer", "minimum": 1, "default": 1 }
+      }
+    },
+    "boundaries": {
+      "type": "object",
+      "description": "Global and per-face boundary roles (wall=-1 mirror, neumann=gradient, symmetry=+1 mirror, dirichlet, periodic, outflow, clamped, absorbing, inflow, moving_wall)."
     },
     "faces": {
       "type": "array",
-      "maxItems": 16,
-      "description": "Physical faces mapping (Hardware limit: 16).",
+      "description": "Logical simulation fields allocated in MasterBuffer.",
       "items": {
         "type": "object",
         "required": ["name", "type"],
         "properties": {
           "name": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$" },
-          "type": { "enum": ["scalar", "vector", "tensor", "tensor3D", "atomic", "atomic_f32"] },
-          "numSlots": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
-          "isPingPong": { "type": "boolean", "default": true }
-        }
-      }
-    },
-    "rules": {
-      "type": "array",
-      "description": "Calculation graph passes.",
-      "items": {
-        "type": "object",
-        "required": ["type", "faces"],
-        "properties": {
-          "type": { "type": "string" },
-          "faces": { "type": "array", "items": { "type": "string" } },
-          "params": { "type": "object" }
+          "type": {
+            "enum": [
+              "scalar", "f32", "f16", "f16x2", "f16x4", "u32", "i32",
+              "vec2", "vec3", "vec4", "vector", "tensor", "tensor3D",
+              "macro", "field", "mask", "atomic_i32", "atomic_u32", "atomic_f32"
+            ]
+          },
+          "isSynchronized": { "type": "boolean", "default": false },
+          "isPingPong": { "type": "boolean", "default": false },
+          "numSlots": { "type": "integer", "minimum": 1, "maximum": 4 },
+          "numComponents": { "type": "integer", "minimum": 1 }
         }
       }
     },
@@ -53,8 +64,41 @@
         "required": ["name", "type", "count"],
         "properties": {
           "name": { "type": "string" },
-          "type": { "enum": ["scalar", "vector"] },
+          "type": { "enum": ["f32", "i32", "atomic_i32", "atomic_f32"] },
           "count": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "description": "Compute kernel rules.",
+      "items": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "type": "string" },
+          "entryPoint": { "type": "string", "default": "main" },
+          "source": { "type": "string" },
+          "params": { "type": "object" }
+        }
+      }
+    },
+    "workflow": {
+      "type": "array",
+      "description": "Ordered compute/sync/reduce stages compiled by ComputeGraph.",
+      "items": {
+        "type": "object",
+        "required": ["type", "name"],
+        "properties": {
+          "type": { "enum": ["compute", "sync", "reduce"] },
+          "name": { "type": "string" },
+          "kernel": { "type": "string" },
+          "face": { "type": "string" },
+          "targetGlobal": { "type": "string" },
+          "dispatchMode": { "enum": ["grid", "flat1d"] },
+          "elementsPerThread": { "type": "integer", "minimum": 1 },
+          "frequency": { "type": "integer", "minimum": 1 },
+          "active": { "type": "boolean", "default": true }
         }
       }
     }

@@ -35,7 +35,12 @@ engine.destroy();
 ```
 
 ## Tooling
-- `npm run build`: Vite library bundle + TypeScript declarations (`tsc`).
-- `npm run test`: Headless Vitest unit test suite.
+- `npm run build`: Vite library bundle + TypeScript declarations (`tsconfig.build.json`).
+- `npm test`: Full headless Vitest suite (unit, directives, stress).
 - `npm run test:gpu`: Native Dawn WebGPU E2E certification suite (requires real GPU).
 - `npm run build:mcp`: esbuild production bundle for the MCP server (`dist/mcp_bundle.min.js`).
+
+## Documentation
+- [Architecture Specification](./docs/ARCHITECTURE.md)
+- [Kernel Implementation Guide](./docs/guides/kernel-implementation.md)
+- [HTML Technical Reference](./docs/index.html)

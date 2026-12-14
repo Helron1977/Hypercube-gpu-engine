@@ -22,19 +22,20 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Helron1977/Hypercube-gpu.git"
+    "url": "git+https://github.com/Helron1977/Hypercube-gpu-engine.git"
   },
   "scripts": {
     "dev": "vite",
-    "build": "vite build && tsc",
-    "test": "npm run test:unit",
+    "build": "vite build && tsc -p tsconfig.build.json",
+    "test": "vitest run",
     "test:unit": "vitest run tests/unit",
     "test:gpu": "node -e \"import('node:child_process').then(m => m.execFileSync('npx', ['vitest', 'run', 'tests/directives/EndToEndSimulation.test.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, HYPERCUBE_USE_NATIVE: 'true' } }))\"",
     "bench": "tsx scripts/benchmark.ts",
     "clean": "powershell ./scripts/clean_debug.ps1",
     "mcp": "tsx mcp/mcp_server.ts",
     "build:mcp": "esbuild mcp/mcp_server.ts --bundle --platform=node --format=esm --outfile=dist/mcp_bundle.min.js --external:@webgpu/types --external:webgpu --define:process.env.NODE_ENV=\\\"production\\\" --minify-whitespace --minify-syntax",
-    "start:mcp": "node dist/mcp_bundle.min.js"
+    "start:mcp": "node dist/mcp_bundle.min.js",
+    "prepublishOnly": "npm run build && npm run build:mcp && npm test"
   },
   "keywords": [
     "webgpu",

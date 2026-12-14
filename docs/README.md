@@ -1,18 +1,15 @@
-# Hypercube GPU Core: Technical Documentation Index
+# Hypercube GPU Core (v8.0) — Documentation Index
 
-## API Reference
-- [Interactive Technical Specification](./index.html)
+- **[Architecture Specification](./ARCHITECTURE.md)** — Group 0 bindings, `MasterBuffer` (`packed`/`sharded`), `UniformRing` multi-parity ABI, `ComputeGraph` execution plans, axial `X -> Y -> Z` halo exchange, and 2-pass 256-thread GPU reduction.
+- **[Kernel Implementation Guide](./guides/kernel-implementation.md)** — WGSL directives (`@grid`, `@chunks`, `@ghosts`, `@face`, `@param`, `@boundary`, `@tile`, `@rule`), generated accessors (`read_*`, `write_*`, `read_bc_*`, `get_params()`), and TypeScript host orchestration (`GpuCoreFactory.build`, `step`, `readFace`, `sumField`).
+- **[HTML Technical Reference](./index.html)** — Standalone single-page reference of v8.0 APIs, bindings, and boundary rules.
 
-## Development Guides
-- [Kernel Implementation Guide](./guides/kernel-implementation.md)
-
-## Core Components
-- **GpuEngine**: Execution orchestration and rule dispatch.
-- **GpuIoSubsystem**: Unified asynchronous I/O and field statistics.
-- **GpuStorage**: VRAM lifecycle and Hardware/Mock abstraction.
-- **LogicalPartitionMapper**: Deterministic spatial layout resolution.
-
-## Constraints
-- **Uniform Alignment**: Strict 256-byte boundaries.
-- **Stride Length**: Minimum 16-float parity for atomic segments.
-- **Thread Topology**: Workgroup size must follow `HYPERCUBE_WG_*` dynamic templates.
+## Core Modules (`src/`)
+- **`core/`**: `GpuCoreFactory`, `GpuEngine`, `ComputeGraph`, `GpuDispatcher`, `GpuIoSubsystem`, `GpuRenderer`, `GpuSeeder`.
+- **`memory/`**: `MasterBuffer`, `MemoryLayout` (`LogicalPartitionMapper`), `Float16Codec`.
+- **`binding/`**: `UniformLayout`, `UniformRing`.
+- **`compiler/`**: `DirectiveScanner`, `KernelCompiler`, `PipelineCache`.
+- **`topology/`**: `VirtualGrid` (`resolveBoundarySide`, `resolveBoundaryRule`), `GpuBoundarySynchronizer`.
+- **`mechanics/`**: `Reduction`.
+- **`infrastructure/`**: `DataContract`, `ParityManager`, `types`, `wgsl/WgslBlocks`.
+- **`gpu/`**: `HypercubeGPUContext`.

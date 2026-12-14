@@ -1,5 +1,18 @@
 # Changelog
 
+## [8.0.0-core] - 2026-12-14
+### Architecture & Performance
+- **VRAM-First Hybrid Storage (`MasterBuffer` / `MemoryLayout`)**: Lazy `HostMemory` mirror, auto-selected `packed` / `sharded` (1 `GPUBuffer` per chunk) storage, direct chunk-streamed `writeFace` / `readFace` (1-chunk staging buffer, `try/finally`-protected staging lock).
+- **Hardware Constant-Cache `UniformRing`**: `var<uniform>` `vec4`-packed ABI with multi-parity ring (`lcm(numSlots)` supporting single-slot, ping-pong, and triple-buffered faces).
+- **Unified `ComputeGraph`**: Single compiled `CompiledPass[][]` execution path shared between multi-tick batching (1 `GPUCommandEncoder`) and per-tick execution (`syncTickFrame`), with constructor-time `DataContract.validateWorkflow()` guards rejecting invalid `frequency` on ping-pong `compute` and `sync` stages.
+- **Typed Faces**: Native `f16x2` / `f16x4` (`pack2x16float`), `u32`, `i32`, `vec2`/`vec3`/`vec4`, and `atomic_f32` CAS support + IEEE-754 `Float16Codec`.
+- **Single-Source Boundary Rules**: `resolveBoundarySide` / `resolveBoundaryRule` shared between axial `X -> Y -> Z` GPU halo exchange (`ghosts > 0`, per-face `periodic` + mixed corners, zero data-race disjoint stages) and zero-ghost inline `read_bc_*` (`ghosts === 0`).
+- **Deterministic 2-Pass GPU Reduction**: 1D `@workgroup_size(256, 1, 1)` coalesced Pass 1 (8 elements/thread, typed `ReductionDispatchOptions`) + `@workgroup_size(256)` deterministic SRAM binary tree Pass 2 writing directly into `gpuGlobalBuffer` in-batch, plus bit-exact f64 CPU finalization for `sumField()`.
+- **Workgroup & Compiler Polish**: Default 2D workgroups capped at `16x16` (256 threads) matching raw WGSL bandwidth; exact WGSL line/column remapping; `engine.use()` hot-reload invalidation; complete removal of legacy v7 aliases.
+
+### Verification
+- 33 headless unit/directive/stress suites (161 tests) + 17 native Dawn WebGPU E2E tests (including 2D 5-point heat equation golden tests vs CPU reference for both `ghosts=1 sharded 2x2` and `ghosts=0 inline`).
+
 ## [7.0.0-core] - 2026-04-03
 ### Architectural Refactor
 Physics-agnostic GPU compute core. Pruned legacy physics implementations and audit suites.

@@ -2,10 +2,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { SessionManager } from "./SessionManager.js";
-import { ChunkId } from "../src/topology/VirtualGrid.js";
 
 /**
- * MCP SERVER [V2.1 - SOVEREIGN]
+ * MCP SERVER [v8.0-core]
  * Hypercube AI Interface. Purely WGSL-driven.
  */
 
@@ -26,7 +25,7 @@ const originalStdoutWrite = process.stdout.write;
 };
 
 const server = new Server(
-    { name: "hypercube-sovereign", version: "2.1.0" },
+    { name: "hypercube-gpu-core", version: "8.0.0" },
     { capabilities: { tools: {} } }
 );
 
@@ -126,10 +125,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
 
         if (name === "hypercube_read_face") {
-            await session.engine.io.syncToHost();
-            const raw = session.engine.io.readInnerFace(ChunkId.FIRST, faceName);
-            const stats = await session.engine.io.getFieldStats(faceName);
-            const base64 = Buffer.from(raw.buffer).toString('base64');
+            const raw = await session.engine.readFace(faceName);
+            let min = Infinity, max = -Infinity, sum = 0, hasNaN = false;
+            for (let i = 0; i < raw.length; i++) {
+                const v = raw[i];
+                if (Number.isNaN(v)) { hasNaN = true; continue; }
+                if (v < min) min = v;
+                if (v > max) max = v;
+                sum += v;
+            }
+            const stats = { min: min === Infinity ? 0 : min, max: max === -Infinity ? 0 : max, avg: raw.length > 0 ? sum / raw.length : 0, hasNaN };
+            const base64 = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('base64');
             return {
                 content: [{ 
                     type: "text", 

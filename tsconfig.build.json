@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "dist",
+    "rootDir": "."
+  },
+  "include": ["src/**/*", "env.d.ts"],
+  "exclude": ["tests/**/*", "scripts/**/*", "mcp/**/*", "dist/**/*"]
+}
