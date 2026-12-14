@@ -44,12 +44,27 @@ export class PipelineCache {
         if (fast) return fast;
 
         const res = this.compiler.compile(ruleName, source, faces, layout, globals, paramNames, wg, is3D, false, mode, entryPoint, geometry);
+        const resolvedWg: WorkgroupSize = res.metadata.workgroupSize || wg;
+        if (device?.limits) {
+            const L = device.limits;
+            const maxX = L.maxComputeWorkgroupSizeX || 256;
+            const maxY = L.maxComputeWorkgroupSizeY || 256;
+            const maxZ = L.maxComputeWorkgroupSizeZ || 64;
+            const maxInv = L.maxComputeInvocationsPerWorkgroup || 256;
+            const inv = resolvedWg.x * resolvedWg.y * resolvedWg.z;
+            if (resolvedWg.x > maxX || resolvedWg.y > maxY || resolvedWg.z > maxZ || inv > maxInv) {
+                throw new Error(
+                    `[Hypercube WGSL Error] rule '${ruleName}': @workgroup_size(${resolvedWg.x}, ${resolvedWg.y}, ${resolvedWg.z}) (${inv} invocations) exceeds device limits (max ${maxX}x${maxY}x${maxZ}, ${maxInv} invocations).`
+                );
+            }
+        }
         const cacheKey = `${ruleName}_${structuralHash(res.code)}_${wgKey}_${is3D ? '3d' : '2d'}_${mode}_${entryPoint}`;
         const cached = this.pipelines.get(cacheKey);
         if (cached) { this.pipelines.set(inputKey, cached); return cached; }
         const inflight = this.pending.get(cacheKey);
         if (inflight) return inflight;
 
+        const userLines = source.split('\n');
         const promise = (async () => {
             const mod = device.createShaderModule({ code: res.code, label: `shader_${ruleName}` });
             if (typeof (mod as any).getCompilationInfo === 'function') {
@@ -57,7 +72,15 @@ export class PipelineCache {
                 const errs = (info?.messages || []).filter((m: any) => m.type === 'error');
                 if (errs.length > 0) {
                     const off = res.headerLineCount || 0;
-                    throw new Error(errs.map((m: any) => `[Hypercube WGSL Error] rule '${ruleName}' line ${Math.max(1, (m.lineNum || 1) - off)}:${m.linePos || 1} — ${m.message}`).join('\n'));
+                    const diagnostics = errs.map((m: any) => {
+                        const line = Math.max(1, (m.lineNum || 1) - off);
+                        const column = m.linePos || 1;
+                        const sourceLine = userLines[line - 1];
+                        return { rule: ruleName, line, column, message: m.message, sourceLine };
+                    });
+                    const err: any = new Error(diagnostics.map((d: any) => `[Hypercube WGSL Error] rule '${d.rule}' line ${d.line}:${d.column} — ${d.message}${d.sourceLine !== undefined ? `\n  > ${d.sourceLine}` : ''}`).join('\n'));
+                    err.wgslDiagnostics = diagnostics;
+                    throw err;
                 }
             }
 
@@ -66,11 +89,19 @@ export class PipelineCache {
                 layout: 'auto',
                 label: `pipeline_${ruleName}_${res.compute.entryPoint}`
             };
-            const p = typeof device.createComputePipeline === 'function'
-                ? device.createComputePipeline(desc)
-                : await device.createComputePipelineAsync(desc);
+            let p: GPUComputePipeline;
+            try {
+                p = typeof device.createComputePipeline === 'function'
+                    ? device.createComputePipeline(desc)
+                    : await device.createComputePipelineAsync(desc);
+            } catch (e: any) {
+                const off = res.headerLineCount || 0;
+                const rawMsg = e?.message || String(e);
+                const remapped = rawMsg.replace(/:(\d+):(\d+)/g, (_full: string, ln: string, col: string) => `:${Math.max(1, parseInt(ln, 10) - off)}:${col}`);
+                throw new Error(`[Hypercube WGSL Error] rule '${ruleName}' — ${remapped}`);
+            }
 
-            const meta: PipelineMetadata = { pipeline: p, type: ruleName, usesAtomics: res.metadata.usesAtomics, usesGlobals: res.metadata.usesGlobals, entryPoint };
+            const meta: PipelineMetadata = { pipeline: p, type: ruleName, usesAtomics: res.metadata.usesAtomics, usesGlobals: res.metadata.usesGlobals, entryPoint, workgroupSize: resolvedWg };
             this.pipelines.set(cacheKey, meta);
             this.pipelines.set(inputKey, meta);
             return meta;

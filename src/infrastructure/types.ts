@@ -191,6 +191,7 @@ export interface PipelineMetadata {
     usesAtomics: boolean;
     usesGlobals: boolean;
     entryPoint: string;
+    workgroupSize?: WorkgroupSize;
 }
 
 export interface WgslHeaderResult {

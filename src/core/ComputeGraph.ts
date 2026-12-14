@@ -145,11 +145,12 @@ export class ComputeGraph {
                 else if (node.type === 'compute') {
                     const meta: PipelineMetadata | null = activeRules[node.ruleIndex] || null;
                     if (!meta) continue;
+                    const passWg = meta.workgroupSize || wg;
                     const dispatches = this.vGrid.chunks.map(vChunk => ({
                         bindGroup: this.dispatcher.uniforms.resolve(vChunk, node.ruleIndex, p),
-                        wgX: Math.ceil(vChunk.localDimensions.nx / wg.x),
-                        wgY: Math.ceil(vChunk.localDimensions.ny / wg.y),
-                        wgZ: Math.ceil((vChunk.localDimensions.nz || 1) / wg.z)
+                        wgX: Math.ceil(vChunk.localDimensions.nx / passWg.x),
+                        wgY: Math.ceil(vChunk.localDimensions.ny / passWg.y),
+                        wgZ: Math.ceil((vChunk.localDimensions.nz || 1) / passWg.z)
                     }));
                     passes.push({ kind: 'compute', pipeline: meta.pipeline, label: `pass_${meta.pipeline.label || node.kernelName}`, dispatches, frequency: node.frequency });
                 } else if (node.type === 'reduce') {

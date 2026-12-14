@@ -130,7 +130,8 @@ export class GpuDispatcher {
             }
             pass.setBindGroup(0, this.device.createBindGroup({ layout, entries }));
             const d = vChunk.localDimensions;
-            pass.dispatchWorkgroups(Math.ceil(d.nx / this.workgroupSize.x), Math.ceil(d.ny / this.workgroupSize.y), Math.ceil((d.nz || 1) / this.workgroupSize.z));
+            const wg = pipeline.workgroupSize || this.workgroupSize;
+            pass.dispatchWorkgroups(Math.ceil(d.nx / wg.x), Math.ceil(d.ny / wg.y), Math.ceil((d.nz || 1) / wg.z));
         }
         pass.end();
         this.device.queue.submit([enc.finish()]);
@@ -198,10 +199,11 @@ export class GpuDispatcher {
     private recordPassExecution(encoder: GPUCommandEncoder, pipeline: PipelineMetadata, ruleIndex: number, paritySlot: number = 0): void {
         const pass = encoder.beginComputePass({ label: `pass_${pipeline.pipeline.label || 'unnamed'}` });
         pass.setPipeline(pipeline.pipeline);
+        const wg = pipeline.workgroupSize || this.workgroupSize;
         for (const vChunk of this.vGrid.chunks) {
             pass.setBindGroup(0, this.uniforms.resolve(vChunk, ruleIndex, paritySlot));
             const d = vChunk.localDimensions;
-            pass.dispatchWorkgroups(Math.ceil(d.nx / this.workgroupSize.x), Math.ceil(d.ny / this.workgroupSize.y), Math.ceil((d.nz || 1) / this.workgroupSize.z));
+            pass.dispatchWorkgroups(Math.ceil(d.nx / wg.x), Math.ceil(d.ny / wg.y), Math.ceil((d.nz || 1) / wg.z));
         }
         pass.end();
     }

@@ -37,6 +37,17 @@ export class GpuIoSubsystem {
         return this.buffer.readFaceDirect(faceName, slot, component);
     }
 
+    public async samplePoints(
+        faceName: string,
+        points: Array<{ x: number; y: number; z?: number }>,
+        parity?: number,
+        component: number = 0
+    ): Promise<Float32Array> {
+        this.validateFace(faceName);
+        const slot = parity !== undefined ? parity : this.parityManager.getFaceIndices(faceName).slotRead;
+        return this.buffer.sampleFacePoints(faceName, slot, points, component);
+    }
+
     public readInnerFace(chunkId: string, faceName: string, parity?: number, component: number = 0): Float32Array {
         this.validateFace(faceName);
         const vChunk = this.validateChunk(chunkId);

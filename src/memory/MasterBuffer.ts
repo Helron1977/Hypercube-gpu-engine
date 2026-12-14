@@ -388,7 +388,87 @@ export class MasterBuffer implements IMasterBuffer {
         }
     }
 
-    public async readGlobalData(name: string): Promise<Float32Array> {
+    /**
+     * Samples individual (x, y, z) cells directly from GPU VRAM via 4-byte-per-point copies
+     * in a single CommandEncoder (zero host mirror, zero full-face transfer, packed & sharded).
+     */
+    public async sampleFacePoints(
+        faceName: string,
+        slot: number,
+        points: Array<{ x: number; y: number; z?: number }>,
+        component: number = 0
+    ): Promise<Float32Array> {
+        const entry = this.faceMappingCache.get(faceName);
+        if (!entry) throw new Error(`Face '${faceName}' not found in contract.`);
+        const { mapping, faceIdx } = entry;
+        if (component < 0 || component >= mapping.numComponents) {
+            throw new Error(`Component index ${component} out of bounds for face '${faceName}' (numComponents=${mapping.numComponents}).`);
+        }
+        if (points.length === 0) return new Float32Array(0);
+
+        const { nx: gNx, ny: gNy, nz: gNz } = this.vGrid.dimensions;
+        const realGNz = gNz || 1;
+        const ghosts = this.vGrid.dataContract.ghostCells || 0;
+        const is3D = this.layout.pNz > 1;
+        const chunks = this.vGrid.chunks;
+
+        const copyOps: Array<{ buffer: GPUBuffer; byteOffset: number }> = [];
+        for (let i = 0; i < points.length; i++) {
+            const p = points[i];
+            const px = Math.trunc(p.x), py = Math.trunc(p.y), pz = Math.trunc(p.z ?? 0);
+            if (!Number.isInteger(p.x) || !Number.isInteger(p.y) || (p.z !== undefined && !Number.isInteger(p.z)) ||
+                px < 0 || px >= gNx || py < 0 || py >= gNy || pz < 0 || pz >= realGNz) {
+                throw new Error(`[MasterBuffer] sampleFacePoints: Point #${i} (${p.x}, ${p.y}, ${p.z ?? 0}) out of bounds for grid ${gNx}x${gNy}x${realGNz}.`);
+            }
+            let found = false;
+            for (let c = 0; c < chunks.length; c++) {
+                const chunk = chunks[c];
+                const { x: x0, y: y0, z: z0 } = this.vGrid.getChunkOrigin(chunk);
+                const { nx: lNx, ny: lNy, nz: lNz } = chunk.localDimensions;
+                const realLNz = lNz || 1;
+                if (px >= x0 && px < x0 + lNx && py >= y0 && py < y0 + lNy && pz >= z0 && pz < z0 + realLNz) {
+                    const slice = this.resolveFaceGpuSlice(c, faceIdx, slot, component);
+                    if (!slice) throw new Error(`[MasterBuffer] GPU buffer unavailable for face '${faceName}'.`);
+                    const lx = px - x0, ly = py - y0, lz = pz - z0;
+                    const zOff = is3D ? (lz + ghosts) * this.layout.sliceSize : 0;
+                    const elemOff = zOff + (ly + ghosts) * this.layout.strideRow + (lx + ghosts);
+                    copyOps.push({ buffer: slice.buffer, byteOffset: slice.byteOffset + elemOff * 4 });
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) throw new Error(`[MasterBuffer] sampleFacePoints: No chunk covers point (${px}, ${py}, ${pz}).`);
+        }
+
+        while (this.stagingLock) await this.stagingLock;
+        let release!: () => void;
+        this.stagingLock = new Promise(r => { release = r; });
+
+        try {
+            const device = this.context.device;
+            const bytes = points.length * 4;
+            const staging = this.ensureStagingBuffer(bytes);
+            const enc = device.createCommandEncoder({ label: 'hypercube_sample_points' });
+            for (let i = 0; i < copyOps.length; i++) {
+                enc.copyBufferToBuffer(copyOps[i].buffer, copyOps[i].byteOffset, staging, i * 4, 4);
+            }
+            device.queue.submit([enc.finish()]);
+            await device.queue.onSubmittedWorkDone();
+
+            await staging.mapAsync(GPUMapMode.READ);
+            try {
+                const mapped = new Float32Array(staging.getMappedRange(), 0, points.length);
+                return new Float32Array(mapped);
+            } finally {
+                staging.unmap();
+            }
+        } finally {
+            this.stagingLock = null;
+            release();
+        }
+    }
+
+    public async readGlobalData(name: string): Promise<Float32Array | Int32Array> {
         while (this.globalLock) await this.globalLock;
         if (!this._gpuGlobalBuffer || !this._gpuGlobalStagingBuffer) throw new Error('Global storage not initialized.');
         const mapping = this.vGrid.dataContract.getGlobal(name);
@@ -402,11 +482,15 @@ export class MasterBuffer implements IMasterBuffer {
             enc.copyBufferToBuffer(this._gpuGlobalBuffer, 0, this._gpuGlobalStagingBuffer, 0, this.layout.globalByteLength);
             device.queue.submit([enc.finish()]);
             await this._gpuGlobalStagingBuffer.mapAsync(GPUMapMode.READ);
-            const full = this._gpuGlobalStagingBuffer.getMappedRange();
-            const off = mapping.byteOffset / 4;
-            const slice = new Float32Array(full.slice(off * 4, (off + mapping.count) * 4));
-            this._gpuGlobalStagingBuffer.unmap();
-            return slice;
+            try {
+                const full = this._gpuGlobalStagingBuffer.getMappedRange();
+                const rawCopy = full.slice(mapping.byteOffset, mapping.byteOffset + mapping.count * 4);
+                return (mapping.type === 'i32' || mapping.type === 'atomic_i32')
+                    ? new Int32Array(rawCopy)
+                    : new Float32Array(rawCopy);
+            } finally {
+                this._gpuGlobalStagingBuffer.unmap();
+            }
         } finally {
             this.globalLock = null;
             release();

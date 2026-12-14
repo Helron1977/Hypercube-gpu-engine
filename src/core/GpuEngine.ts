@@ -67,6 +67,8 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
     }
 
     public get isMock(): boolean { return this.context.isMock; }
+    public get canBatch(): boolean { return this.graph.canBatch(this.registeredKernels); }
+    public getRegisteredRuleNames(): string[] { return Object.keys(this.registeredKernels); }
 
     public async use(kernels: Record<string, string>): Promise<void> {
         this.registeredKernels = { ...this.registeredKernels, ...kernels };
@@ -95,13 +97,21 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         });
     }
 
-    public async initialize(ruleName: string = 'init'): Promise<void> {
+    public async initialize(ruleName: string = 'init', overrides?: HypercubeParams, strict: boolean = false): Promise<void> {
         if (this.compilationPending) await this.compilationPending;
         const src = this.registeredKernels[ruleName];
-        if (!src) { console.warn(`[GpuEngine] No initialization rule found for name: ${ruleName}`); return; }
+        if (!src) {
+            if (strict) {
+                const avail = Object.keys(this.registeredKernels).join(', ') || 'none';
+                throw new Error(`[GpuEngine] Initialization rule '${ruleName}' not found. Available rules: ${avail}.`);
+            }
+            console.warn(`[GpuEngine] No initialization rule found for name: ${ruleName}`);
+            return;
+        }
         await this.executeWithAudit(async () => {
             const ruleIndex = this.vGrid.dataContract.rules.findIndex(r => r.type === ruleName);
-            await this.dispatcher.dispatch(this.parityManager.currentTick, { [ruleName]: src }, this.paramStore as TParams, undefined, ruleIndex);
+            const params = overrides ? { ...this.paramStore, ...overrides } as TParams : this.paramStore as TParams;
+            await this.dispatcher.dispatch(this.parityManager.currentTick, { [ruleName]: src }, params, undefined, ruleIndex);
             this.parityManager.increment();
         });
     }
@@ -134,6 +144,14 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
 
     public async readFace(faceName: string, parity?: number, component: number = 0): Promise<Float32Array> {
         return this.io.readFace(faceName, parity, component);
+    }
+
+    public async readGlobal(name: string): Promise<Float32Array | Int32Array> {
+        return this.io.readGlobal(name);
+    }
+
+    public async samplePoints(faceName: string, points: Array<{ x: number; y: number; z?: number }>, component: number = 0): Promise<Float32Array> {
+        return this.io.samplePoints(faceName, points, undefined, component);
     }
 
     public async sumField(faceName: string): Promise<number> { return this.io.sumField(faceName); }

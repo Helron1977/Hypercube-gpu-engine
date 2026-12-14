@@ -216,9 +216,9 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
 
         const dispatchMeta = uniforms.getMetadata();
         const align = device.limits?.minStorageBufferOffsetAlignment || 256;
-        const { effectiveWg, slices, totalPartialBytes } = this.resolveDispatch(dispatch, workgroupSize, dispatchMeta, align);
-
-        const meta = await pipelineCache.getPipeline(device, `Reduce_${targetGlobalName}`, source, faces, layout, globals, [], effectiveWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
+        const requestedWg = dispatch?.mode === 'flat1d' ? { x: 256, y: 1, z: 1 } : (workgroupSize || { x: 16, y: 16, z: 1 });
+        const meta = await pipelineCache.getPipeline(device, `Reduce_${targetGlobalName}`, source, faces, layout, globals, [], requestedWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
+        const { slices, totalPartialBytes } = this.resolveDispatch(dispatch, meta.workgroupSize || requestedWg, dispatchMeta, align);
 
         if (!this.finalizePipeline || this.finalizeDevice !== device) {
             const mod = device.createShaderModule({ label: 'reduction_finalize_wgsl', code: FINALIZE_REDUCE_WGSL });
@@ -357,8 +357,9 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
 
         const dispatchMeta = uniforms.getMetadata();
         const align = device.limits?.minStorageBufferOffsetAlignment || 256;
-        const { effectiveWg, slices, totalPartialBytes } = this.resolveDispatch(dispatch, workgroupSize, dispatchMeta, align);
-        const meta = await pipelineCache.getPipeline(device, 'Reduction', source, faces, layout, globals, [], effectiveWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
+        const requestedWg = dispatch?.mode === 'flat1d' ? { x: 256, y: 1, z: 1 } : (workgroupSize || { x: 16, y: 16, z: 1 });
+        const meta = await pipelineCache.getPipeline(device, 'Reduction', source, faces, layout, globals, [], requestedWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
+        const { slices, totalPartialBytes } = this.resolveDispatch(dispatch, meta.workgroupSize || requestedWg, dispatchMeta, align);
 
         // Isolated per-chunk uniform buffer so UniformRing is NEVER mutated
         const stride = uniforms.getBytesPerChunkAligned();

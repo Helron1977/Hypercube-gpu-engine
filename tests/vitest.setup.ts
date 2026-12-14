@@ -81,9 +81,9 @@ const mockDevice = {
         maxStorageBufferBindingSize: 1073741824,
         maxBufferSize: 1073741824,
         maxComputeInvocationsPerWorkgroup: 256,
-        maxComputeWorkgroupSizeX: 16,
-        maxComputeWorkgroupSizeY: 16,
-        maxComputeWorkgroupSizeZ: 1
+        maxComputeWorkgroupSizeX: 256,
+        maxComputeWorkgroupSizeY: 256,
+        maxComputeWorkgroupSizeZ: 64
     },
     createCommandEncoder: () => ({
         beginComputePass: () => ({ 

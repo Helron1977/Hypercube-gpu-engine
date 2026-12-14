@@ -1063,4 +1063,64 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         eng.destroy();
     });
+
+    it('Golden 12: 3D kernel with @workgroup_size(8, 8, 1) + @rule init + samplePoints + readGlobal on real GPU', async () => {
+        const N = 16;
+        const shader = `
+            // @grid 16x16x16
+            // @face u scalar pingpong sync
+            // @global probe f32 2
+            // @rule init fn init_3d
+            // @rule step fn step_3d
+            @compute @workgroup_size(8, 8, 1)
+            fn init_3d(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+                write_u(id.x, id.y, id.z, f32(id.z * 256u + id.y * 16u + id.x + 1u));
+            }
+            @compute @workgroup_size(4, 4, 1)
+            fn step_3d(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+                let v = read_u(id.x, id.y, id.z) + 1000.0;
+                write_u(id.x, id.y, id.z, v);
+                if (id.x == 15u && id.y == 15u && id.z == 15u) {
+                    write_global_probe(0u, v);
+                    write_global_probe(1u, f32(id.z));
+                }
+            }
+        `;
+        const eng = await GpuCoreFactory.build('Golden12_3D_WGZ1', shader, {}, false, context);
+        // Hardware default for 3D on RTX 2080 is 8x8x4; per-pipeline dispatch must honor z=1
+        expect(eng.dispatcher.workgroupSize.z).toBeGreaterThan(1);
+        expect(eng.canBatch).toBe(true);
+
+        await eng.initialize('init');
+        await eng.step(3); // 3 batched steps
+
+        const full = await eng.readFace('u');
+        let maxAbsErr = 0;
+        for (let z = 0; z < N; z++) {
+            for (let y = 0; y < N; y++) {
+                for (let x = 0; x < N; x++) {
+                    const idx = z * N * N + y * N + x;
+                    const expected = idx + 1 + 3000;
+                    maxAbsErr = Math.max(maxAbsErr, Math.abs(full[idx] - expected));
+                }
+            }
+        }
+        // Every single slice z=0..15 must be computed (previously z=4..15 stayed 0)
+        expect(maxAbsErr).toBe(0);
+
+        const sampled = await eng.samplePoints('u', [
+            { x: 0, y: 0, z: 0 },
+            { x: 7, y: 3, z: 11 },
+            { x: 15, y: 15, z: 15 }
+        ]);
+        expect(Array.from(sampled)).toEqual([3001, 11 * 256 + 3 * 16 + 7 + 3001, 4096 + 3000]);
+        expect(eng.buffer.hasHostMirror).toBe(false);
+
+        const probe = await eng.readGlobal('probe');
+        expect(Array.from(probe)).toEqual([4096 + 3000, 15]);
+
+        eng.destroy();
+    });
 });
