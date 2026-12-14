@@ -68,7 +68,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
     private cachedTopologyKey: string = '';
     private cachedDataBuffer?: GPUBuffer;
 
-    constructor(private context: IGpuContext) {
+    constructor(private context: IGpuContext, private readonly maxDispatchZ: number = MAX_DISPATCH_X) {
         if (!context || !context.isInitialized) throw new Error('GpuBoundarySynchronizer: Valid IGpuContext must be provided.');
         this.device = context.device;
     }
@@ -160,7 +160,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                             : this.device.createBindGroup({ layout: this.shardedPipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: buffer.getChunkBuffer(tasks[0].srcChunk).buffer } }, { binding: 1, resource: { buffer: dstBuf } }, { binding: 2, resource: { buffer: batchBuf } }] });
                         let maxTotal = 0;
                         for (const t of tasks) { const tot = t.countInner * t.countOuter; if (tot > maxTotal) maxTotal = tot; }
-                        const wgZ = Math.min(MAX_DISPATCH_X, Math.max(1, Math.ceil(maxTotal / 256)));
+                        const wgZ = Math.min(this.maxDispatchZ, Math.max(1, Math.ceil(maxTotal / 256)));
                         dispatches.push({ sameBuffer: same, bindGroup, batchBuf, taskCount: tasks.length, wgZ });
                     }
                     // Group by pipeline type to minimize setPipeline switches within the pass
@@ -174,7 +174,7 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
                     });
                     let maxTotal = 0;
                     for (const t of stTasks) { const tot = t.countInner * t.countOuter; if (tot > maxTotal) maxTotal = tot; }
-                    const wgZ = Math.min(MAX_DISPATCH_X, Math.max(1, Math.ceil(maxTotal / 256)));
+                    const wgZ = Math.min(this.maxDispatchZ, Math.max(1, Math.ceil(maxTotal / 256)));
                     stages[stageIdx].push({ sameBuffer: true, bindGroup, batchBuf, taskCount: stTasks.length, wgZ });
                 }
             }

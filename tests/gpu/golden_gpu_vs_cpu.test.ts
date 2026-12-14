@@ -689,6 +689,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         for (let i = 0; i < NX * NY; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
         expect(maxAbsErr).toBeLessThan(1e-5);
 
+        // Also exercise the halo grid-stride loop (maxDispatchZ = 1 forcing multiple 256-thread iterations per plane)
+        const stridedSync = new (await import('../../src/index')).GpuBoundarySynchronizer(context, 1);
+        const enc = context.device.createCommandEncoder();
+        stridedSync.syncAll(eng.vGrid, eng.buffer, eng.parityManager, 'read', enc);
+        context.device.queue.submit([enc.finish()]);
+        await context.device.queue.onSubmittedWorkDone();
+        stridedSync.destroy();
+
         eng.destroy();
     });
 
@@ -750,6 +758,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let maxAbsErr = 0;
         for (let i = 0; i < NX * NY; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
         expect(maxAbsErr).toBeLessThan(1e-5);
+
+        // Also exercise the halo grid-stride loop (maxDispatchZ = 1 forcing multiple 256-thread iterations per plane)
+        const stridedSync = new (await import('../../src/index')).GpuBoundarySynchronizer(context, 1);
+        const enc = context.device.createCommandEncoder();
+        stridedSync.syncAll(eng.vGrid, eng.buffer, eng.parityManager, 'read', enc);
+        context.device.queue.submit([enc.finish()]);
+        await context.device.queue.onSubmittedWorkDone();
+        stridedSync.destroy();
 
         eng.destroy();
     });
