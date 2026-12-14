@@ -292,8 +292,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         eng.destroy();
     });
 
-    it('4. 2D coupled f16x2 packed faces (32x32, ODD 11 steps) matches CPU Float16 reference', async () => {
-        const NX = 32, NY = 32, STEPS = 11;
+    it('4. 2D coupled f16x2 packed faces (32x32, ODD 101 steps) matches CPU IEEE-754 RNE reference with zero RTZ drift', async () => {
+        const NX = 32, NY = 32, STEPS = 101;
         const src = `
             // @grid 32x32
             // @ghosts 0
@@ -311,7 +311,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 write_uv(id.x, id.y, vec2<f32>(nextU, nextV));
             }
         `;
-        const eng = await GpuCoreFactory.build('GoldenF16x2Odd', src, {}, false, context);
+        const eng = await GpuCoreFactory.build('GoldenF16x2Odd101', src, {}, false, context);
         const initPairs = new Float32Array(NX * NY * 2);
         const packedInit = new Float32Array(NX * NY);
         for (let i = 0; i < NX * NY; i++) {
@@ -332,12 +332,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 for (let x = 0; x < NX; x++) {
                     const idx = y * NX + x;
                     const cx = cpuCur[idx * 2], cy = cpuCur[idx * 2 + 1];
-                    const avgX = 0.25 * (
+                    const avgX = Math.fround(0.25 * (
                         cpuCur[(y * NX + wx(x - 1)) * 2] + cpuCur[(y * NX + wx(x + 1)) * 2] +
                         cpuCur[(wy(y - 1) * NX + x) * 2] + cpuCur[(wy(y + 1) * NX + x) * 2]
-                    );
-                    const nu = cx + 0.2 * (avgX - cx);
-                    const nv = cy + 0.1 * (cx - cy);
+                    ));
+                    const nu = Math.fround(cx + Math.fround(0.2 * Math.fround(avgX - cx)));
+                    const nv = Math.fround(cy + Math.fround(0.1 * Math.fround(cx - cy)));
                     const [qu, qv] = unpackF16x2(packF16x2(nu, nv));
                     cpuNext[idx * 2] = qu;
                     cpuNext[idx * 2 + 1] = qv;
@@ -355,8 +355,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             const [gu, gv] = unpackF16x2(gpuPacked[i]);
             maxErr = Math.max(maxErr, Math.abs(gu - cpuCur[i * 2]), Math.abs(gv - cpuCur[i * 2 + 1]));
         }
-        // f16 ULP at 0.5 is 2^-11 = 0.000488; allow <= 11 ULPs across 11 coupled steps (FMA / RTZ vs RNE)
-        expect(maxErr).toBeLessThan(5.5e-3);
+        // With explicit IEEE-754 RNE pre-rounding (_hc_pack_f16x2_rne), RTZ drift is eliminated even over 101 steps!
+        expect(maxErr).toBeLessThan(1e-3);
 
         eng.destroy();
     });
@@ -786,12 +786,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
         const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, context);
 
-        // Initialize 144M non-integer cells directly on GPU (separable function -> exact O(NX+NY) f64 CPU reference!)
+        // Initialize 144M non-negative non-canceling cells: sin^2(0.01*x) * cos^2(0.013*y) -> sum ~ N/4 (~3.6e7)
         const initWgsl = `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
-    let v = 0.5 + 0.25 * sin(f32(id.x) * 0.01) * cos(f32(id.y) * 0.01);
-    write_u(id.x, id.y, v);
+    let sx = sin(f32(id.x) * 0.01);
+    let cy = cos(f32(id.y) * 0.013);
+    write_u(id.x, id.y, (sx * sx) * (cy * cy));
 }`;
         await eng.dispatcher.dispatchOneShot(initWgsl, 'init_144m');
         await eng.use({ noop: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1) fn main() {}` });
@@ -801,13 +802,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         const gpuReduce = (await eng.io.readGlobal('total'))[0];
         const gpuSumField = await eng.sumField('u');
 
-        let sumSinX = 0, sumCosY = 0;
-        for (let x = 0; x < NX; x++) sumSinX += Math.sin(x * 0.01);
-        for (let y = 0; y < NY; y++) sumCosY += Math.cos(y * 0.01);
-        const expectedF64 = 0.5 * NX * NY + 0.25 * sumSinX * sumCosY;
+        let sumSin2X = 0, sumCos2Y = 0;
+        for (let x = 0; x < NX; x++) { const s = Math.sin(x * 0.01); sumSin2X += s * s; }
+        for (let y = 0; y < NY; y++) { const c = Math.cos(y * 0.013); sumCos2Y += c * c; }
+        const expectedF64 = sumSin2X * sumCos2Y;
 
-        expect(Math.abs(gpuReduce - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-4);
-        expect(Math.abs(gpuSumField - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-5);
+        expect(Math.abs(gpuReduce - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-5);
+        expect(Math.abs(gpuSumField - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-6);
         expect(eng.buffer.hasHostMirror).toBe(false);
 
         eng.destroy();

@@ -60,8 +60,9 @@ describe('Lot V8.3 — Typed Faces: f16/f16x2/f16x4 (Universal pack2x16float) & 
 
         const res = compiler.compile('TypedKernel', src, faces, layout, [], [], { x: 8, y: 8, z: 1 }, false);
         expect(res.code).toContain('fn read_ab(x: u32, y: u32) -> vec2<f32>');
+        expect(res.code).toContain('fn _hc_round_f16_rne(x: f32) -> f32');
         expect(res.code).toContain('unpack2x16float(bitcast<u32>');
-        expect(res.code).toContain('bitcast<f32>(pack2x16float(val))');
+        expect(res.code).toContain('bitcast<f32>(_hc_pack_f16x2_rne(val))');
         expect(res.code).toContain('fn read_state(x: u32, y: u32) -> vec4<f32>');
         expect(res.code).toContain('fn write_state(x: u32, y: u32, val: vec4<f32>)');
         expect(res.code).toContain('fn read_mask(x: u32, y: u32) -> u32');

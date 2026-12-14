@@ -196,9 +196,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (maxAbsErr >= 1e-5 || relTotalErr >= 1e-5 || relSumErr >= 1e-6) throw new Error('Golden 2 failed tolerance');
       }
 
-      // --- Golden 3 (Browser): 2D f16x2 packed (uses WGSL core pack2x16float, NO shader-f16 extension required!) ---
+      // --- Golden 3 (Browser): 2D f16x2 packed (IEEE-754 RNE pre-rounded pack2x16float, 101 steps, NO shader-f16 required!) ---
       {
-        const NX = 32, NY = 32, STEPS = 11;
+        const NX = 32, NY = 32, STEPS = 101;
         const src = `
           // @grid 32x32
           // @ghosts 0
@@ -227,8 +227,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         for (let s = 0; s < STEPS; s++) {
           for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
             const idx = y * NX + x, cx = cpuCur[idx * 2], cy = cpuCur[idx * 2 + 1];
-            const avgX = 0.25 * (cpuCur[(y * NX + wx(x - 1)) * 2] + cpuCur[(y * NX + wx(x + 1)) * 2] + cpuCur[(wy(y - 1) * NX + x) * 2] + cpuCur[(wy(y + 1) * NX + x) * 2]);
-            const [qu, qv] = unpackF16x2(packF16x2(cx + 0.2 * (avgX - cx), cy + 0.1 * (cx - cy)));
+            const avgX = Math.fround(0.25 * (cpuCur[(y * NX + wx(x - 1)) * 2] + cpuCur[(y * NX + wx(x + 1)) * 2] + cpuCur[(wy(y - 1) * NX + x) * 2] + cpuCur[(wy(y + 1) * NX + x) * 2]));
+            const nu = Math.fround(cx + Math.fround(0.2 * Math.fround(avgX - cx)));
+            const nv = Math.fround(cy + Math.fround(0.1 * Math.fround(cx - cy)));
+            const [qu, qv] = unpackF16x2(packF16x2(nu, nv));
             cpuNext[idx * 2] = qu; cpuNext[idx * 2 + 1] = qv;
           }
           [cpuCur, cpuNext] = [cpuNext, cpuCur];
@@ -241,9 +243,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
           const [gu, gv] = unpackF16x2(gpuPacked[i]);
           maxErr = Math.max(maxErr, Math.abs(gu - cpuCur[i * 2]), Math.abs(gv - cpuCur[i * 2 + 1]));
         }
-        log(`Golden 3 (Browser f16x2 pack2x16float, 11 steps, shader-f16=${ctx.device.features.has('shader-f16')}): maxErr=${maxErr.toExponential(3)}`);
+        log(`Golden 3 (Browser f16x2 RNE, 101 steps, shader-f16=${ctx.device.features.has('shader-f16')}): maxErr=${maxErr.toExponential(3)}`);
         eng.destroy();
-        if (maxErr >= 5.5e-3) throw new Error('Browser f16x2 failed tolerance');
+        if (maxErr >= 1e-3) throw new Error('Browser f16x2 RNE failed tolerance');
       }
 
       // --- Golden 4 (Browser): 3D sharded 2x2x2 (16^3, ghosts=1, periodic, 7-pt heat, ODD 5 steps) ---

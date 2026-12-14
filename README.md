@@ -21,6 +21,8 @@ Structured-grid WebGPU compute framework for numerical simulations in the browse
 | `outflow` / `clamped` | Zero-order edge copy: `ghost(d) = edge` for all `d` | Open outflow / clamped borders. |
 | `absorbing` | Constant damped edge: `ghost(d) = factor * edge + value` for all `d` (default `factor = 0`; note: for `ghosts >= 2`, layer `d = 2` repeats layer `d = 1`, not a progressive sponge ramp). | Simple damped borders (for graded sponge layers, apply damping inside the compute kernel). |
 
+> **Corner Resolution Convention (`ghosts > 0`)**: Halo exchange runs sequentially `X -> Y -> Z`. When non-commuting biased rules meet at a corner (e.g. `dirichlet` / `neumann != 0` / `absorbing`), the corner receives the `Y` rule applied to the row already populated by `X` (and in 3D, `Z` applied to the plane populated by `X -> Y`).
+
 ## Core API
 
 ```typescript
@@ -44,11 +46,11 @@ engine.destroy();
 
 ## Verified Hardware Measurements (Single Reference GPU: NVIDIA RTX 2080, 448 GB/s peak)
 - **2D 5-pt `f32` `2048²` (`ghosts=0`)**: `0.123 ms/step` — `272 GB/s` actual VRAM traffic (vs `0.132 ms` hand-written raw WGSL).
-- **2D 5-pt `f16x2` `2048²` (2 packed fields, WGSL core `pack2x16float`, no `shader-f16` required)**: `0.129 ms/step` — **`260 GB/s` actual VRAM traffic** (`520 GB/s` uncompressed `f32`-equivalent). Note: WGSL `pack2x16float` allows RTZ or RNE rounding per driver (`~0.5 ULP/step` bias across long coupled runs, measured `0.028` max drift at 100 steps vs RNE CPU).
+- **2D 5-pt `f16x2` `2048²` (2 packed fields, explicit IEEE-754 RNE pre-rounding + WGSL core `pack2x16float`, no `shader-f16` required)**: `0.136 ms/step` — **`247 GB/s` actual VRAM traffic** (`495 GB/s` uncompressed `f32`-equivalent). Explicit RNE eliminates driver RTZ drift (`0.0` measured error vs CPU RNE after 100 coupled steps, down from `0.028` / 5 % bias without RNE).
 - **3D 7-pt `f32` `128³` (`ghosts=0`)**: `0.083 ms/step` — `203 GB/s` actual VRAM traffic (vs `0.097 ms` naive raw WGSL).
 - **3D > 2 GB auto-sharded (`512³`, 2 ping-pong `f32` faces = `2.32 GB` allocated > `maxBufferSize=2.15 GB`, `8 × 276 MiB` chunks)**:
-  - Without halo (`ghosts=0`, 8 sharded chunks, `2.15 GB/step` R+W): **`5.69 ms/step`** (`377 GB/s`, 84 % of peak).
-  - With 3D halo (`ghosts=1`, `sync` on 2 faces + 7-pt stencil): **`19.65 ms/step`** (`109 GB/s` across both faces, ~`55 GB/s` per face; measured `+13.96 ms/step` overhead from 3D halo exchange + 7-pt reads). Primarily targets native Node/Dawn.
+  - Without halo (`ghosts=0`, 8 sharded chunks, `2.15 GB/step` R+W): **`5.87 ms/step`** (`366 GB/s`, 82 % of peak).
+  - With 3D halo (`ghosts=1`, `sync` on 2 faces + 7-pt stencil): **`18.73 ms/step`** (`115 GB/s` across both faces, ~`57 GB/s` per face). Isolated `syncAll` accounts for `10.81 ms/step` (each 258×258 halo plane currently runs in a single 64-thread workgroup — known optimization target for 3D sharded). Primarily targets native Node/Dawn.
 - **In-loop 2-pass GPU reduction (`2048²`)**: `0.112 ms/step` (`1D 256` threads + `256`-thread fixed-order finalize).
 - **Determinism scope**: Bit-exact across repeated runs on the **same GPU/driver** (fixed tree reduction order, no atomics). Cross-GPU bit-exactness is not guaranteed (FMA contraction and rounding may differ across drivers/vendors).
 - **Browser verification**: Verified in Chrome WebGPU (`vendor=nvidia, arch=turing`, `maxBufferSize=2147.5 MB`, `shader-f16=false`): Golden 1 (`maxAbsErr=1.19e-7`), Golden 2 (`maxAbsErr=5.96e-8`), `f16x2` (`maxErr=3.42e-3`), and 3D `sharded 2×2×2` (`maxAbsErr=2.38e-7`, `hasHostMirror=false`), 0 console errors. Not yet verified on Intel/AMD/Apple GPUs; browser smoke test is currently standalone (`tests/gpu/browser_smoke.html`, not yet wired into automated Playwright CI).

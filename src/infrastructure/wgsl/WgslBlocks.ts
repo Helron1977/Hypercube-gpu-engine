@@ -106,6 +106,22 @@ export class WgslAccessorBlock implements WgslBlock {
         const sf = hasGeometry ? 'HYPERCUBE_STRIDE_FACE' : 'uniforms.strideFace';
         const lines: string[] = [];
 
+        const hasF16 = faces.some(f => f.type === 'f16' || f.type === 'f16x2' || f.type === 'f16x4');
+        if (hasF16) {
+            lines.push(
+`fn _hc_round_f16_rne(x: f32) -> f32 {
+    let u = bitcast<u32>(x);
+    let abs_u = u & 0x7fffffffu;
+    if (abs_u < 0x38800000u || abs_u >= 0x47800000u) { return x; }
+    let lsb = (u >> 13u) & 1u;
+    return bitcast<f32>((u + 0x0fffu + lsb) & 0xffffe000u);
+}
+fn _hc_pack_f16x2_rne(v: vec2<f32>) -> u32 {
+    return pack2x16float(vec2<f32>(_hc_round_f16_rne(v.x), _hc_round_f16_rne(v.y)));
+}`
+            );
+        }
+
         for (const f of faces) {
             const isAtomic = !!f.type?.startsWith('atomic');
             const comp = f.numComponents || 1;
@@ -124,10 +140,10 @@ export class WgslAccessorBlock implements WgslBlock {
                         : `fn atomicAdd_${f.name}${suf}(${sig}, val: f32) { atomicAdd(&sync_pipe[${fullR}], i32(val)); }`);
                 } else if (isF16x2) {
                     lines.push(`fn read_${f.name}${suf}(${sig}) -> vec2<f32> { return unpack2x16float(bitcast<u32>(main_pipe[${fullR}])); }`);
-                    lines.push(`fn write_${f.name}${suf}(${sig}, val: vec2<f32>) { main_pipe[${fullW}] = bitcast<f32>(pack2x16float(val)); }`);
+                    lines.push(`fn write_${f.name}${suf}(${sig}, val: vec2<f32>) { main_pipe[${fullW}] = bitcast<f32>(_hc_pack_f16x2_rne(val)); }`);
                 } else if (isF16x4) {
                     lines.push(`fn read_${f.name}${suf}(${sig}) -> vec4<f32> { let lo = unpack2x16float(bitcast<u32>(main_pipe[${fullR}])); let hi = unpack2x16float(bitcast<u32>(main_pipe[(${rPtr} + 1u) * ${sf} + ${idxCall}])); return vec4<f32>(lo.x, lo.y, hi.x, hi.y); }`);
-                    lines.push(`fn write_${f.name}${suf}(${sig}, val: vec4<f32>) { main_pipe[${fullW}] = bitcast<f32>(pack2x16float(val.xy)); main_pipe[(${wPtr} + 1u) * ${sf} + ${idxCall}] = bitcast<f32>(pack2x16float(val.zw)); }`);
+                    lines.push(`fn write_${f.name}${suf}(${sig}, val: vec4<f32>) { main_pipe[${fullW}] = bitcast<f32>(_hc_pack_f16x2_rne(val.xy)); main_pipe[(${wPtr} + 1u) * ${sf} + ${idxCall}] = bitcast<f32>(_hc_pack_f16x2_rne(val.zw)); }`);
                 } else if (isU32 || isI32) {
                     const t = isU32 ? 'u32' : 'i32';
                     lines.push(`fn read_${f.name}${suf}(${sig}) -> ${t} { return bitcast<${t}>(main_pipe[${fullR}]); }`);
