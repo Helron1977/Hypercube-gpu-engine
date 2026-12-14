@@ -31,6 +31,7 @@
     "test:unit": "vitest run tests/unit",
     "test:golden": "node -e \"import('node:child_process').then(m => m.execFileSync('npx', ['vitest', 'run', 'tests/gpu/golden_gpu_vs_cpu.test.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, HYPERCUBE_USE_NATIVE: 'true' } }))\"",
     "test:gpu": "node -e \"import('node:child_process').then(m => m.execFileSync('npx', ['vitest', 'run', 'tests/gpu/golden_gpu_vs_cpu.test.ts', 'tests/directives/EndToEndSimulation.test.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, HYPERCUBE_USE_NATIVE: 'true' } }))\"",
+    "test:browser": "node scripts/test_browser.mjs",
     "bench": "tsx scripts/benchmark.ts",
     "clean": "powershell ./scripts/clean_debug.ps1",
     "mcp": "tsx mcp/mcp_server.ts",

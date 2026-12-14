@@ -689,14 +689,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         for (let i = 0; i < NX * NY; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
         expect(maxAbsErr).toBeLessThan(1e-5);
 
-        // Also exercise the halo grid-stride loop (maxDispatchZ = 1 forcing multiple 256-thread iterations per plane)
-        const stridedSync = new (await import('../../src/index')).GpuBoundarySynchronizer(context, 1);
-        const enc = context.device.createCommandEncoder();
-        stridedSync.syncAll(eng.vGrid, eng.buffer, eng.parityManager, 'read', enc);
-        context.device.queue.submit([enc.finish()]);
-        await context.device.queue.onSubmittedWorkDone();
-        stridedSync.destroy();
-
         eng.destroy();
     });
 
@@ -759,14 +751,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         for (let i = 0; i < NX * NY; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
         expect(maxAbsErr).toBeLessThan(1e-5);
 
-        // Also exercise the halo grid-stride loop (maxDispatchZ = 1 forcing multiple 256-thread iterations per plane)
-        const stridedSync = new (await import('../../src/index')).GpuBoundarySynchronizer(context, 1);
-        const enc = context.device.createCommandEncoder();
-        stridedSync.syncAll(eng.vGrid, eng.buffer, eng.parityManager, 'read', enc);
-        context.device.queue.submit([enc.finish()]);
-        await context.device.queue.onSubmittedWorkDone();
-        stridedSync.destroy();
-
         eng.destroy();
     });
 
@@ -826,6 +810,74 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         expect(Math.abs(gpuReduce - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-5);
         expect(Math.abs(gpuSumField - expectedF64) / Math.abs(expectedF64)).toBeLessThan(1e-6);
         expect(eng.buffer.hasHostMirror).toBe(false);
+
+        eng.destroy();
+    });
+
+    it('10. 3D sharded 2x2x2 (32^3, ghosts=1, plane=324 > 256) with maxDispatchZ=1 exercises halo grid-stride loop over ODD 5 steps and matches CPU reference', async () => {
+        const { GpuBoundarySynchronizer } = await import('../../src/index');
+        const N = 32, N2 = N * N, ALPHA = 0.1, STEPS = 5;
+        const src = `
+            // @grid 32x32x32
+            // @chunks 2x2x2
+            // @ghosts 1
+            // @boundary all periodic
+            // @face u scalar pingpong sync
+            // @param alpha 0.1
+            // @rule heat3d fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+                let x = i32(id.x); let y = i32(id.y); let z = i32(id.z);
+                let c = read_u(id.x, id.y, id.z);
+                let n = read_bc_u(x-1,y,z) + read_bc_u(x+1,y,z)
+                      + read_bc_u(x,y-1,z) + read_bc_u(x,y+1,z)
+                      + read_bc_u(x,y,z-1) + read_bc_u(x,y,z+1);
+                write_u(id.x, id.y, id.z, c + get_params().alpha * (n - 6.0 * c));
+            }
+        `;
+        const eng = await GpuCoreFactory.build('Golden3DGridStrideHalo', src, { storageMode: 'sharded' }, false, context);
+        // Replace boundarySync with maxDispatchZ = 1 BEFORE running any steps:
+        // Each 16^3 chunk has halo planes of 18*18 = 324 elements (> 256), forcing >= 2 grid-stride iterations per thread!
+        eng.dispatcher.boundarySync.destroy();
+        (eng.dispatcher as any).boundarySync = new GpuBoundarySynchronizer(context, 1);
+
+        const init = new Float32Array(N * N * N);
+        for (let z = 0; z < N; z++) {
+            for (let y = 0; y < N; y++) {
+                for (let x = 0; x < N; x++) {
+                    init[z * N2 + y * N + x] = Math.fround(1.0 + 0.6 * Math.sin(x * 0.29 + 0.1) * Math.cos(y * 0.31 - 0.2) * Math.sin(z * 0.37 + 0.3));
+                }
+            }
+        }
+
+        let cpuCur = new Float32Array(init);
+        let cpuNext = new Float32Array(init.length);
+        const w = (v: number) => (v + N) % N;
+        for (let s = 0; s < STEPS; s++) {
+            for (let z = 0; z < N; z++) {
+                for (let y = 0; y < N; y++) {
+                    for (let x = 0; x < N; x++) {
+                        const i = z * N2 + y * N + x;
+                        const c = cpuCur[i];
+                        const n = cpuCur[z * N2 + y * N + w(x - 1)] + cpuCur[z * N2 + y * N + w(x + 1)]
+                                + cpuCur[z * N2 + w(y - 1) * N + x] + cpuCur[z * N2 + w(y + 1) * N + x]
+                                + cpuCur[w(z - 1) * N2 + y * N + x] + cpuCur[w(z + 1) * N2 + y * N + x];
+                        cpuNext[i] = Math.fround(c + Math.fround(ALPHA * Math.fround(n - 6.0 * c)));
+                    }
+                }
+            }
+            [cpuCur, cpuNext] = [cpuNext, cpuCur];
+        }
+
+        await eng.writeFace('u', init);
+        await eng.step(STEPS);
+        const gpuField = await eng.readFace('u');
+
+        // Verify ALL 32,768 voxels (including every element at index >= 256 of each 18x18 halo plane!)
+        let maxAbsErr = 0;
+        for (let i = 0; i < init.length; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
+        expect(maxAbsErr).toBeLessThan(1e-5);
 
         eng.destroy();
     });
