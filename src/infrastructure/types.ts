@@ -117,11 +117,20 @@ export interface SyncStep extends BaseStep {
     faces?: string[]; // If empty, sync all synchronized faces
 }
 
+export type ReductionDispatchMode = 'grid' | 'flat1d';
+
+export interface ReductionDispatchOptions {
+    mode: ReductionDispatchMode;
+    elementsPerThread?: number;
+}
+
 export interface ReduceStep extends BaseStep {
     type: 'reduce';
     face: string;
     targetGlobal: string;
     kernel?: string;
+    dispatchMode?: ReductionDispatchMode;
+    elementsPerThread?: number;
 }
 
 export type WorkflowStep = ComputeStep | SyncStep | ReduceStep | BaseStep;

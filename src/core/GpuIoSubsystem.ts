@@ -147,7 +147,8 @@ export class GpuIoSubsystem {
 
     public async sumField(faceName: string): Promise<number> {
         this.validateFace(faceName);
-        return this.reduceField(faceName, Reduction.buildDefaultSumSource(this.vGrid, this.buffer, faceName));
+        const { source, dispatch } = Reduction.buildDefaultSumKernel(this.vGrid, this.buffer, faceName);
+        return (await this.dispatcher.reduce('Reduction', source, 1, dispatch))[0];
     }
 
     public async getFieldStats(faceName: string): Promise<{ min: number; max: number; avg: number; hasNaN: boolean }> {

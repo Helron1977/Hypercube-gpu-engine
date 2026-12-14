@@ -38,63 +38,55 @@ function assertStageDisjointness(tasks: any[], label: string): void {
 
 describe('Release v8.0 Hardening — Frequency Guard, 256-Thread Finalize, Chunked Readback & Lock Safety, Halo Disjointness (TDD)', () => {
 
-    it('1. ComputeGraph must reject frequency > 1 on compute steps when grid has ping-pong faces, while allowing it on reduce/sync and non-pingpong grids', async () => {
-        const context = new HypercubeGPUContext();
-        await context.initialize();
+    it('1. DataContract must validate workflow frequency at construction time (reject compute ping-pong and sync frequency > 1, allow reduce frequency > 1)', () => {
+        const makeDescriptor = (faces: any[], workflow: any[], ghostCells: number = 0): any => ({
+            name: 'FreqGuard',
+            version: '8.0',
+            faces,
+            globals: [{ name: 'total', type: 'f32', count: 1 }],
+            rules: [{ type: 'step', entryPoint: 'main', source: '' }],
+            workflow,
+            requirements: { ghostCells, pingPong: faces.some(f => f.isPingPong), is3D: false }
+        });
 
-        const buildEngine = (faces: any[], workflow: any[]) => {
-            const descriptor: any = {
-                name: 'FreqGuard',
-                version: '8.0',
-                faces,
-                globals: [{ name: 'total', type: 'f32', count: 1 }],
-                rules: [{ type: 'step', entryPoint: 'main', source: '' }],
-                workflow,
-                requirements: { ghostCells: 0, pingPong: faces.some(f => f.isPingPong), is3D: false }
-            };
-            const config: any = {
-                dimensions: { nx: 8, ny: 8, nz: 1 },
-                chunks: { x: 1, y: 1, z: 1 },
-                boundaries: { all: { role: 'wall' } },
-                params: {},
-                engine: 'FreqGuard'
-            };
-            const contract = new DataContract(descriptor);
-            const vGrid = new VirtualGrid(config, descriptor, contract);
-            const parity = new ParityManager(contract);
-            const buffer = new MasterBuffer(vGrid, parity, context);
-            const uniforms = new UniformRing(vGrid, buffer, parity, context.device);
-            const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
-            return new GpuEngine(vGrid, buffer, dispatcher, parity, context);
-        };
-
-        // Ping-pong + compute frequency: 2 -> MUST throw
-        const badEng = buildEngine(
+        // Ping-pong + compute frequency: 2 -> MUST throw immediately in DataContract constructor
+        expect(() => new DataContract(makeDescriptor(
             [{ name: 'u', type: 'scalar', isSynchronized: false, isPingPong: true }],
             [{ type: 'compute', name: 'c1', kernel: 'step', frequency: 2 }]
-        );
-        expect(() => badEng.graph.buildNodes()).toThrow(/frequency/i);
-        badEng.destroy();
+        ))).toThrow(/frequency/i);
 
-        // Ping-pong + reduce/sync frequency: 2 -> MUST succeed
-        const okReduceSync = buildEngine(
+        // sync with frequency: 2 -> MUST throw immediately at construction (would skip halo and leave stale ghosts)
+        expect(() => new DataContract(makeDescriptor(
             [{ name: 'u', type: 'scalar', isSynchronized: true, isPingPong: true }],
             [
                 { type: 'compute', name: 'c1', kernel: 'step' },
-                { type: 'sync', name: 's1', frequency: 2 },
+                { type: 'sync', name: 's1', frequency: 2 }
+            ],
+            1
+        ))).toThrow(/frequency/i);
+
+        // Non-positive or non-integer frequency -> MUST throw at construction
+        expect(() => new DataContract(makeDescriptor(
+            [{ name: 'u', type: 'scalar', isSynchronized: false, isPingPong: false }],
+            [{ type: 'reduce', name: 'r1', face: 'u', targetGlobal: 'total', frequency: 0 }]
+        ))).toThrow(/frequency/i);
+
+        // Ping-pong + reduce frequency: 2 (and sync frequency: 1) -> MUST succeed
+        expect(() => new DataContract(makeDescriptor(
+            [{ name: 'u', type: 'scalar', isSynchronized: true, isPingPong: true }],
+            [
+                { type: 'compute', name: 'c1', kernel: 'step' },
+                { type: 'sync', name: 's1' },
                 { type: 'reduce', name: 'r1', face: 'u', targetGlobal: 'total', frequency: 2 }
-            ]
-        );
-        expect(() => okReduceSync.graph.buildNodes()).not.toThrow();
-        okReduceSync.destroy();
+            ],
+            1
+        ))).not.toThrow();
 
         // Non-ping-pong + compute frequency: 2 -> MUST succeed
-        const okSingleSlot = buildEngine(
+        expect(() => new DataContract(makeDescriptor(
             [{ name: 'u', type: 'scalar', isSynchronized: false, isPingPong: false }],
             [{ type: 'compute', name: 'c1', kernel: 'step', frequency: 2 }]
-        );
-        expect(() => okSingleSlot.graph.buildNodes()).not.toThrow();
-        okSingleSlot.destroy();
+        ))).not.toThrow();
     });
 
     it('2. FINALIZE_REDUCE_WGSL must use deterministic 256-thread workgroup tree reduction (no @workgroup_size(1) serial loop)', async () => {
@@ -257,7 +249,7 @@ describe('Release v8.0 Hardening — Frequency Guard, 256-Thread Finalize, Chunk
         }
     });
 
-    it('5. Default sumField / workflow reduce kernel must dispatch as 1D 256-thread coalesced (8 elements/thread) with valid WGSL', async () => {
+    it('5. Default sumField / workflow reduce kernel must use typed flat1d dispatch option (no magic WGSL comment protocol) with valid 256-thread WGSL', async () => {
         const src = `
             // @grid 64x64
             // @ghosts 0
@@ -267,13 +259,22 @@ describe('Release v8.0 Hardening — Frequency Guard, 256-Thread Finalize, Chunk
         `;
         const engine = await GpuCoreFactory.build('CoalescedSum1D', src);
         const modSpy = vi.spyOn(engine.dispatcher.device, 'createShaderModule');
+        const redSpy = vi.spyOn(engine.dispatcher, 'reduce');
         modSpy.mockClear();
+        redSpy.mockClear();
 
         await engine.sumField('u');
 
+        expect(redSpy).toHaveBeenCalledWith(
+            'Reduction',
+            expect.any(String),
+            1,
+            expect.objectContaining({ mode: 'flat1d', elementsPerThread: 8 })
+        );
         const redCall = modSpy.mock.calls.find(c => ((c[0] as any).code as string)?.includes('workgroupReduceSlot'));
         expect(redCall).toBeDefined();
         const wgsl = (redCall![0] as any).code as string;
+        expect(wgsl).not.toContain('@hypercube_reduce_1d');
         expect(wgsl).toContain('const HYPERCUBE_WG_X: u32 = 256u;');
         expect(wgsl).toContain('array<f32, 256>');
         expect(wgsl).toContain('read_u(');

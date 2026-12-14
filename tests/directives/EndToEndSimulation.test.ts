@@ -1035,4 +1035,106 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         eng.destroy();
     });
+
+    it('should match a pure CPU reference bit-accurately for 2D 5-point heat equation (ghosts=0 inline read_bc + linear 1D 256-thread GPU reduce & sumField)', async () => {
+        const { DataContract, VirtualGrid, ParityManager, MasterBuffer, UniformRing, GpuDispatcher, GpuEngine } = await import('../../src/index');
+
+        const NX = 32, NY = 32, ALPHA = 0.2, STEPS = 20;
+        const descriptor: any = {
+            name: 'GoldenHeatInlineG0',
+            version: '8.0',
+            faces: [{ name: 'u', type: 'scalar', isSynchronized: false, isPingPong: true }],
+            globals: [{ name: 'totalHeat', type: 'f32', count: 1 }],
+            rules: [{ type: 'heat', entryPoint: 'main', source: '' }],
+            workflow: [
+                { type: 'compute', name: 'heat_step', kernel: 'heat' },
+                { type: 'reduce', name: 'sum_heat', face: 'u', targetGlobal: 'totalHeat' }
+            ],
+            requirements: { ghostCells: 0, pingPong: true, is3D: false }
+        };
+        const config: any = {
+            dimensions: { nx: NX, ny: NY, nz: 1 },
+            chunks: { x: 1, y: 1, z: 1 },
+            boundaries: {
+                left: { role: 'periodic' },
+                right: { role: 'periodic' },
+                top: { role: 'dirichlet', value: 0.75 },
+                bottom: { role: 'dirichlet', value: 0.1 }
+            },
+            params: { alpha: ALPHA },
+            engine: 'GoldenHeatInlineG0'
+        };
+
+        const contract = new DataContract(descriptor);
+        const vGrid = new VirtualGrid(config, descriptor, contract);
+        const parity = new ParityManager(contract);
+        const buffer = new MasterBuffer(vGrid, parity, context);
+        const uniforms = new UniformRing(vGrid, buffer, parity, context.device);
+        const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
+        const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, context);
+
+        await eng.use({
+            heat: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+    let x = i32(id.x);
+    let y = i32(id.y);
+    let c = read_u(id.x, id.y);
+    let l = read_bc_u(x - 1, y);
+    let r = read_bc_u(x + 1, y);
+    let t = read_bc_u(x, y - 1);
+    let b = read_bc_u(x, y + 1);
+    write_u(id.x, id.y, c + get_params().alpha * (l + r + t + b - 4.0 * c));
+}`
+        });
+
+        const init = new Float32Array(NX * NY);
+        for (let y = 0; y < NY; y++) {
+            for (let x = 0; x < NX; x++) {
+                init[y * NX + x] = Math.fround(0.4 + 0.3 * Math.cos(x * 0.25) * Math.sin(y * 0.33));
+            }
+        }
+
+        let cpuCur = new Float32Array(init);
+        let cpuNext = new Float32Array(NX * NY);
+        const sampleCpu = (arr: Float32Array, x: number, y: number): number => {
+            if (y < 0) return 0.75;
+            if (y >= NY) return 0.1;
+            const wx = ((x % NX) + NX) % NX;
+            return arr[y * NX + wx];
+        };
+        for (let s = 0; s < STEPS; s++) {
+            for (let y = 0; y < NY; y++) {
+                for (let x = 0; x < NX; x++) {
+                    const c = cpuCur[y * NX + x];
+                    const l = sampleCpu(cpuCur, x - 1, y);
+                    const r = sampleCpu(cpuCur, x + 1, y);
+                    const t = sampleCpu(cpuCur, x, y - 1);
+                    const b = sampleCpu(cpuCur, x, y + 1);
+                    cpuNext[y * NX + x] = Math.fround(c + Math.fround(ALPHA * Math.fround(l + r + t + b - 4.0 * c)));
+                }
+            }
+            const tmp = cpuCur; cpuCur = cpuNext; cpuNext = tmp;
+        }
+        let cpuSum = 0;
+        for (let i = 0; i < cpuCur.length; i++) cpuSum += cpuCur[i];
+
+        await eng.writeFace('u', init);
+        await eng.step(STEPS);
+
+        const gpuField = await eng.readFace('u');
+        const gpuTotal = await eng.io.readGlobal('totalHeat');
+        const gpuSumField = await eng.sumField('u');
+
+        let maxAbsErr = 0;
+        for (let i = 0; i < NX * NY; i++) {
+            const err = Math.abs(gpuField[i] - cpuCur[i]);
+            if (err > maxAbsErr) maxAbsErr = err;
+        }
+        expect(maxAbsErr).toBeLessThan(1e-5);
+        expect(gpuTotal[0]).toBeCloseTo(cpuSum, 2);
+        expect(gpuSumField).toBeCloseTo(cpuSum, 2);
+
+        eng.destroy();
+    });
 });

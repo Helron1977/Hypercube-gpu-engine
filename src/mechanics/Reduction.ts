@@ -3,7 +3,7 @@ import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { PipelineCache } from '../compiler/PipelineCache';
 import { UniformRing } from '../binding/UniformRing';
-import { ChunkDispatchMetadata, PipelineMetadata, WorkgroupSize } from '../infrastructure/types';
+import { ChunkDispatchMetadata, PipelineMetadata, ReductionDispatchOptions, WorkgroupSize } from '../infrastructure/types';
 
 export interface ReduceChunkSlice {
     byteOffset: number;
@@ -90,10 +90,14 @@ export class Reduction {
     private bindGroupCache: WeakMap<GPUComputePipeline, Map<string, GPUBindGroup>> = new WeakMap();
 
     /**
-     * Builds a 1D 256-thread coalesced deterministic sum kernel (8 elements per thread).
-     * Uses zero-division linear indexing via read_<face>(idx, 0u[, 0u]) when unpadded, and exact (x,y,z) mapping otherwise.
+     * Builds a 1D 256-thread coalesced deterministic sum kernel (8 elements per thread)
+     * paired with an explicit typed ReductionDispatchOptions object (zero magic WGSL comments).
      */
-    public static buildDefaultSumSource(vGrid: IVirtualGrid, buffer: MasterBuffer, faceName: string): string {
+    public static buildDefaultSumKernel(
+        vGrid: IVirtualGrid,
+        buffer: MasterBuffer,
+        faceName: string
+    ): { source: string; dispatch: ReductionDispatchOptions } {
         const is3D = !!vGrid.dataContract.requirements.is3D;
         const ghosts = vGrid.dataContract.ghostCells || 0;
         const layout = buffer.layout;
@@ -107,8 +111,7 @@ export class Reduction {
                 ? `let nxy = nx * ny; let z = idx / nxy; let rem = idx - z * nxy; let y = rem / nx; let x = rem - y * nx; acc = acc + read_${faceName}(x, y, z);`
                 : `let y = idx / nx; let x = idx - y * nx; acc = acc + read_${faceName}(x, y);`;
 
-        return `// @hypercube_reduce_1d 8
-@compute @workgroup_size(HYPERCUBE_WG_X, 1, 1)
+        const source = `@compute @workgroup_size(HYPERCUBE_WG_X, 1, 1)
 fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let wgIdx = wg.y * nwg.x + wg.x;
     let nx = uniforms.nx;
@@ -124,20 +127,20 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
     }
     workgroupReduceSlot(0u, wgIdx, lid, acc);
 }`;
+        return { source, dispatch: { mode: 'flat1d', elementsPerThread: 8 } };
     }
 
     private resolveDispatch(
-        source: string,
+        dispatch: ReductionDispatchOptions | undefined,
         workgroupSize: WorkgroupSize | undefined,
         dispatchMeta: ChunkDispatchMetadata[],
         align: number
     ): { effectiveWg: WorkgroupSize; slices: ReduceChunkSlice[]; totalPartialBytes: number } {
-        const flatMatch = source.match(/\/\/\s*@hypercube_reduce_1d\s+(\d+)/);
         const slices: ReduceChunkSlice[] = [];
         let cursor = 0;
 
-        if (flatMatch) {
-            const elemsPerThread = Math.max(1, Number(flatMatch[1]));
+        if (dispatch?.mode === 'flat1d') {
+            const elemsPerThread = Math.max(1, dispatch.elementsPerThread ?? 8);
             const effectiveWg: WorkgroupSize = { x: 256, y: 1, z: 1 };
             const cellsPerWg = effectiveWg.x * elemsPerThread;
             for (const m of dispatchMeta) {
@@ -192,7 +195,8 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
         uniforms: UniformRing,
         source: string,
         targetGlobalName: string,
-        workgroupSize?: WorkgroupSize
+        workgroupSize?: WorkgroupSize,
+        dispatch?: ReductionDispatchOptions
     ): Promise<CompiledGpuReducePass> {
         const gm = vGrid.dataContract.getGlobal(targetGlobalName);
         if (!gm || !buffer.gpuGlobalBuffer) {
@@ -212,7 +216,7 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
 
         const dispatchMeta = uniforms.getMetadata();
         const align = device.limits?.minStorageBufferOffsetAlignment || 256;
-        const { effectiveWg, slices, totalPartialBytes } = this.resolveDispatch(source, workgroupSize, dispatchMeta, align);
+        const { effectiveWg, slices, totalPartialBytes } = this.resolveDispatch(dispatch, workgroupSize, dispatchMeta, align);
 
         const meta = await pipelineCache.getPipeline(device, `Reduce_${targetGlobalName}`, source, faces, layout, globals, [], effectiveWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
 
@@ -334,7 +338,8 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
         uniforms: UniformRing,
         source: string,
         numResults: number = 1,
-        workgroupSize?: WorkgroupSize
+        workgroupSize?: WorkgroupSize,
+        dispatch?: ReductionDispatchOptions
     ): Promise<number[]> {
         const strippedSrc = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
         const isDeterministic = /\bworkgroupReduceSlot\b/.test(strippedSrc);
@@ -352,7 +357,7 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
 
         const dispatchMeta = uniforms.getMetadata();
         const align = device.limits?.minStorageBufferOffsetAlignment || 256;
-        const { effectiveWg, slices, totalPartialBytes } = this.resolveDispatch(source, workgroupSize, dispatchMeta, align);
+        const { effectiveWg, slices, totalPartialBytes } = this.resolveDispatch(dispatch, workgroupSize, dispatchMeta, align);
         const meta = await pipelineCache.getPipeline(device, 'Reduction', source, faces, layout, globals, [], effectiveWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
 
         // Isolated per-chunk uniform buffer so UniformRing is NEVER mutated

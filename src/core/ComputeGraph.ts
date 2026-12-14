@@ -3,13 +3,13 @@ import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
 import { GpuDispatcher } from './GpuDispatcher';
 import { Reduction, CompiledGpuReducePass } from '../mechanics/Reduction';
-import { ComputeStep, ReduceStep, HypercubeParams, IGpuContext, PipelineMetadata, WorkflowStep } from '../infrastructure/types';
+import { ComputeStep, ReduceStep, ReductionDispatchOptions, HypercubeParams, IGpuContext, PipelineMetadata, WorkflowStep } from '../infrastructure/types';
 
 export type GraphNode =
     | { type: 'clear_global' }
     | { type: 'compute'; ruleIndex: number; kernelName: string; frequency?: number }
     | { type: 'sync'; target: 'read' | 'write'; frequency?: number }
-    | { type: 'reduce'; name: string; face: string; targetGlobal?: string; kernel?: string; frequency?: number };
+    | { type: 'reduce'; name: string; face: string; targetGlobal?: string; kernel?: string; frequency?: number; dispatch?: ReductionDispatchOptions };
 
 export interface CompiledChunkDispatch {
     bindGroup: GPUBindGroup;
@@ -21,7 +21,7 @@ export type CompiledPass =
     | { kind: 'compute'; pipeline: GPUComputePipeline; label: string; dispatches: CompiledChunkDispatch[]; frequency?: number }
     | { kind: 'sync'; target: 'read' | 'write'; frequency?: number }
     | { kind: 'reduce_gpu'; compiled: CompiledGpuReducePass; paritySlot: number; frequency?: number }
-    | { kind: 'reduce_cpu'; name: string; targetGlobal?: string; source: string; count: number; frequency?: number };
+    | { kind: 'reduce_cpu'; name: string; targetGlobal?: string; source: string; count: number; dispatch?: ReductionDispatchOptions; frequency?: number };
 
 export class ComputeGraph {
     public readonly lastReductionResults: Map<string, number[]> = new Map();
@@ -51,14 +51,11 @@ export class ComputeGraph {
             return nodes;
         }
 
-        const hasPingPong = this.vGrid.dataContract.getFaceMappings().some(f => (f.numSlots || 1) > 1);
+        this.vGrid.dataContract.validateWorkflow();
         for (const step of workflow) {
             if (step.active === false) continue;
             if (step.type === 'compute') {
                 const cs = step as ComputeStep;
-                if (hasPingPong && cs.frequency !== undefined && cs.frequency > 1) {
-                    throw new Error(`[ComputeGraph] Step '${cs.name}': frequency=${cs.frequency} is unsupported on compute stages when ping-pong faces are present (would desynchronize slot parity). Use frequency on 'reduce' or 'sync' stages only.`);
-                }
                 const ruleIndex = rules.findIndex(r => r.type === cs.kernel);
                 if (ruleIndex !== -1) {
                     if (this.dispatcher.needsGlobalClear && this.buffer.gpuGlobalBuffer) nodes.push({ type: 'clear_global' });
@@ -68,7 +65,10 @@ export class ComputeGraph {
                 nodes.push({ type: 'sync', target: 'write', frequency: step.frequency });
             } else if (step.type === 'reduce') {
                 const rs = step as ReduceStep;
-                nodes.push({ type: 'reduce', name: rs.name, face: rs.face, targetGlobal: rs.targetGlobal, kernel: rs.kernel, frequency: rs.frequency });
+                const dispatch: ReductionDispatchOptions | undefined = rs.dispatchMode
+                    ? { mode: rs.dispatchMode, elementsPerThread: rs.elementsPerThread }
+                    : undefined;
+                nodes.push({ type: 'reduce', name: rs.name, face: rs.face, targetGlobal: rs.targetGlobal, kernel: rs.kernel, frequency: rs.frequency, dispatch });
             }
         }
         return nodes;
@@ -81,16 +81,15 @@ export class ComputeGraph {
         this.compiledSignature = '';
     }
 
-    private buildDefaultReduceSource(faceName: string): string {
-        return Reduction.buildDefaultSumSource(this.vGrid, this.buffer, faceName);
-    }
-
     private resolveReduceSpec(node: Extract<GraphNode, { type: 'reduce' }>, kernels: Record<string, string>) {
-        const source = (node.kernel && kernels[node.kernel]) || kernels[node.name] || this.buildDefaultReduceSource(node.face);
+        const customSource = (node.kernel && kernels[node.kernel]) || kernels[node.name];
+        const fallback = customSource ? undefined : Reduction.buildDefaultSumKernel(this.vGrid, this.buffer, node.face);
+        const source = customSource || fallback!.source;
+        const dispatch = node.dispatch || fallback?.dispatch;
         const gm = node.targetGlobal ? this.vGrid.dataContract.getGlobal(node.targetGlobal) : undefined;
         const stripped = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
         const gpuOnly = !!(gm && this.buffer.gpuGlobalBuffer && /\bworkgroupReduceSlot\b/.test(stripped));
-        return { source, gm, count: gm ? Math.min(gm.count, 4) : 1, gpuOnly };
+        return { source, dispatch, gm, count: gm ? Math.min(gm.count, 4) : 1, gpuOnly };
     }
 
     public canBatch(kernels: Record<string, string>): boolean {
@@ -129,7 +128,7 @@ export class ComputeGraph {
             } else if (node.type === 'reduce') {
                 const spec = this.resolveReduceSpec(node, kernels);
                 if (spec.gpuOnly && node.targetGlobal) {
-                    const compiled = await this.dispatcher.prepareGpuReduce(spec.source, node.targetGlobal);
+                    const compiled = await this.dispatcher.prepareGpuReduce(spec.source, node.targetGlobal, spec.dispatch);
                     this.compiledReducePasses.push(compiled);
                     gpuReduces.set(idx, { compiled, parityShift: hadCompute ? 1 : 0 });
                 }
@@ -159,7 +158,7 @@ export class ComputeGraph {
                         passes.push({ kind: 'reduce_gpu', compiled: gpuEntry.compiled, paritySlot: (p + gpuEntry.parityShift) % period, frequency: node.frequency });
                     } else {
                         const spec = this.resolveReduceSpec(node, kernels);
-                        passes.push({ kind: 'reduce_cpu', name: node.name, targetGlobal: node.targetGlobal, source: spec.source, count: spec.count, frequency: node.frequency });
+                        passes.push({ kind: 'reduce_cpu', name: node.name, targetGlobal: node.targetGlobal, source: spec.source, count: spec.count, dispatch: spec.dispatch, frequency: node.frequency });
                     }
                 }
             }
@@ -202,7 +201,7 @@ export class ComputeGraph {
                     currentEnc = this.context.device.createCommandEncoder({ label: `compute_graph_tick_${tick}_post_reduce` });
                     state.recorded = false;
                 }
-                const values = await this.dispatcher.reduce(passSpec.name, passSpec.source, passSpec.count);
+                const values = await this.dispatcher.reduce(passSpec.name, passSpec.source, passSpec.count, passSpec.dispatch);
                 this.lastReductionResults.set(passSpec.targetGlobal || passSpec.name, values);
                 const gm = passSpec.targetGlobal ? this.vGrid.dataContract.getGlobal(passSpec.targetGlobal) : undefined;
                 if (gm) {

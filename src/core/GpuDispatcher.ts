@@ -1,7 +1,7 @@
 import { IVirtualGrid } from '../topology/VirtualGrid';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { ParityManager } from '../infrastructure/ParityManager';
-import { HypercubeParams, IGpuContext, PipelineMetadata, WorkgroupSize } from '../infrastructure/types';
+import { HypercubeParams, IGpuContext, PipelineMetadata, ReductionDispatchOptions, WorkgroupSize } from '../infrastructure/types';
 import { UniformRing } from '../binding/UniformRing';
 import { Reduction, CompiledGpuReducePass } from '../mechanics/Reduction';
 import { PipelineCache } from '../compiler/PipelineCache';
@@ -87,17 +87,17 @@ export class GpuDispatcher {
         return this.prepareEnvironment(t, kernels, overrides, true);
     }
 
-    public async reduce(_name: string, source: string, results: number = 1): Promise<number[]> {
+    public async reduce(_name: string, source: string, results: number = 1, dispatch?: ReductionDispatchOptions): Promise<number[]> {
         return this.reductionPass.reduce(
             this.device, this.vGrid, this.buffer, this.parityManager,
-            this.pipelineCache, this.uniforms, source, results, this.workgroupSize
+            this.pipelineCache, this.uniforms, source, results, this.workgroupSize, dispatch
         );
     }
 
-    public async prepareGpuReduce(source: string, targetGlobalName: string): Promise<CompiledGpuReducePass> {
+    public async prepareGpuReduce(source: string, targetGlobalName: string, dispatch?: ReductionDispatchOptions): Promise<CompiledGpuReducePass> {
         return this.reductionPass.prepareGpuReduce(
             this.device, this.vGrid, this.buffer,
-            this.pipelineCache, this.uniforms, source, targetGlobalName, this.workgroupSize
+            this.pipelineCache, this.uniforms, source, targetGlobalName, this.workgroupSize, dispatch
         );
     }
 

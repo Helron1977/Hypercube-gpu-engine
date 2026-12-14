@@ -31,6 +31,28 @@ export class DataContract {
         this.ghosts = descriptor.requirements?.ghostCells || 0;
         this.faceMappings = this.computeFaceMappings();
         this.globalMappings = this.computeGlobalMappings();
+        this.validateWorkflow();
+    }
+
+    public validateWorkflow(): void {
+        const wf = this.descriptor.workflow || [];
+        if (wf.length === 0) return;
+        const hasPingPong = this.faceMappings.some(f => (f.numSlots || 1) > 1);
+        for (const step of wf) {
+            if (step.active === false) continue;
+            if (step.frequency === undefined) continue;
+            if (!Number.isInteger(step.frequency) || step.frequency < 1) {
+                throw new Error(`[DataContract] Step '${step.name}': frequency must be a positive integer. Got: ${step.frequency}.`);
+            }
+            if (step.frequency > 1) {
+                if (step.type === 'compute' && hasPingPong) {
+                    throw new Error(`[DataContract] Step '${step.name}': frequency=${step.frequency} is unsupported on 'compute' steps when ping-pong faces are present (would desynchronize slot parity). Use frequency on 'reduce' steps only.`);
+                }
+                if (step.type === 'sync' && (this.ghosts > 0 || hasPingPong)) {
+                    throw new Error(`[DataContract] Step '${step.name}': frequency=${step.frequency} is unsupported on 'sync' steps (skipping halo exchange leaves stale ghost cells). Use frequency on 'reduce' steps only.`);
+                }
+            }
+        }
     }
 
     public get basePhysicalOffset(): number { return this._basePhysicalOffset; }
