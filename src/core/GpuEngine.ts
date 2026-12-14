@@ -7,6 +7,7 @@ import { GpuIoSubsystem } from './GpuIoSubsystem';
 import { ComputeGraph } from './ComputeGraph';
 import { ShapeSubsystem } from './GpuSeeder';
 import { ShaderReport } from '../compiler/DirectiveScanner';
+import { SimulationVerifier, VerifyOptions, VerifyResult } from './SimulationVerifier';
 
 interface ParamMeta { value: number; min?: number; max?: number; }
 
@@ -155,6 +156,7 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
     }
 
     public async sumField(faceName: string): Promise<number> { return this.io.sumField(faceName); }
+    public async verify(options: VerifyOptions): Promise<VerifyResult> { return SimulationVerifier.verify(this, this.context, options); }
     public async rasterize(faceName: string, encoder?: GPUCommandEncoder, options?: { sliceZ?: number; component?: number }): Promise<void> { return this.dispatcher.rasterize(faceName, encoder, options); }
     public releaseHostMirror(): void { this.buffer.releaseHostMirror(); }
 

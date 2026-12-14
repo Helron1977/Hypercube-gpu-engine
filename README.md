@@ -39,8 +39,8 @@ engine.destroy();
 ## Tooling
 - `npm run build`: Vite library bundle + TypeScript declarations (`tsconfig.build.json`).
 - `npm test`: Full headless Vitest suite (unit, directives, stress).
-- `npm run test:golden`: Dedicated Golden GPU vs CPU reference suite (`tests/gpu/golden_gpu_vs_cpu.test.ts` — 12 tests: odd-step 2D halo sharded, 2D inline, 3D 7-pt, `f16x2` RNE over 101 steps, 3D > 2 GB halo across 8 chunk seams + 3D periodic wrap, random float reduce, `wall`/`neumann`/`symmetry`/`absorbing` + `ghosts=2` + uneven chunks, 9-pt diagonal `wall × periodic`, 144 M-cell `wgY > 1` 1D reduction, 3D `32³` sharded `maxDispatchZ=1` halo grid-stride loop, physically validated 3D LBM D3Q19 pull-streaming + BGK, and 3D custom `@workgroup_size(8, 8, 1)` per-pipeline dispatch + `@rule init` + `samplePoints` + `readGlobal`).
-- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden certification suite (29 GPU tests, requires real GPU).
+- `npm run test:golden`: Dedicated Golden GPU vs CPU reference suite (`tests/gpu/golden_gpu_vs_cpu.test.ts` — 13 tests: odd-step 2D halo sharded, 2D inline, 3D 7-pt, `f16x2` RNE over 101 steps, 3D > 2 GB halo across 8 chunk seams + 3D periodic wrap, random float reduce, `wall`/`neumann`/`symmetry`/`absorbing` + `ghosts=2` + uneven chunks, 9-pt diagonal `wall × periodic`, 144 M-cell `wgY > 1` 1D reduction, 3D `32³` sharded `maxDispatchZ=1` halo grid-stride loop, physically validated 3D LBM D3Q19 pull-streaming + BGK, 3D custom `@workgroup_size(8, 8, 1)` per-pipeline dispatch + `@rule init` + `samplePoints` + `readGlobal`, and `verify`/`sweep` CFL stability + conservation + 2-resolution convergence).
+- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden certification suite (30 GPU tests, requires real GPU).
 - `npm run test:browser`: Automated headless Chrome WebGPU smoke test (`scripts/test_browser.mjs` → `tests/gpu/browser_smoke.html` loading `/dist/hypercube-gpu-core.js`: Golden 1, Golden 2, `f16x2` RNE 101 steps with `shader-f16=false`, and 3D `sharded 2×2×2`).
 - `npm run build:mcp`: esbuild production bundle for the MCP server (`dist/mcp_bundle.min.js`).
 

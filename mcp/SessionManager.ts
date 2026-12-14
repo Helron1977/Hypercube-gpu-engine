@@ -1,11 +1,62 @@
 import { GpuEngine } from '../src/core/GpuEngine.js';
 import { GpuCoreFactory } from '../src/core/GpuCoreFactory.js';
+import { HypercubeGPUContext } from '../src/gpu/HypercubeGPUContext.js';
+import { IGpuContext } from '../src/infrastructure/types.js';
+import { VerifyOptions, VerifyResult, FieldNumericStats, computeFieldNumericStats, classifyStability } from '../src/core/SimulationVerifier.js';
 import * as crypto from 'node:crypto';
 
 export const MAX_MCP_WRITE_BYTES = 16 * 1024 * 1024; // 16 MiB (4M float32)
 export const DEFAULT_MCP_READ_MAX_BYTES = 65_536;    // 64 KiB (16,384 float32)
 export const HARD_MCP_READ_MAX_BYTES = 262_144;      // 256 KiB hard ceiling
 export const MAX_MCP_SAMPLE_POINTS = 256;
+export const MAX_MCP_SWEEP_RUNS = 128;
+
+export interface McpVerifyOptions extends Omit<VerifyOptions, 'compareResolution'> {
+    compareResolution?: {
+        factor?: number;
+        stepsMultiplier?: number;
+        sampleGrid?: number;
+        initRule?: string;
+        params?: Record<string, number>;
+    };
+}
+
+export interface McpSweepSampleSpec {
+    face: string;
+    points: Array<{ x: number; y: number; z?: number }>;
+    component?: number;
+}
+
+export interface McpSweepOptions {
+    runs?: Array<Record<string, number>>;
+    grid?: Record<string, number[]>;
+    steps: number;
+    initRule?: string;
+    metrics: {
+        faces?: string[];
+        sums?: string[];
+        globals?: string[];
+        samples?: McpSweepSampleSpec[];
+        maxAbs?: number;
+    };
+}
+
+export interface McpSweepRunResult {
+    params: Record<string, number>;
+    stable: boolean;
+    metrics: {
+        faces?: Record<string, FieldNumericStats>;
+        sums?: Record<string, number>;
+        globals?: Record<string, number[]>;
+        samples?: Array<{ face: string; component: number; values: number[] }>;
+    };
+}
+
+export interface McpSweepResult {
+    runsCount: number;
+    stepsPerRun: number;
+    results: McpSweepRunResult[];
+}
 
 export interface EngineSession {
     id: string;
@@ -55,12 +106,28 @@ export interface McpReadFaceResult {
 
 export class SessionManager {
     private sessions = new Map<string, EngineSession>();
-    private factory = new GpuCoreFactory();
+    private sharedContext?: IGpuContext;
+
+    constructor(context?: IGpuContext) {
+        this.sharedContext = context;
+    }
+
+    private async ensureContext(): Promise<IGpuContext> {
+        if (!this.sharedContext) {
+            const ctx = new HypercubeGPUContext();
+            await ctx.initialize();
+            this.sharedContext = ctx;
+        } else if (!this.sharedContext.isInitialized) {
+            await this.sharedContext.initialize();
+        }
+        return this.sharedContext;
+    }
 
     async spawn(source: string, configOverrides: any = {}, options: { autoInit?: boolean } = {}): Promise<EngineSession> {
         const id = crypto.randomUUID();
         const normalizedOverrides = this.normalizeOverrides(configOverrides);
-        const engine = await this.factory.build(`session-${id.substring(0, 8)}`, source, normalizedOverrides);
+        const context = await this.ensureContext();
+        const engine = await GpuCoreFactory.build(`session-${id.substring(0, 8)}`, source, normalizedOverrides, false, context);
 
         if (options.autoInit !== false) {
             const initRule = engine.vGrid.dataContract.rules.find(r => r.type.toLowerCase() === 'init');
@@ -277,6 +344,138 @@ export class SessionManager {
             points: normalized,
             values: Array.from(values)
         };
+    }
+
+    async verify(id: string, options: McpVerifyOptions): Promise<VerifyResult> {
+        const session = this.requireSession(id);
+        const { compareResolution, ...rest } = options;
+        const fullOpts: VerifyOptions = {
+            ...rest,
+            ...(compareResolution ? { compareResolution: { ...compareResolution, source: session.source } } : {})
+        };
+        return session.engine.verify(fullOpts);
+    }
+
+    async sweep(id: string, options: McpSweepOptions): Promise<McpSweepResult> {
+        const session = this.requireSession(id);
+        const eng = session.engine;
+
+        const configs = this.expandSweepConfigs(options.runs, options.grid);
+        if (configs.length === 0) throw new Error(`sweep requires non-empty 'runs' or 'grid'.`);
+        if (configs.length > MAX_MCP_SWEEP_RUNS) {
+            throw new Error(`sweep configuration count (${configs.length}) exceeds maximum (${MAX_MCP_SWEEP_RUNS}).`);
+        }
+
+        const steps = Math.max(1, Math.trunc(options.steps));
+        const maxAbsLimit = options.metrics?.maxAbs ?? 1e6;
+        const mFaces = options.metrics?.faces || [];
+        const mSums = options.metrics?.sums || [];
+        const mGlobals = options.metrics?.globals || [];
+        const mSamples = options.metrics?.samples || [];
+
+        const registeredRules = eng.getRegisteredRuleNames();
+        const reqInit = options.initRule || 'init';
+        const useInitRule = registeredRules.includes(reqInit);
+        if (options.initRule && !useInitRule) {
+            throw new Error(`sweep initRule '${options.initRule}' not found. Available rules: ${registeredRules.join(', ')}.`);
+        }
+
+        // Snapshot all faces if no init rule exists so every run starts from identical initial state
+        const initialSnapshots: Array<{ face: string; component: number; data: Float32Array }> = [];
+        if (!useInitRule) {
+            for (const f of eng.vGrid.dataContract.getFaceMappings()) {
+                for (let c = 0; c < f.numComponents; c++) {
+                    initialSnapshots.push({ face: f.name, component: c, data: await eng.readFace(f.name, undefined, c) });
+                }
+            }
+        }
+
+        const savedParams = { ...eng.params };
+        const results: McpSweepRunResult[] = [];
+        try {
+            for (const cfg of configs) {
+                Object.assign(eng.params, savedParams, cfg);
+                if (useInitRule) {
+                    await eng.initialize(reqInit, cfg, true);
+                } else {
+                    for (const snap of initialSnapshots) {
+                        await eng.writeFace(snap.face, snap.data, undefined, true, snap.component);
+                    }
+                }
+
+                await eng.step(steps);
+
+                let stable = true;
+                const metricsOut: McpSweepRunResult['metrics'] = {};
+
+                if (mFaces.length > 0) {
+                    metricsOut.faces = {};
+                    for (const fName of mFaces) {
+                        const st = computeFieldNumericStats(await eng.readFace(fName));
+                        metricsOut.faces[fName] = st;
+                        if (classifyStability(st, maxAbsLimit) !== 'ok') stable = false;
+                    }
+                }
+                if (mSums.length > 0) {
+                    metricsOut.sums = {};
+                    for (const fName of mSums) {
+                        const s = await eng.sumField(fName);
+                        metricsOut.sums[fName] = s;
+                        if (!Number.isFinite(s)) stable = false;
+                    }
+                }
+                if (mGlobals.length > 0) {
+                    metricsOut.globals = {};
+                    for (const gName of mGlobals) {
+                        const vals = Array.from(await eng.readGlobal(gName));
+                        metricsOut.globals[gName] = vals;
+                        if (vals.some(v => !Number.isFinite(v))) stable = false;
+                    }
+                }
+                if (mSamples.length > 0) {
+                    metricsOut.samples = [];
+                    for (const spec of mSamples) {
+                        const comp = spec.component ?? 0;
+                        const vals = Array.from(await eng.samplePoints(spec.face, spec.points, comp));
+                        metricsOut.samples.push({ face: spec.face, component: comp, values: vals });
+                        if (vals.some(v => !Number.isFinite(v) || Math.abs(v) > maxAbsLimit)) stable = false;
+                    }
+                }
+
+                results.push({ params: { ...cfg }, stable, metrics: metricsOut });
+            }
+        } finally {
+            Object.assign(eng.params, savedParams);
+        }
+
+        return { runsCount: results.length, stepsPerRun: steps, results };
+    }
+
+    private expandSweepConfigs(runs?: Array<Record<string, number>>, grid?: Record<string, number[]>): Array<Record<string, number>> {
+        if (runs && grid) throw new Error(`sweep accepts either 'runs' or 'grid', not both.`);
+        if (runs) return runs;
+        if (!grid) return [];
+        const keys = Object.keys(grid);
+        if (keys.length === 0) return [];
+        let total = 1;
+        for (const k of keys) {
+            if (!Array.isArray(grid[k]) || grid[k].length === 0) {
+                throw new Error(`sweep grid parameter '${k}' must be a non-empty array of numbers.`);
+            }
+            total *= grid[k].length;
+            if (total > MAX_MCP_SWEEP_RUNS) {
+                throw new Error(`sweep Cartesian grid size (${total}+) exceeds maximum (${MAX_MCP_SWEEP_RUNS}).`);
+            }
+        }
+        let acc: Array<Record<string, number>> = [{}];
+        for (const k of keys) {
+            const next: Array<Record<string, number>> = [];
+            for (const base of acc) {
+                for (const val of grid[k]) next.push({ ...base, [k]: val });
+            }
+            acc = next;
+        }
+        return acc;
     }
 
     info(id: string) {

@@ -5,6 +5,7 @@ export * from './core/GpuRenderer.js';
 export * from './core/GpuSeeder.js';
 export * from './core/GpuIoSubsystem.js';
 export * from './core/ComputeGraph.js';
+export * from './core/SimulationVerifier.js';
 
 export * from './gpu/HypercubeGPUContext.js';
 

@@ -12,6 +12,7 @@ import {
     packF16x2,
     unpackF16x2
 } from '../../src/index';
+import { SessionManager } from '../../mcp/SessionManager';
 
 const isNativeGpu = process.env.HYPERCUBE_USE_NATIVE === 'true';
 
@@ -1122,5 +1123,82 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         expect(Array.from(probe)).toEqual([4096 + 3000, 15]);
 
         eng.destroy();
+    });
+
+    it('Golden 13: verify (stable + conservation + 2-res convergence + unstable CFL explosion) & MCP sweep on real GPU', async () => {
+        const heatShader = `
+            // @grid 16x16
+            // @ghosts 0
+            // @boundary all periodic
+            // @face u scalar pingpong sync
+            // @param alpha 0.20
+            // @rule init fn init_mode
+            // @rule step fn diffuse
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn init_mode(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let x = f32(id.x) / f32(uniforms.nx);
+                let y = f32(id.y) / f32(uniforms.ny);
+                let cb = select(-1.0, 1.0, ((id.x + id.y) & 1u) == 0u);
+                let v = 1.0 + 0.5 * cos(6.2831853 * x) * cos(6.2831853 * y) + 0.01 * cb;
+                write_u(id.x, id.y, v);
+            }
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn diffuse(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let ix = i32(id.x); let iy = i32(id.y);
+                let c = read_u(id.x, id.y);
+                let lap = read_bc_u(ix - 1, iy) + read_bc_u(ix + 1, iy) + read_bc_u(ix, iy - 1) + read_bc_u(ix, iy + 1) - 4.0 * c;
+                write_u(id.x, id.y, c + get_params().alpha * lap);
+            }
+        `;
+
+        // Part A: Stable alpha = 0.20 (< 0.25) -> conserved mass + 2-resolution convergence (16^2 vs 32^2)
+        const eng = await GpuCoreFactory.build('Golden13_Verify', heatShader, {}, false, context);
+        await eng.initialize('init');
+        const okRes = await eng.verify({
+            face: 'u',
+            steps: 20,
+            checkEvery: 5,
+            conservationTol: 1e-5,
+            compareResolution: { source: heatShader, factor: 2, stepsMultiplier: 4, sampleGrid: 4 }
+        });
+        expect(okRes.stable).toBe(true);
+        expect(okRes.reason).toBe('ok');
+        expect(okRes.conservation?.conserved).toBe(true);
+        expect(okRes.conservation!.relDrift).toBeLessThan(1e-5);
+        expect(okRes.convergence?.fineStable).toBe(true);
+        expect(okRes.convergence!.l2Diff).toBeLessThan(0.05);
+
+        // Part B: Unstable alpha = 0.35 (> 0.25 CFL limit) -> detects exact explosion tick
+        eng.params.set('alpha', 0.35);
+        await eng.initialize('init');
+        const badRes = await eng.verify({ face: 'u', steps: 60, checkEvery: 1, maxAbs: 10 });
+        expect(badRes.stable).toBe(false);
+        expect(['divergence', 'nan', 'inf']).toContain(badRes.reason);
+        expect(badRes.explodedAtTick).toBeDefined();
+        expect(badRes.stepsExecuted).toBeLessThan(60);
+        eng.destroy();
+
+        // Part C: MCP SessionManager.sweep across stable & unstable alpha values on real GPU
+        const sessions = new SessionManager(context);
+        try {
+            const session = await sessions.spawn(heatShader);
+            const sweepOut = await sessions.sweep(session.id, {
+                grid: { alpha: [0.05, 0.15, 0.20, 0.35] },
+                steps: 40,
+                metrics: { faces: ['u'], sums: ['u'], maxAbs: 10 }
+            });
+            expect(sweepOut.runsCount).toBe(4);
+            expect(sweepOut.results[0].stable).toBe(true);
+            expect(sweepOut.results[1].stable).toBe(true);
+            expect(sweepOut.results[2].stable).toBe(true);
+            expect(sweepOut.results[3].stable).toBe(false);
+            // Higher stable diffusivity decays peak amplitude faster
+            expect(sweepOut.results[0].metrics.faces!.u.max).toBeGreaterThan(sweepOut.results[1].metrics.faces!.u.max);
+            expect(sweepOut.results[1].metrics.faces!.u.max).toBeGreaterThan(sweepOut.results[2].metrics.faces!.u.max);
+        } finally {
+            sessions.destroyAll();
+        }
     });
 });

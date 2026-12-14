@@ -8,6 +8,7 @@ import { HypercubeGPUContext } from '../gpu/HypercubeGPUContext';
 import { UniformRing } from '../binding/UniformRing';
 import { DataContract } from '../infrastructure/DataContract';
 import { DirectiveScanner } from '../compiler/DirectiveScanner';
+import { SimulationVerifier } from './SimulationVerifier';
 
 export class GpuCoreFactory {
     public static async build<TParams extends HypercubeParams = any, TFaces = any>(
@@ -141,3 +142,5 @@ export class Hypercube {
 
     public static terminate(): void { this.globalContext = null; }
 }
+
+SimulationVerifier.registerFineBuilder((name, src, overrides, ctx) => GpuCoreFactory.build(name, src, overrides, false, ctx));

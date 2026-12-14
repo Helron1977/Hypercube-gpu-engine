@@ -1,7 +1,7 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { SessionManager, DEFAULT_MCP_READ_MAX_BYTES, HARD_MCP_READ_MAX_BYTES, MAX_MCP_SAMPLE_POINTS, MAX_MCP_WRITE_BYTES } from "./SessionManager.js";
+import { SessionManager, DEFAULT_MCP_READ_MAX_BYTES, HARD_MCP_READ_MAX_BYTES, MAX_MCP_SAMPLE_POINTS, MAX_MCP_SWEEP_RUNS, MAX_MCP_WRITE_BYTES } from "./SessionManager.js";
 
 /**
  * MCP SERVER [v8.0-core]
@@ -157,6 +157,63 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             }
         },
         {
+            name: "hypercube_verify",
+            description: "Vérifie stabilité (NaN/Inf/divergence + pas exact d'explosion), dérive de quantité conservée (masse/énergie) et optionnellement convergence à deux résolutions.",
+            inputSchema: {
+                type: "object",
+                properties: {
+                    engineId: { type: "string" },
+                    face: { type: "string", description: "Nom de la face à vérifier." },
+                    steps: { type: "number", description: "Nombre de pas à exécuter et vérifier." },
+                    component: { type: "number", default: 0 },
+                    checkEvery: { type: "number", description: "Fréquence de contrôle en pas (1 = détection au tick exact)." },
+                    maxAbs: { type: "number", default: 1e6, description: "Seuil de divergence absolue." },
+                    checkConservation: { type: "boolean", default: true },
+                    conservedFace: { type: "string", description: "Face pour le bilan de conservation (défaut: face)." },
+                    conservedGlobal: { type: "string", description: "Global scalaire pour le bilan de conservation (optionnel)." },
+                    conservationTol: { type: "number", description: "Tolérance relative optionnelle sur la dérive." },
+                    compareResolution: {
+                        type: "object",
+                        description: "Test de convergence à résolution fine {factor, stepsMultiplier, sampleGrid, initRule, params}.",
+                        properties: {
+                            factor: { type: "number", default: 2 },
+                            stepsMultiplier: { type: "number", default: 4 },
+                            sampleGrid: { type: "number", default: 4 },
+                            initRule: { type: "string" },
+                            params: { type: "object" }
+                        }
+                    }
+                },
+                required: ["engineId", "face", "steps"]
+            }
+        },
+        {
+            name: "hypercube_sweep",
+            description: `Balayage paramétrique (jusqu'à ${MAX_MCP_SWEEP_RUNS} configurations) retournant uniquement un tableau de métriques scalaires (zéro champ transféré).`,
+            inputSchema: {
+                type: "object",
+                properties: {
+                    engineId: { type: "string" },
+                    runs: { type: "array", items: { type: "object" }, description: "Liste explicite de dictionnaires de paramètres." },
+                    grid: { type: "object", description: "Grille cartésienne { paramName: [v1, v2, ...] }." },
+                    steps: { type: "number", description: "Nombre de pas par configuration." },
+                    initRule: { type: "string", description: "Règle d'initialisation GPU entre runs (défaut: 'init', sinon snapshot initial)." },
+                    metrics: {
+                        type: "object",
+                        description: "Métriques scalaires à collecter : {faces, sums, globals, samples, maxAbs}.",
+                        properties: {
+                            faces: { type: "array", items: { type: "string" } },
+                            sums: { type: "array", items: { type: "string" } },
+                            globals: { type: "array", items: { type: "string" } },
+                            samples: { type: "array", items: { type: "object" } },
+                            maxAbs: { type: "number" }
+                        }
+                    }
+                },
+                required: ["engineId", "steps", "metrics"]
+            }
+        },
+        {
             name: "hypercube_info",
             description: "Détails techniques (tick, batched, storageMode, topologie, faces, globals, rules, directives).",
             inputSchema: {
@@ -247,6 +304,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         if (name === "hypercube_sample") {
             const res = await sessions.sample(engineId, a.faceName, a.points, a.component ?? 0);
+            return { content: [{ type: "text", text: JSON.stringify(res) }] };
+        }
+
+        if (name === "hypercube_verify") {
+            const res = await sessions.verify(engineId, {
+                face: a.face,
+                steps: a.steps,
+                component: a.component,
+                checkEvery: a.checkEvery,
+                maxAbs: a.maxAbs,
+                checkConservation: a.checkConservation,
+                conservedFace: a.conservedFace,
+                conservedGlobal: a.conservedGlobal,
+                conservationTol: a.conservationTol,
+                compareResolution: a.compareResolution
+            });
+            return { content: [{ type: "text", text: JSON.stringify(res) }] };
+        }
+
+        if (name === "hypercube_sweep") {
+            const res = await sessions.sweep(engineId, {
+                runs: a.runs,
+                grid: a.grid,
+                steps: a.steps,
+                initRule: a.initRule,
+                metrics: a.metrics || {}
+            });
             return { content: [{ type: "text", text: JSON.stringify(res) }] };
         }
 
