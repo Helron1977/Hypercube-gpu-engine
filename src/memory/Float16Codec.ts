@@ -7,19 +7,36 @@ const _u32Arr = new Uint32Array(_f32Arr.buffer);
 export function floatToHalf(val: number): number {
     _f32Arr[0] = val;
     const x = _u32Arr[0];
-    const sign = (x >> 16) & 0x8000;
-    const exp = ((x >> 23) & 0xff) - 127 + 15;
+    const sign = (x >>> 16) & 0x8000;
+    let exp = ((x >>> 23) & 0xff) - 127 + 15;
     let mant = x & 0x007fffff;
 
     if (exp <= 0) {
         if (exp < -10) return sign;
-        mant = (mant | 0x00800000) >> (1 - exp);
-        return sign | ((mant + 0x00001000) >> 13);
+        const shift = 14 - exp;
+        const fullMant = mant | 0x00800000;
+        const halfBit = 1 << (shift - 1);
+        const rem = fullMant & ((1 << shift) - 1);
+        let halfMant = fullMant >>> shift;
+        if (rem > halfBit || (rem === halfBit && (halfMant & 1) !== 0)) {
+            halfMant += 1;
+        }
+        return sign | halfMant;
     }
     if (exp >= 31) {
         return sign | 0x7c00 | (mant ? 0x0200 : 0);
     }
-    return sign | (exp << 10) | ((mant + 0x00001000) >> 13);
+    const rem = mant & 0x1fff;
+    let halfMant = mant >>> 13;
+    if (rem > 0x1000 || (rem === 0x1000 && (halfMant & 1) !== 0)) {
+        halfMant += 1;
+        if (halfMant === 0x0400) {
+            halfMant = 0;
+            exp += 1;
+            if (exp >= 31) return sign | 0x7c00;
+        }
+    }
+    return sign | (exp << 10) | halfMant;
 }
 
 /**

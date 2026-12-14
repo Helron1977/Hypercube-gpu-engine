@@ -11,7 +11,7 @@
 - **Workgroup & Compiler Polish**: Default 2D workgroups capped at `16x16` (256 threads) matching raw WGSL bandwidth; exact WGSL line/column remapping; `engine.use()` hot-reload invalidation; complete removal of legacy v7 aliases.
 
 ### Verification
-- 33 headless unit/directive/stress suites (161 tests) + 17 native Dawn WebGPU E2E tests (including 2D 5-point heat equation golden tests vs CPU reference for both `ghosts=1 sharded 2x2` and `ghosts=0 inline`).
+- 33 headless unit/directive/stress suites (161 tests) + 22 native Dawn WebGPU tests (`tests/gpu/golden_gpu_vs_cpu.test.ts` [5 GPU-vs-CPU golden tests: 2D halo sharded, 2D inline, 3D 7-pt, `f16x2`, 3D > 2 GB auto-sharded `512³` = `2.32 GB` VRAM] + 17 E2E tests in `tests/directives/EndToEndSimulation.test.ts`).
 
 ## [7.0.0-core] - 2026-04-03
 ### Architectural Refactor

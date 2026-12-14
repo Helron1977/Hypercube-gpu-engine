@@ -78,5 +78,13 @@ describe('Lot V8.3 — Typed Faces: f16/f16x2/f16x4 (Universal pack2x16float) & 
         const [z0, z1] = unpackF16x2(packF16x2(0, 0));
         expect(z0).toBe(0);
         expect(z1).toBe(0);
+
+        // Mantissa rounding carry into odd exponent (e.g. 0.4999 -> 0.5, NOT 0.25)
+        const [c0, c1] = unpackF16x2(packF16x2(0.4999, -0.4999));
+        expect(c0).toBe(0.5);
+        expect(c1).toBe(-0.5);
+        const [c2, c3] = unpackF16x2(packF16x2(1.9999, 65536));
+        expect(c2).toBe(2.0);
+        expect(c3).toBe(Infinity);
     });
 });

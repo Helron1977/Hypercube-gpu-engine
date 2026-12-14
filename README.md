@@ -37,8 +37,16 @@ engine.destroy();
 ## Tooling
 - `npm run build`: Vite library bundle + TypeScript declarations (`tsconfig.build.json`).
 - `npm test`: Full headless Vitest suite (unit, directives, stress).
-- `npm run test:gpu`: Native Dawn WebGPU E2E certification suite (requires real GPU).
+- `npm run test:golden`: Dedicated Golden GPU vs CPU reference suite (`tests/gpu/golden_gpu_vs_cpu.test.ts` — 2D halo, 2D inline, 3D 7-pt, `f16x2`, 3D > 2 GB sharded).
+- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden certification suite (requires real GPU).
 - `npm run build:mcp`: esbuild production bundle for the MCP server (`dist/mcp_bundle.min.js`).
+
+## Verified Hardware Reference (RTX 2080, Dawn Native)
+- **2D 5-pt `f32` `2048²` (`ghosts=0`)**: `0.123 ms/step` (`272 GB/s`, matching raw WGSL `0.132 ms`).
+- **2D 5-pt `f16x2` `2048²`**: `0.129 ms/step` (`521 GB/s` f32-equivalent).
+- **3D 7-pt `f32` `128³` (`ghosts=0`)**: `0.083 ms/step` (`203 GB/s`, vs raw WGSL `0.097 ms`).
+- **3D > 2 GB auto-sharded (`512³`, 2 ping-pong `f32` faces = `2.32 GB` > `maxBufferSize=2.15 GB`, `8 × 276 MiB` chunks, `ghosts=1`)**: `20.38 ms/step` (`113.7 GB/s`), `sumField` exact (`relErr = 0`), `hasHostMirror = false`.
+- **In-loop 2-pass GPU reduction (`2048²`)**: `0.112 ms/step` (`1D 256` threads + `256`-thread deterministic finalize).
 
 ## Documentation
 - [Architecture Specification](./docs/ARCHITECTURE.md)
