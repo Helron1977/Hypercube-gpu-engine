@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Hypercube v8.0 — Browser WebGPU Smoke Test (Golden 1 &amp; 2)</title>
+  <style>
+    body { font-family: monospace; background: #0d1117; color: #e6edf3; padding: 24px; }
+    pre { background: #161b22; border: 1px solid #30363d; padding: 16px; border-radius: 6px; white-space: pre-wrap; }
+    .pass { color: #3fb950; font-weight: bold; }
+    .fail { color: #f85149; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <h1>Hypercube v8.0 — Browser WebGPU Smoke Test</h1>
+  <div id="status">RUNNING...</div>
+  <pre id="log"></pre>
+
+  <script type="module">
+    import {
+      HypercubeGPUContext,
+      DataContract,
+      VirtualGrid,
+      ParityManager,
+      MasterBuffer,
+      UniformRing,
+      GpuDispatcher,
+      GpuEngine
+    } from '/dist/hypercube-gpu-core.js';
+
+    const logEl = document.getElementById('log');
+    const statusEl = document.getElementById('status');
+    const log = (msg) => { logEl.textContent += msg + '\n'; };
+
+    async function run() {
+      if (!navigator.gpu) throw new Error('navigator.gpu unavailable in this browser');
+      const ctx = new HypercubeGPUContext();
+      await ctx.initialize();
+      const info = ctx.adapter?.info || {};
+      const L = ctx.device.limits;
+      log(`Browser Adapter: vendor=${info.vendor || 'n/a'} arch=${info.architecture || 'n/a'} device=${info.device || 'n/a'} desc=${info.description || 'n/a'}`);
+      log(`Browser Limits: maxBufferSize=${L.maxBufferSize} (${(L.maxBufferSize / 1e6).toFixed(1)} MB), maxStorageBufferBindingSize=${L.maxStorageBufferBindingSize} (${(L.maxStorageBufferBindingSize / 1e6).toFixed(1)} MB), isMock=${ctx.isMock}`);
+      if (ctx.isMock) throw new Error('Expected real browser WebGPU device, got mock');
+
+      // --- Golden 1: 2D sharded 2x2, ghosts=1, dirichlet X + periodic Y, ODD 21 steps + 256-th GPU reduce ---
+      {
+        const NX = 32, NY = 32, ALPHA = 0.2, STEPS = 21;
+        const descriptor = {
+          name: 'BrowserGolden1', version: '8.0',
+          faces: [{ name: 'u', type: 'scalar', isSynchronized: true, isPingPong: true }],
+          globals: [{ name: 'totalHeat', type: 'f32', count: 1 }],
+          rules: [{ type: 'heat', entryPoint: 'main', source: '' }],
+          workflow: [
+            { type: 'compute', name: 'heat_step', kernel: 'heat' },
+            { type: 'sync', name: 'halo_sync' },
+            { type: 'reduce', name: 'sum_heat', face: 'u', targetGlobal: 'totalHeat' }
+          ],
+          requirements: { ghostCells: 1, pingPong: true, is3D: false }
+        };
+        const config = {
+          dimensions: { nx: NX, ny: NY, nz: 1 },
+          chunks: { x: 2, y: 2, z: 1 },
+          storageMode: 'sharded',
+          boundaries: {
+            left: { role: 'dirichlet', value: 1.0 },
+            right: { role: 'dirichlet', value: 0.25 },
+            top: { role: 'periodic' },
+            bottom: { role: 'periodic' }
+          },
+          params: { alpha: ALPHA },
+          engine: 'BrowserGolden1'
+        };
+        const contract = new DataContract(descriptor);
+        const vGrid = new VirtualGrid(config, descriptor, contract);
+        const parity = new ParityManager(contract);
+        const buffer = new MasterBuffer(vGrid, parity, ctx, { storageMode: 'sharded' });
+        const uniforms = new UniformRing(vGrid, buffer, parity, ctx.device);
+        const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, ctx);
+        const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, ctx);
+
+        await eng.use({
+          heat: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+  let x = i32(id.x); let y = i32(id.y);
+  let c = read_u(id.x, id.y);
+  let n = read_bc_u(x - 1, y) + read_bc_u(x + 1, y) + read_bc_u(x, y - 1) + read_bc_u(x, y + 1);
+  write_u(id.x, id.y, c + get_params().alpha * (n - 4.0 * c));
+}`
+        });
+
+        const init = new Float32Array(NX * NY);
+        for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+          init[y * NX + x] = Math.fround(0.5 + 0.35 * Math.sin(x * 0.31) * Math.cos(y * 0.27) + (x === 15 && y === 16 ? 2.5 : 0.0));
+        }
+        let cpuCur = new Float32Array(init), cpuNext = new Float32Array(NX * NY);
+        const sampleCpu = (arr, x, y) => x < 0 ? 1.0 : x >= NX ? 0.25 : arr[(((y % NY) + NY) % NY) * NX + x];
+        for (let s = 0; s < STEPS; s++) {
+          for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+            const c = cpuCur[y * NX + x];
+            const n = sampleCpu(cpuCur, x - 1, y) + sampleCpu(cpuCur, x + 1, y) + sampleCpu(cpuCur, x, y - 1) + sampleCpu(cpuCur, x, y + 1);
+            cpuNext[y * NX + x] = Math.fround(c + Math.fround(ALPHA * Math.fround(n - 4.0 * c)));
+          }
+          [cpuCur, cpuNext] = [cpuNext, cpuCur];
+        }
+        let cpuSum = 0; for (let i = 0; i < cpuCur.length; i++) cpuSum += cpuCur[i];
+
+        await eng.writeFace('u', init);
+        await eng.step(STEPS);
+        const gpuField = await eng.readFace('u');
+        const gpuTotal = (await eng.io.readGlobal('totalHeat'))[0];
+
+        let maxAbsErr = 0;
+        for (let i = 0; i < NX * NY; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
+        const relSumErr = Math.abs(gpuTotal - cpuSum) / Math.abs(cpuSum);
+        log(`Golden 1 (2D sharded 2x2 ghosts=1, 21 steps): maxAbsErr=${maxAbsErr.toExponential(3)} relSumErr=${relSumErr.toExponential(3)} hasHostMirror=${eng.buffer.hasHostMirror}`);
+        eng.destroy();
+        if (maxAbsErr >= 1e-5 || relSumErr >= 1e-5 || eng.buffer.hasHostMirror) throw new Error('Golden 1 failed tolerance');
+      }
+
+      // --- Golden 2: 2D ghosts=0 inline read_bc, periodic X + dirichlet Y, ODD 19 steps + 1D linear reduce & sumField ---
+      {
+        const NX = 32, NY = 32, ALPHA = 0.2, STEPS = 19;
+        const descriptor = {
+          name: 'BrowserGolden2', version: '8.0',
+          faces: [{ name: 'u', type: 'scalar', isSynchronized: false, isPingPong: true }],
+          globals: [{ name: 'totalHeat', type: 'f32', count: 1 }],
+          rules: [{ type: 'heat', entryPoint: 'main', source: '' }],
+          workflow: [
+            { type: 'compute', name: 'heat_step', kernel: 'heat' },
+            { type: 'reduce', name: 'sum_heat', face: 'u', targetGlobal: 'totalHeat' }
+          ],
+          requirements: { ghostCells: 0, pingPong: true, is3D: false }
+        };
+        const config = {
+          dimensions: { nx: NX, ny: NY, nz: 1 },
+          chunks: { x: 1, y: 1, z: 1 },
+          boundaries: {
+            left: { role: 'periodic' },
+            right: { role: 'periodic' },
+            top: { role: 'dirichlet', value: 0.75 },
+            bottom: { role: 'dirichlet', value: 0.1 }
+          },
+          params: { alpha: ALPHA },
+          engine: 'BrowserGolden2'
+        };
+        const contract = new DataContract(descriptor);
+        const vGrid = new VirtualGrid(config, descriptor, contract);
+        const parity = new ParityManager(contract);
+        const buffer = new MasterBuffer(vGrid, parity, ctx);
+        const uniforms = new UniformRing(vGrid, buffer, parity, ctx.device);
+        const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, ctx);
+        const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, ctx);
+
+        await eng.use({
+          heat: `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+  let x = i32(id.x); let y = i32(id.y);
+  let c = read_u(id.x, id.y);
+  let n = read_bc_u(x - 1, y) + read_bc_u(x + 1, y) + read_bc_u(x, y - 1) + read_bc_u(x, y + 1);
+  write_u(id.x, id.y, c + get_params().alpha * (n - 4.0 * c));
+}`
+        });
+
+        const init = new Float32Array(NX * NY);
+        for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+          init[y * NX + x] = Math.fround(0.4 + 0.3 * Math.cos(x * 0.25) * Math.sin(y * 0.33));
+        }
+        let cpuCur = new Float32Array(init), cpuNext = new Float32Array(NX * NY);
+        const sampleCpu = (arr, x, y) => y < 0 ? 0.75 : y >= NY ? 0.1 : arr[y * NX + (((x % NX) + NX) % NX)];
+        for (let s = 0; s < STEPS; s++) {
+          for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+            const c = cpuCur[y * NX + x];
+            const n = sampleCpu(cpuCur, x - 1, y) + sampleCpu(cpuCur, x + 1, y) + sampleCpu(cpuCur, x, y - 1) + sampleCpu(cpuCur, x, y + 1);
+            cpuNext[y * NX + x] = Math.fround(c + Math.fround(ALPHA * Math.fround(n - 4.0 * c)));
+          }
+          [cpuCur, cpuNext] = [cpuNext, cpuCur];
+        }
+        let cpuSum = 0; for (let i = 0; i < cpuCur.length; i++) cpuSum += cpuCur[i];
+
+        await eng.writeFace('u', init);
+        await eng.step(STEPS);
+        const gpuField = await eng.readFace('u');
+        const gpuTotal = (await eng.io.readGlobal('totalHeat'))[0];
+        const gpuSumField = await eng.sumField('u');
+
+        let maxAbsErr = 0;
+        for (let i = 0; i < NX * NY; i++) maxAbsErr = Math.max(maxAbsErr, Math.abs(gpuField[i] - cpuCur[i]));
+        const relTotalErr = Math.abs(gpuTotal - cpuSum) / Math.abs(cpuSum);
+        const relSumErr = Math.abs(gpuSumField - cpuSum) / Math.abs(cpuSum);
+        log(`Golden 2 (2D ghosts=0 inline, 19 steps): maxAbsErr=${maxAbsErr.toExponential(3)} relTotalErr=${relTotalErr.toExponential(3)} relSumFieldErr=${relSumErr.toExponential(3)}`);
+        eng.destroy();
+        if (maxAbsErr >= 1e-5 || relTotalErr >= 1e-5 || relSumErr >= 1e-6) throw new Error('Golden 2 failed tolerance');
+      }
+
+      statusEl.textContent = 'STATUS: PASS (Golden 1 & Golden 2 verified in browser WebGPU)';
+      statusEl.className = 'pass';
+    }
+
+    run().catch(err => {
+      statusEl.textContent = 'STATUS: FAIL';
+      statusEl.className = 'fail';
+      log('ERROR: ' + (err?.stack || err));
+    });
+  </script>
+</body>
+</html>

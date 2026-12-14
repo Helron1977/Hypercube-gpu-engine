@@ -35,8 +35,9 @@ All compute shaders compiled by `KernelCompiler` share the Group 0 layout:
   - **Zero-Ghost Inline Accessors (`ghosts === 0`)**: `WgslInlineBoundaryBlock` emits branchless/compact `read_bc_<face>(ix, iy[, iz])` directly in the compute shader.
 - **`wall` vs `neumann`**: `wall` applies antisymmetric reflection (`factor = -1`, intended for no-slip velocity); zero-flux scalar fields (density, pressure) must use `neumann 0` or `symmetry` (`factor = +1`).
 
-## 5. Deterministic 2-Pass GPU Reduction (`Reduction`)
+## 5. Same-GPU Deterministic 2-Pass Reduction (`Reduction`)
 
 - **Pass 1**: Default sum kernels (`Reduction.buildDefaultSumKernel`) run 1D `@workgroup_size(256, 1, 1)` with 8 coalesced elements per thread (`dispatch: { mode: 'flat1d', elementsPerThread: 8 }`, no magic comment protocol), writing per-workgroup partial sums into `reduction_partials`.
-- **Pass 2 (In-Loop `targetGlobal`)**: `FINALIZE_REDUCE_WGSL` (`@workgroup_size(256)` deterministic SRAM binary tree, zero atomics) writes directly into `gpuGlobalBuffer` inside the same batched `GPUCommandEncoder` (zero GPU→CPU→GPU round-trip).
-- **On-Demand Host Readback (`sumField`)**: Maps `partials` once and sums in IEEE-754 `Float64Array` on CPU for bit-exact reproducibility.
+- **Pass 2 (In-Loop `targetGlobal`)**: `FINALIZE_REDUCE_WGSL` (`@workgroup_size(256)` fixed-order SRAM binary tree, zero atomics) writes directly into `gpuGlobalBuffer` inside the same batched `GPUCommandEncoder` (zero GPU→CPU→GPU round-trip).
+- **On-Demand Host Readback (`sumField`)**: Maps `partials` once and sums in IEEE-754 `Float64Array` on CPU.
+- **Determinism Scope**: Reproducible bit-for-bit across runs on the same GPU/driver; cross-vendor GPU bit-exactness is not guaranteed due to driver FMA/rounding differences.

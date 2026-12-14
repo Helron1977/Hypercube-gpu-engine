@@ -102,10 +102,37 @@ export class GpuDispatcher {
     }
 
     public async dispatchOneShot(source: string, name: string, overrides?: HypercubeParams): Promise<void> {
-        await this.prepareEnvironment(0, { [name]: source }, overrides);
+        const faces = this.dataContract.getFaceMappings();
+        const rules = this.dataContract.rules.length > 0 ? this.dataContract.rules : [{ type: name }];
+        this.uniforms.sync(this.parityManager.currentTick, rules, faces, overrides);
         const pipeline = await this.getPipeline(name, source);
         const enc = this.device.createCommandEncoder({ label: `oneshot_${name}` });
-        this.recordPassExecution(enc, pipeline, 0);
+        const pass = enc.beginComputePass({ label: `oneshot_pass_${name}` });
+        pass.setPipeline(pipeline.pipeline);
+        const metaList = this.uniforms.getMetadata();
+        const uBuf = this.uniforms.getUniformBuffer()!;
+        const uStride = this.uniforms.getBytesPerChunkAligned();
+        const layout = pipeline.pipeline.getBindGroupLayout(0);
+        for (const vChunk of this.vGrid.chunks) {
+            const meta = metaList[vChunk.uid];
+            const entries: GPUBindGroupEntry[] = [
+                { binding: 4, resource: { buffer: uBuf, offset: meta.uniformOffset, size: uStride } }
+            ];
+            if (meta.dataSize > 0 && this.buffer.gpuBuffer) {
+                const slice = this.buffer.getChunkBuffer(vChunk.uid);
+                entries.push({ binding: 0, resource: { buffer: slice.buffer, offset: slice.offset, size: slice.size } });
+            }
+            if (pipeline.usesAtomics && this.buffer.gpuAtomicBuffer && meta.atomicDataSize > 0) {
+                entries.push({ binding: 1, resource: { buffer: this.buffer.gpuAtomicBuffer, offset: this.buffer.atomicOffset + meta.atomicDataOffset, size: meta.atomicDataSize } });
+            }
+            if (pipeline.usesGlobals && this.buffer.gpuGlobalBuffer && this.buffer.globalBufferSize > 0) {
+                entries.push({ binding: 3, resource: { buffer: this.buffer.gpuGlobalBuffer, offset: this.buffer.globalOffset, size: this.buffer.globalBufferSize } });
+            }
+            pass.setBindGroup(0, this.device.createBindGroup({ layout, entries }));
+            const d = vChunk.localDimensions;
+            pass.dispatchWorkgroups(Math.ceil(d.nx / this.workgroupSize.x), Math.ceil(d.ny / this.workgroupSize.y), Math.ceil((d.nz || 1) / this.workgroupSize.z));
+        }
+        pass.end();
         this.device.queue.submit([enc.finish()]);
     }
 
