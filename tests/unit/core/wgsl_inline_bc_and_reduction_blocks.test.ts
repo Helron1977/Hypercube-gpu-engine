@@ -160,5 +160,34 @@ describe('High-ROI WebGPU Optimizations Certification (TDD)', () => {
 
             engine.destroy();
         });
+
+        it('should emit multi-component 3D read_bc_f(ix, iy, iz, d) for both ghosts>0 and ghosts=0 inline', () => {
+            const compiler = new KernelCompiler();
+            const layout = createUniformLayout(8, 16);
+            const faces: any[] = [{ name: 'f', type: 'scalar', isPingPong: true, requiresSync: true, pointerOffset: 0, numSlots: 2, numComponents: 19 }];
+            const src = `
+                @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+                fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                    write_f(id.x, id.y, id.z, 0u, read_bc_f(i32(id.x) - 1, i32(id.y), i32(id.z) + 1, 0u));
+                }
+            `;
+
+            const resGhosts = compiler.compile(
+                'MultiComp3DGhosts', src, faces, layout, [], [], { x: 4, y: 4, z: 4 }, true, false, 'Simulation', 'main',
+                { strideRow: 10, sliceSize: 100, strideFace: 1000, ghosts: 1, nx: 8, ny: 8, nz: 8, isMonoChunk: false, boundaries: { all: { role: 'periodic' } } }
+            );
+            expect(resGhosts.code).toContain('fn read_bc_f(ix: i32, iy: i32, iz: i32, d: u32) -> f32');
+            expect(resGhosts.code).toContain('(uniforms.faces[0u][0u] + d) * HYPERCUBE_STRIDE_FACE + off');
+            expect(() => new WgslReflect(resGhosts.code)).not.toThrow();
+
+            const resInline = compiler.compile(
+                'MultiComp3DInline', src, faces, layout, [], [], { x: 4, y: 4, z: 4 }, true, false, 'Simulation', 'main',
+                { strideRow: 8, sliceSize: 64, strideFace: 512, ghosts: 0, nx: 8, ny: 8, nz: 8, isMonoChunk: true, boundaries: { all: { role: 'periodic' } } }
+            );
+            expect(resInline.code).toContain('fn read_bc_f(ix: i32, iy: i32, iz: i32, d: u32) -> f32');
+            expect(resInline.code).toContain('(u32(iz) & 7u) * HYPERCUBE_SLICE_SIZE');
+            expect(resInline.code).toContain('(uniforms.faces[0u][0u] + d) * HYPERCUBE_STRIDE_FACE + off');
+            expect(() => new WgslReflect(resInline.code)).not.toThrow();
+        });
     });
 });

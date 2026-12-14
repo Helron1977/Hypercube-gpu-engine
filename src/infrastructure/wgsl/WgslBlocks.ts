@@ -327,12 +327,15 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
             const isF16x4 = f.type === 'f16x4';
             const isU32 = f.type === 'u32';
             const isI32 = f.type === 'i32';
-            if (!isF16x2 && !isF16x4 && (f.numComponents || 1) > 1) continue;
+            const isMultiComp = !isF16x2 && !isF16x4 && !isU32 && !isI32 && (f.numComponents || 1) > 1;
 
             const ptr = faceSlotExpr(f.pointerOffset);
+            const fnSig = isMultiComp ? `${sig}, d: u32` : sig;
             const ret = isF16x2 ? 'vec2<f32>' : isF16x4 ? 'vec4<f32>' : isU32 ? 'u32' : isI32 ? 'i32' : 'f32';
             const decode = (cell: string, affine: boolean): string => {
-                const r0 = `main_pipe[${ptr} * ${sf} + ${cell}]`;
+                const r0 = isMultiComp
+                    ? `main_pipe[(${ptr} + d) * ${sf} + ${cell}]`
+                    : `main_pipe[${ptr} * ${sf} + ${cell}]`;
                 if (isF16x2) { const u = `unpack2x16float(bitcast<u32>(${r0}))`; return affine ? `${u} * factor + vec2<f32>(bias)` : u; }
                 if (isF16x4) {
                     const lo = `unpack2x16float(bitcast<u32>(${r0}))`;
@@ -346,7 +349,7 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
 
             if (!zeroGhost) {
                 const off = is3D ? `u32(iz + g) * ${ss} + u32(iy + g) * ${sr} + u32(ix + g)` : `u32(iy + g) * ${sr} + u32(ix + g)`;
-                lines.push(`fn read_bc_${f.name}(${sig}) -> ${ret} {\n    let g = i32(${gE});\n    let off = ${off};\n    return ${decode('off', false)};\n}`);
+                lines.push(`fn read_bc_${f.name}(${fnSig}) -> ${ret} {\n    let g = i32(${gE});\n    let off = ${off};\n    return ${decode('off', false)};\n}`);
                 continue;
             }
 
@@ -362,7 +365,7 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
             if (allPer) {
                 const wrapU = (c: string, n: number) => isPow2(n) ? `u32(${c}) & ${n - 1}u` : `u32(((${c} % ${n}) + ${n}) % ${n})`;
                 const off = is3D ? `(${wrapU('iz', nz)}) * ${ss} + (${wrapU('iy', ny)}) * ${sr} + (${wrapU('ix', nx)})` : `(${wrapU('iy', ny)}) * ${sr} + (${wrapU('ix', nx)})`;
-                lines.push(`fn read_bc_${f.name}(${sig}) -> ${ret} {\n    let off = ${off};\n    return ${decode('off', false)};\n}`);
+                lines.push(`fn read_bc_${f.name}(${fnSig}) -> ${ret} {\n    let off = ${off};\n    return ${decode('off', false)};\n}`);
             } else {
                 const body = [
                     `    var rx = ix; var ry = iy;${is3D ? ' var rz = iz;' : ''}`,
@@ -375,7 +378,7 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
                     `    let off = ${is3D ? `u32(rz) * ${ss} + ` : ''}u32(ry) * ${sr} + u32(rx);`,
                     `    return ${decode('off', true)};`
                 ].join('\n');
-                lines.push(`fn read_bc_${f.name}(${sig}) -> ${ret} {\n${body}\n}`);
+                lines.push(`fn read_bc_${f.name}(${fnSig}) -> ${ret} {\n${body}\n}`);
             }
         }
         this.code = lines.join('\n\n');

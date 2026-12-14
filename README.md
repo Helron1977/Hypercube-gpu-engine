@@ -39,8 +39,8 @@ engine.destroy();
 ## Tooling
 - `npm run build`: Vite library bundle + TypeScript declarations (`tsconfig.build.json`).
 - `npm test`: Full headless Vitest suite (unit, directives, stress).
-- `npm run test:golden`: Dedicated Golden GPU vs CPU reference suite (`tests/gpu/golden_gpu_vs_cpu.test.ts` — 10 tests: odd-step 2D halo sharded, 2D inline, 3D 7-pt, `f16x2` RNE over 101 steps, 3D > 2 GB halo across 8 chunk seams + 3D periodic wrap, random float reduce, `wall`/`neumann`/`symmetry`/`absorbing` + `ghosts=2` + uneven chunks, 9-pt diagonal `wall × periodic`, 144 M-cell `wgY > 1` 1D reduction, and 3D `32³` sharded `maxDispatchZ=1` halo grid-stride loop).
-- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden certification suite (27 GPU tests, requires real GPU).
+- `npm run test:golden`: Dedicated Golden GPU vs CPU reference suite (`tests/gpu/golden_gpu_vs_cpu.test.ts` — 11 tests: odd-step 2D halo sharded, 2D inline, 3D 7-pt, `f16x2` RNE over 101 steps, 3D > 2 GB halo across 8 chunk seams + 3D periodic wrap, random float reduce, `wall`/`neumann`/`symmetry`/`absorbing` + `ghosts=2` + uneven chunks, 9-pt diagonal `wall × periodic`, 144 M-cell `wgY > 1` 1D reduction, 3D `32³` sharded `maxDispatchZ=1` halo grid-stride loop, and physically validated 3D LBM D3Q19 pull-streaming + BGK vs CPU, mass/momentum conservation & analytical shear-wave viscosity decay).
+- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden certification suite (28 GPU tests, requires real GPU).
 - `npm run test:browser`: Automated headless Chrome WebGPU smoke test (`scripts/test_browser.mjs` → `tests/gpu/browser_smoke.html` loading `/dist/hypercube-gpu-core.js`: Golden 1, Golden 2, `f16x2` RNE 101 steps with `shader-f16=false`, and 3D `sharded 2×2×2`).
 - `npm run build:mcp`: esbuild production bundle for the MCP server (`dist/mcp_bundle.min.js`).
 
@@ -52,6 +52,8 @@ engine.destroy();
   - 1-pt baseline (`ghosts=0`, no stencil, no halo, `2.15 GB/step` R+W): **`5.83 ms/step`** (`368 GB/s`, 82 % of peak).
   - 7-pt stencil (`ghosts=1`) without halo sync (`compute7ptOnly`): **`~8–9.6 ms/step`**.
   - 7-pt stencil (`ghosts=1`) + 3D halo (`wg.z`-parallelized 256-thread halo): **`9.74 ms/step`** (**`220 GB/s`** useful traffic, 49 % of peak; isolated `syncAll = 2.19 ms/step` ≈ `22 %` of step time; `×1.67` vs the `ghosts=0` 1-pt baseline).
+- **3D > 2 GB real solver — LBM D3Q19 (`256³` × 19 ping-pong `f32` populations = `2.96 GB` allocated > `maxBufferSize=2.15 GB`, auto-sharded `2×2×2`, `ghosts=1`, no mono-chunk baseline possible)**:
+  - Exact pull-streaming + BGK kernel validated in Golden 11 (`2.55 GB/step` R+W, mass conservation `relErr <= 1.2e-7` verified on `256³`, `hasHostMirror=false`): **`17.8 ms/step`** (**`0.94 GLUPS`**, **`143 GB/s`** useful traffic, 32 % of peak; isolated `syncAll = 4.16 ms/step` ≈ `23 %` of step time synchronizing all 19 components — selective 5-component face sync is not yet implemented).
 - **In-loop 2-pass GPU reduction (`2048²`)**: `0.112 ms/step` (`1D 256` threads + `256`-thread fixed-order finalize).
 - **Determinism scope**: Bit-exact across repeated runs on the **same GPU/driver** (fixed tree reduction order, no atomics). Cross-GPU bit-exactness is not guaranteed (FMA contraction and rounding may differ across drivers/vendors).
 - **Browser verification**: Automated via `npm run test:browser` in headless Chrome WebGPU (`vendor=nvidia, arch=turing`, `maxBufferSize=2147.5 MB`, `shader-f16=false`): Golden 1 (`maxAbsErr=1.19e-7`), Golden 2 (`maxAbsErr=5.96e-8`), `f16x2` RNE 101 steps (`maxErr=0.0`), and 3D `sharded 2×2×2` (`maxAbsErr=2.38e-7`, `hasHostMirror=false`), 0 console errors. Not yet verified on Intel/AMD/Apple GPUs.

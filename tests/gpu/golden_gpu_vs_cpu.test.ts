@@ -881,4 +881,186 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         eng.destroy();
     });
+
+    it('11. Real 3D LBM D3Q19 (pull-streaming + BGK collision) on sharded 2x2x2 (16^3, ghosts=1, ODD 15 steps): matches CPU across all 19 populations, conserves mass & momentum, and matches analytical shear-wave viscosity decay', async () => {
+        const N = 16, N2 = N * N, N3 = N * N * N, STEPS = 15, OMEGA = 1.2;
+        const CX = [0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0];
+        const CY = [0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1];
+        const CZ = [0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1];
+        const W  = [1 / 3, 1 / 18, 1 / 18, 1 / 18, 1 / 18, 1 / 18, 1 / 18,
+                    1 / 36, 1 / 36, 1 / 36, 1 / 36, 1 / 36, 1 / 36, 1 / 36, 1 / 36, 1 / 36, 1 / 36, 1 / 36, 1 / 36];
+
+        const d3q19Wgsl = `
+const D3Q19_CX = array<i32, 19>(0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0);
+const D3Q19_CY = array<i32, 19>(0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1);
+const D3Q19_CZ = array<i32, 19>(0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1);
+const D3Q19_W  = array<f32, 19>(
+    0.3333333432674408,
+    0.0555555559694767, 0.0555555559694767, 0.0555555559694767, 0.0555555559694767, 0.0555555559694767, 0.0555555559694767,
+    0.02777777798473835, 0.02777777798473835, 0.02777777798473835, 0.02777777798473835,
+    0.02777777798473835, 0.02777777798473835, 0.02777777798473835, 0.02777777798473835,
+    0.02777777798473835, 0.02777777798473835, 0.02777777798473835, 0.02777777798473835
+);
+
+@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+    let x = i32(id.x); let y = i32(id.y); let z = i32(id.z);
+    let omega = get_params().omega;
+
+    var f: array<f32, 19>;
+    var rho: f32 = 0.0;
+    var ux: f32 = 0.0;
+    var uy: f32 = 0.0;
+    var uz: f32 = 0.0;
+
+    // Pull-streaming across all 19 lattice velocities (faces + 12 diagonal edges via 3D halos)
+    for (var q: u32 = 0u; q < 19u; q = q + 1u) {
+        let fq = read_bc_f(x - D3Q19_CX[q], y - D3Q19_CY[q], z - D3Q19_CZ[q], q);
+        f[q] = fq;
+        rho = rho + fq;
+        ux = ux + fq * f32(D3Q19_CX[q]);
+        uy = uy + fq * f32(D3Q19_CY[q]);
+        uz = uz + fq * f32(D3Q19_CZ[q]);
+    }
+    let invRho = 1.0 / rho;
+    ux = ux * invRho; uy = uy * invRho; uz = uz * invRho;
+    let uu = ux * ux + uy * uy + uz * uz;
+
+    // BGK collision
+    for (var q: u32 = 0u; q < 19u; q = q + 1u) {
+        let cu = f32(D3Q19_CX[q]) * ux + f32(D3Q19_CY[q]) * uy + f32(D3Q19_CZ[q]) * uz;
+        let feq = D3Q19_W[q] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * uu);
+        write_f(id.x, id.y, id.z, q, f[q] + omega * (feq - f[q]));
+    }
+}`;
+
+        const descriptor: any = {
+            name: 'GoldenD3Q19Sharded',
+            version: '8.0',
+            faces: [{ name: 'f', type: 'scalar', isSynchronized: true, isPingPong: true, numComponents: 19 }],
+            rules: [{ type: 'lbm', entryPoint: 'main', source: '' }],
+            requirements: { ghostCells: 1, pingPong: true, is3D: true }
+        };
+        const config: any = {
+            dimensions: { nx: N, ny: N, nz: N },
+            chunks: { x: 2, y: 2, z: 2 },
+            storageMode: 'sharded',
+            boundaries: { all: { role: 'periodic' } },
+            params: { omega: OMEGA },
+            engine: 'GoldenD3Q19Sharded'
+        };
+
+        const contract = new DataContract(descriptor);
+        const vGrid = new VirtualGrid(config, descriptor, contract);
+        const parity = new ParityManager(contract);
+        const buffer = new MasterBuffer(vGrid, parity, context, { storageMode: 'sharded' });
+        const uniforms = new UniformRing(vGrid, buffer, parity, context.device);
+        const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
+        const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, context);
+        await eng.use({ lbm: d3q19Wgsl });
+
+        // Initialize 3D shear wave: ux(y) = u0 * sin(2*pi*y/N), uy = 0.005 * cos(2*pi*z/N), uz = 0, rho = 1.0
+        // Analytical Navier-Stokes viscosity decay: u_x(y, t) = u0 * sin(k*y) * exp(-nu * k^2 * t), nu = (1/omega - 0.5)/3
+        const u0 = 0.04;
+        const kWave = (2 * Math.PI) / N;
+        let cpuCur: Float32Array[] = Array.from({ length: 19 }, () => new Float32Array(N3));
+        let cpuNext: Float32Array[] = Array.from({ length: 19 }, () => new Float32Array(N3));
+        let mass0 = 0, px0 = 0, py0 = 0, pz0 = 0;
+
+        for (let z = 0; z < N; z++) {
+            for (let y = 0; y < N; y++) {
+                const ux = Math.fround(u0 * Math.sin(kWave * y));
+                const uy = Math.fround(0.005 * Math.cos(kWave * z));
+                const uz = 0;
+                const rho = 1.0;
+                const uu = ux * ux + uy * uy + uz * uz;
+                for (let x = 0; x < N; x++) {
+                    const idx = z * N2 + y * N + x;
+                    for (let q = 0; q < 19; q++) {
+                        const cu = CX[q] * ux + CY[q] * uy + CZ[q] * uz;
+                        const fq = Math.fround(W[q] * rho * (1 + 3 * cu + 4.5 * cu * cu - 1.5 * uu));
+                        cpuCur[q][idx] = fq;
+                        mass0 += fq;
+                        px0 += fq * CX[q]; py0 += fq * CY[q]; pz0 += fq * CZ[q];
+                    }
+                }
+            }
+        }
+
+        for (let q = 0; q < 19; q++) await eng.writeFace('f', cpuCur[q], undefined, true, q);
+        expect(eng.buffer.hasHostMirror).toBe(false);
+
+        // Pure CPU D3Q19 reference solver
+        const wrap = (v: number) => (v + N) % N;
+        for (let s = 0; s < STEPS; s++) {
+            for (let z = 0; z < N; z++) {
+                for (let y = 0; y < N; y++) {
+                    for (let x = 0; x < N; x++) {
+                        const idx = z * N2 + y * N + x;
+                        let rho = 0, ux = 0, uy = 0, uz = 0;
+                        const fIn = new Float32Array(19);
+                        for (let q = 0; q < 19; q++) {
+                            const sx = wrap(x - CX[q]), sy = wrap(y - CY[q]), sz = wrap(z - CZ[q]);
+                            const fq = cpuCur[q][sz * N2 + sy * N + sx];
+                            fIn[q] = fq;
+                            rho += fq; ux += fq * CX[q]; uy += fq * CY[q]; uz += fq * CZ[q];
+                        }
+                        ux /= rho; uy /= rho; uz /= rho;
+                        const uu = ux * ux + uy * uy + uz * uz;
+                        for (let q = 0; q < 19; q++) {
+                            const cu = CX[q] * ux + CY[q] * uy + CZ[q] * uz;
+                            const feq = W[q] * rho * (1 + 3 * cu + 4.5 * cu * cu - 1.5 * uu);
+                            cpuNext[q][idx] = Math.fround(fIn[q] + OMEGA * (feq - fIn[q]));
+                        }
+                    }
+                }
+            }
+            [cpuCur, cpuNext] = [cpuNext, cpuCur];
+        }
+
+        await eng.step(STEPS);
+        expect(eng.parityManager.currentTick).toBe(STEPS);
+        expect(eng.buffer.hasHostMirror).toBe(false);
+
+        const gpuPop: Float32Array[] = [];
+        for (let q = 0; q < 19; q++) gpuPop.push(await eng.readFace('f', undefined, q));
+
+        // 1. Voxel-by-voxel comparison across ALL 19 populations (77,824 floats)
+        let maxAbsErr = 0;
+        let massFinal = 0, pxFinal = 0, pyFinal = 0, pzFinal = 0;
+        let sinProjUx = 0, sinNorm = 0;
+        for (let z = 0; z < N; z++) {
+            for (let y = 0; y < N; y++) {
+                const sinY = Math.sin(kWave * y);
+                for (let x = 0; x < N; x++) {
+                    const idx = z * N2 + y * N + x;
+                    let rho = 0, mx = 0, my = 0, mz = 0;
+                    for (let q = 0; q < 19; q++) {
+                        const g = gpuPop[q][idx];
+                        maxAbsErr = Math.max(maxAbsErr, Math.abs(g - cpuCur[q][idx]));
+                        rho += g; mx += g * CX[q]; my += g * CY[q]; mz += g * CZ[q];
+                    }
+                    massFinal += rho; pxFinal += mx; pyFinal += my; pzFinal += mz;
+                    sinProjUx += (mx / rho) * sinY;
+                    sinNorm += sinY * sinY;
+                }
+            }
+        }
+        expect(maxAbsErr).toBeLessThan(1e-5);
+
+        // 2. Mass & momentum conservation
+        expect(Math.abs(massFinal - mass0) / mass0).toBeLessThan(1e-6);
+        expect(Math.abs(pxFinal - px0) / N3).toBeLessThan(1e-6);
+        expect(Math.abs(pyFinal - py0) / N3).toBeLessThan(1e-6);
+        expect(Math.abs(pzFinal - pz0) / N3).toBeLessThan(1e-6);
+
+        // 3. Analytical kinematic viscosity decay: u_x(t) = u0 * exp(-nu * k^2 * t)
+        const nu = (1 / OMEGA - 0.5) / 3;
+        const measuredAmp = sinProjUx / sinNorm;
+        const analyticalAmp = u0 * Math.exp(-nu * kWave * kWave * STEPS);
+        expect(Math.abs(measuredAmp - analyticalAmp) / analyticalAmp).toBeLessThan(0.015);
+
+        eng.destroy();
+    });
 });
