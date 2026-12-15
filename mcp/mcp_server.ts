@@ -1,8 +1,33 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+    CallToolRequestSchema,
+    ListResourcesRequestSchema,
+    ListToolsRequestSchema,
+    ReadResourceRequestSchema
+} from "@modelcontextprotocol/sdk/types.js";
+
+declare const __HYPERCUBE_VIEWER_HTML__: string | undefined;
+
+const VIEWER_URI = "ui://hypercube/viewer.html";
+const VIEWER_MIME = "text/html;profile=mcp-app";
+
+function loadViewerHtml(): string {
+    if (process.env.HYPERCUBE_VIEWER_HTML && fs.existsSync(process.env.HYPERCUBE_VIEWER_HTML)) {
+        return fs.readFileSync(process.env.HYPERCUBE_VIEWER_HTML, "utf8");
+    }
+    if (typeof __HYPERCUBE_VIEWER_HTML__ === "string" && __HYPERCUBE_VIEWER_HTML__.length > 0) {
+        return __HYPERCUBE_VIEWER_HTML__;
+    }
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const fallback = [path.resolve(here, "viewer.html"), path.resolve(here, "../dist/viewer.html")].find(p => fs.existsSync(p));
+    if (fallback) return fs.readFileSync(fallback, "utf8");
+    return "<!DOCTYPE html><html><body><p>Run npm run build:mcp to build the Hypercube Viewer UI.</p></body></html>";
+}
 import {
     SessionManager,
     DEFAULT_MCP_READ_MAX_BYTES,
@@ -107,7 +132,7 @@ function startWorker(): void {
 
     const server = new Server(
         { name: "hypercube-gpu-core", version: "8.0.0" },
-        { capabilities: { tools: {} } }
+        { capabilities: { tools: {}, resources: {} } }
     );
 
     const sessions = new SessionManager();
@@ -117,6 +142,13 @@ function startWorker(): void {
     let stdinEnded = false;
     let shutdownTimer: ReturnType<typeof setTimeout> | null = null;
     let shuttingDown = false;
+    let toolQueue: Promise<void> = Promise.resolve();
+
+    const enqueueTool = <T>(fn: () => Promise<T>): Promise<T> => {
+        const next = toolQueue.then(fn, fn);
+        toolQueue = next.then(() => undefined, () => undefined);
+        return next;
+    };
 
     const scheduleShutdownIfIdle = () => {
         if (!stdinEnded || inFlight > 0 || shuttingDown) return;
@@ -145,6 +177,46 @@ function startWorker(): void {
     process.stdin.on("end", () => {
         stdinEnded = true;
         scheduleShutdownIfIdle();
+    });
+
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
+        enterRequest();
+        try {
+            return {
+                resources: [
+                    {
+                        uri: VIEWER_URI,
+                        name: "Hypercube GPU Viewer",
+                        description: "Interactive simulation viewer with live canvas, colormaps, 3D sliceZ, @param sliders, and verify.",
+                        mimeType: VIEWER_MIME,
+                        _meta: { ui: { prefersBorder: false } }
+                    }
+                ]
+            };
+        } finally {
+            leaveRequest();
+        }
+    });
+
+    server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+        enterRequest();
+        try {
+            if (request.params.uri !== VIEWER_URI) {
+                throw new Error(`Unknown resource URI: ${request.params.uri}`);
+            }
+            return {
+                contents: [
+                    {
+                        uri: VIEWER_URI,
+                        mimeType: VIEWER_MIME,
+                        text: loadViewerHtml(),
+                        _meta: { ui: { prefersBorder: false } }
+                    }
+                ]
+            };
+        } finally {
+            leaveRequest();
+        }
     });
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -318,6 +390,66 @@ function startWorker(): void {
                 }
             },
             {
+                name: "hypercube_render",
+                description: "Ouvre/met à jour le viewer interactif MCP App (canvas temps réel, sliders @param, sliceZ 3D, Verify).",
+                _meta: {
+                    ui: { resourceUri: VIEWER_URI },
+                    "com.google.antigravity/ui": {
+                        entrypoints: [{ type: "aux_pane", title: "Hypercube Viewer", hideFloatingComposer: true }]
+                    }
+                },
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        faceName: { type: "string" },
+                        colormap: { type: "string" },
+                        sliceZ: { type: "number" },
+                        component: { type: "number" },
+                        steps: { type: "number" },
+                        maxDim: { type: "number" }
+                    }
+                }
+            },
+            {
+                name: "hypercube_render_frame",
+                description: "App-only frame driver for Hypercube Viewer.",
+                _meta: { ui: { visibility: ["app"] } },
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        faceName: { type: "string" },
+                        colormap: { type: "string" },
+                        sliceZ: { type: "number" },
+                        component: { type: "number" },
+                        steps: { type: "number" },
+                        initRule: { type: "string" },
+                        params: { type: "object" },
+                        verify: { type: "boolean" },
+                        maxDim: { type: "number" }
+                    }
+                }
+            },
+            {
+                name: "hypercube_export_html",
+                description: "Exporte une page HTML WebGPU autonome (canvas + sliders @param + Verify). Fournir outputPath pour embarquer le core sur disque.",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        faceName: { type: "string" },
+                        title: { type: "string" },
+                        colormap: { type: "string" },
+                        stepsPerFrame: { type: "number" },
+                        disclaimer: { type: "string" },
+                        outputPath: { type: "string" },
+                        mode: { type: "string", enum: ["standalone", "cdn"] }
+                    },
+                    required: ["engineId"]
+                }
+            },
+            {
                 name: "hypercube_info",
                 description: "Détails techniques (tick, batched, storageMode, topologie, faces, globals, rules, directives).",
                 inputSchema: { type: "object", properties: { engineId: { type: "string" } }, required: ["engineId"] }
@@ -329,7 +461,7 @@ function startWorker(): void {
         }
     });
 
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, (request) => enqueueTool(async () => {
         enterRequest();
         const { name, arguments: args = {} } = request.params;
         const a = args as any;
@@ -361,6 +493,37 @@ function startWorker(): void {
 
             if (name === "hypercube_list") {
                 return { content: [{ type: "text", text: JSON.stringify(sessions.list(), null, 2) }] };
+            }
+
+            if (name === "hypercube_render" || name === "hypercube_render_frame") {
+                const frame = await sessions.renderFrame(a.engineId, {
+                    faceName: a.faceName,
+                    component: a.component,
+                    sliceZ: a.sliceZ,
+                    steps: a.steps,
+                    initRule: a.initRule,
+                    params: a.params,
+                    colormap: a.colormap,
+                    maxDim: a.maxDim,
+                    verify: a.verify
+                });
+                const summary = frame.empty
+                    ? { empty: true, sessions: frame.sessions }
+                    : {
+                        engineId: frame.engineId,
+                        face: frame.face,
+                        dimensions: frame.dimensions,
+                        viewSize: `${frame.width}x${frame.height}`,
+                        sliceZ: frame.sliceZ,
+                        tick: frame.tick,
+                        colormap: frame.colormap,
+                        stats: frame.stats,
+                        ...(frame.verify ? { verify: frame.verify } : {})
+                    };
+                return {
+                    content: [{ type: "text", text: JSON.stringify(summary) }],
+                    structuredContent: frame as unknown as Record<string, unknown>
+                };
             }
 
             const engineId = a.engineId;
@@ -444,6 +607,19 @@ function startWorker(): void {
                 return { content: [{ type: "text", text: JSON.stringify(res) }] };
             }
 
+            if (name === "hypercube_export_html") {
+                const res = await sessions.exportHtml(engineId, {
+                    faceName: a.faceName,
+                    title: a.title,
+                    colormap: a.colormap,
+                    stepsPerFrame: a.stepsPerFrame,
+                    disclaimer: a.disclaimer,
+                    outputPath: a.outputPath,
+                    mode: a.mode
+                });
+                return { content: [{ type: "text", text: JSON.stringify(res) }] };
+            }
+
             if (name === "hypercube_info") {
                 return { content: [{ type: "text", text: JSON.stringify(sessions.info(engineId), null, 2) }] };
             }
@@ -458,7 +634,7 @@ function startWorker(): void {
         } finally {
             leaveRequest();
         }
-    });
+    }));
 
     const transport = new StdioServerTransport(process.stdin, rpcOut);
     server.connect(transport).catch(noop);

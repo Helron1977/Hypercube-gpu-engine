@@ -3,7 +3,11 @@ import { GpuCoreFactory } from '../src/core/GpuCoreFactory.js';
 import { HypercubeGPUContext } from '../src/gpu/HypercubeGPUContext.js';
 import { IGpuContext } from '../src/infrastructure/types.js';
 import { VerifyOptions, VerifyResult, FieldNumericStats, computeFieldNumericStats, classifyStability } from '../src/core/SimulationVerifier.js';
+import { extractParamsMeta, generateStandaloneHtml, ParamSliderMeta } from './render_html.js';
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const MAX_MCP_WRITE_BYTES = 16 * 1024 * 1024; // 16 MiB (4M float32)
 export const DEFAULT_MCP_READ_MAX_BYTES = 65_536;    // 64 KiB (16,384 float32)
@@ -15,6 +19,63 @@ export const MAX_MCP_SUBMIT_CHUNK = 256;
 export const MAX_MCP_CALL_TIME_MS = 45_000;
 export const HARD_MCP_CALL_TIME_MS = 60_000;
 export const MAX_MCP_SWEEP_SNAPSHOT_BYTES = 64 * 1024 * 1024; // 64 MiB
+export const MAX_MCP_RENDER_DIM = 256;
+
+export interface McpRenderFrameOptions {
+    faceName?: string;
+    component?: number;
+    sliceZ?: number;
+    steps?: number;
+    initRule?: string;
+    params?: Record<string, number>;
+    colormap?: string;
+    maxDim?: number;
+    verify?: boolean;
+}
+
+export interface McpRenderFrameResult {
+    empty: boolean;
+    engineId?: string;
+    face?: string;
+    faces?: string[];
+    component?: number;
+    sliceZ?: number;
+    dimensions?: { nx: number; ny: number; nz: number };
+    width?: number;
+    height?: number;
+    stride?: number;
+    tick?: number;
+    batched?: boolean;
+    storageMode?: string;
+    colormap?: string;
+    stats?: FieldNumericStats;
+    params?: Record<string, number>;
+    paramsMeta: Record<string, ParamSliderMeta>;
+    hasInit?: boolean;
+    data?: string;
+    sessions: Array<{ id: string; name: string; tick: number }>;
+    verify?: { stable: boolean; reason: string; explodedAtTick?: number; conservation?: { relDrift: number } };
+}
+
+export interface McpExportHtmlOptions {
+    faceName?: string;
+    title?: string;
+    colormap?: string;
+    stepsPerFrame?: number;
+    disclaimer?: string;
+    outputPath?: string;
+    mode?: 'standalone' | 'cdn';
+    coreImportUrl?: string;
+}
+
+export interface McpExportHtmlResult {
+    path?: string;
+    html?: string;
+    bytes: number;
+    standalone: boolean;
+    face: string;
+    params: string[];
+}
 
 export interface McpVerifyOptions extends Omit<VerifyOptions, 'compareResolution'> {
     compareResolution?: {
@@ -600,6 +661,148 @@ export class SessionManager {
         }
 
         return { runsCount: results.length, stepsPerRun: steps, results };
+    }
+
+    async renderFrame(id?: string, options: McpRenderFrameOptions = {}): Promise<McpRenderFrameResult> {
+        const sessionSummaries = Array.from(this.sessions.values()).map(s => ({
+            id: s.id,
+            name: s.engine.vGrid.dataContract.name || 'Unnamed',
+            tick: s.engine.parityManager.currentTick
+        }));
+
+        const targetId = id || sessionSummaries[sessionSummaries.length - 1]?.id;
+        if (!targetId || !this.sessions.has(targetId)) {
+            return { empty: true, paramsMeta: {}, sessions: sessionSummaries };
+        }
+        const session = this.requireSession(targetId);
+        const eng = session.engine;
+        const dc = eng.vGrid.dataContract;
+        const faces = dc.getFaceMappings().map(f => f.name);
+        const faceName = options.faceName && faces.includes(options.faceName) ? options.faceName : faces[0];
+        if (!faceName) throw new Error(`Session '${targetId}' has no declared faces.`);
+
+        if (options.params && Object.keys(options.params).length > 0) {
+            Object.assign(eng.params, options.params);
+        }
+        if (options.initRule) {
+            await this.init(targetId, options.initRule, options.params);
+        }
+        if (options.steps !== undefined && options.steps > 0) {
+            const count = this.validateSteps(options.steps, 'steps', false);
+            const deadline = performance.now() + MAX_MCP_CALL_TIME_MS;
+            await this.stepChunked(eng, count, deadline, 'renderFrame');
+        }
+
+        let verifyOut: McpRenderFrameResult['verify'];
+        if (options.verify) {
+            const vRes = await this.verify(targetId, { face: faceName, steps: 20, checkEvery: 5 });
+            verifyOut = {
+                stable: vRes.stable,
+                reason: vRes.reason,
+                ...(vRes.explodedAtTick !== undefined ? { explodedAtTick: vRes.explodedAtTick } : {}),
+                ...(vRes.conservation ? { conservation: { relDrift: vRes.conservation.relDrift } } : {})
+            };
+        }
+
+        const component = options.component ?? 0;
+        const raw = await this.withDeviceGuard(() => eng.readFace(faceName, undefined, component));
+        const dims = eng.vGrid.dimensions;
+        const nx = dims.nx, ny = dims.ny, nz = dims.nz || 1;
+        const sliceZ = nz > 1 ? Math.max(0, Math.min(nz - 1, Math.trunc(options.sliceZ ?? Math.floor(nz / 2)))) : 0;
+        const maxDim = Math.max(16, Math.min(MAX_MCP_RENDER_DIM, Math.trunc(options.maxDim ?? MAX_MCP_RENDER_DIM)));
+        const stride = Math.max(1, Math.ceil(Math.max(nx, ny) / maxDim));
+        const width = Math.ceil(nx / stride);
+        const height = Math.ceil(ny / stride);
+
+        const slice = new Float32Array(width * height);
+        const zBase = sliceZ * nx * ny;
+        let cursor = 0;
+        for (let y = 0; y < ny; y += stride) {
+            const rowBase = zBase + y * nx;
+            for (let x = 0; x < nx; x += stride) {
+                slice[cursor++] = raw[rowBase + x];
+            }
+        }
+
+        const stats = computeFieldNumericStats(slice);
+        const paramsMeta = extractParamsMeta(eng.sourceReport?.directives?.params || {}, { ...eng.params });
+        const colormap = options.colormap || dc.colormap || 'default';
+        const hasInit = dc.rules.some(r => r.type.toLowerCase() === 'init');
+
+        return {
+            empty: false,
+            engineId: targetId,
+            face: faceName,
+            faces,
+            component,
+            sliceZ,
+            dimensions: { nx, ny, nz },
+            width,
+            height,
+            stride,
+            tick: eng.parityManager.currentTick,
+            batched: eng.canBatch,
+            storageMode: eng.buffer.storageMode,
+            colormap,
+            stats,
+            params: { ...eng.params },
+            paramsMeta,
+            hasInit,
+            data: Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength).toString('base64'),
+            sessions: sessionSummaries.map(s => s.id === targetId ? { ...s, tick: eng.parityManager.currentTick } : s),
+            ...(verifyOut ? { verify: verifyOut } : {})
+        };
+    }
+
+    async exportHtml(id: string, options: McpExportHtmlOptions = {}): Promise<McpExportHtmlResult> {
+        const session = this.requireSession(id);
+        const eng = session.engine;
+        const dc = eng.vGrid.dataContract;
+        const faces = dc.getFaceMappings().map(f => f.name);
+        const faceName = options.faceName || faces[0] || 'u';
+        if (!dc.getFace(faceName)) throw new Error(`Unknown face '${faceName}'.`);
+
+        const wantStandalone = options.mode === 'standalone' || (options.mode !== 'cdn' && !!options.outputPath);
+        let coreBundleCode: string | undefined;
+        if (wantStandalone) {
+            const here = path.dirname(fileURLToPath(import.meta.url));
+            const candidates = [
+                path.resolve(here, 'hypercube-gpu-core.umd.cjs'),
+                path.resolve(here, '../dist/hypercube-gpu-core.umd.cjs'),
+                path.resolve(process.cwd(), 'dist/hypercube-gpu-core.umd.cjs')
+            ];
+            const found = candidates.find(p => fs.existsSync(p));
+            if (!found) {
+                throw new Error(`Standalone core bundle 'dist/hypercube-gpu-core.umd.cjs' not found. Run 'npm run build' first or use mode='cdn'.`);
+            }
+            coreBundleCode = fs.readFileSync(found, 'utf8');
+        }
+
+        const html = generateStandaloneHtml({
+            title: options.title || dc.name || 'Hypercube Simulation',
+            wgsl: session.source,
+            face: faceName,
+            colormap: options.colormap || dc.colormap,
+            stepsPerFrame: options.stepsPerFrame,
+            disclaimer: options.disclaimer,
+            coreBundleCode,
+            coreImportUrl: options.coreImportUrl,
+            initialParams: { ...eng.params }
+        });
+        const bytes = Buffer.byteLength(html, 'utf8');
+        const params = Object.keys(eng.sourceReport?.directives?.params || {});
+
+        if (options.outputPath) {
+            const resolved = path.resolve(options.outputPath);
+            if (!resolved.toLowerCase().endsWith('.html') && !resolved.toLowerCase().endsWith('.htm')) {
+                throw new Error(`outputPath must end with .html or .htm (got '${options.outputPath}').`);
+            }
+            fs.mkdirSync(path.dirname(resolved), { recursive: true });
+            fs.writeFileSync(resolved, html, 'utf8');
+            return { path: resolved, bytes, standalone: !!coreBundleCode, face: faceName, params };
+        }
+
+        return { html, bytes, standalone: !!coreBundleCode, face: faceName, params };
     }
 
     private expandSweepConfigs(runs?: Array<Record<string, number>>, grid?: Record<string, number[]>): Array<Record<string, number>> {

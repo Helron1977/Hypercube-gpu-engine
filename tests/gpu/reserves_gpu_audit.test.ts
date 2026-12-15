@@ -190,7 +190,11 @@ describe.skipIf(!isNativeGpu)('GPU Audit: verify divergence/conservation, 3D wgZ
             JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
             JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hypercube_help', arguments: { topic: 'wgsl' } } }),
             JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'hypercube_spawn', arguments: { shader: badShader } } }),
-            JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'hypercube_help', arguments: { topic: 'sweep' } } })
+            JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'hypercube_help', arguments: { topic: 'sweep' } } }),
+            JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'resources/list', params: {} }),
+            JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'resources/read', params: { uri: 'ui://hypercube/viewer.html' } }),
+            JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'hypercube_spawn', arguments: { shader: HEAT_2D_WGSL } } }),
+            JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'hypercube_render', arguments: {} } })
         ].join('\n') + '\n';
 
         const res = spawnSync(process.execPath, [bundlePath], {
@@ -203,14 +207,18 @@ describe.skipIf(!isNativeGpu)('GPU Audit: verify divergence/conservation, 3D wgZ
         expect(res.status).toBe(0);
 
         const lines = (res.stdout || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-        expect(lines.length).toBeGreaterThanOrEqual(5);
+        expect(lines.length).toBeGreaterThanOrEqual(9);
         const parsed = lines.map(l => JSON.parse(l)); // Throws if ANY non-JSON Dawn log leaked to stdout!
 
-        // tools/list should stay compact and expose hypercube_help
+        // tools/list should stay compact and expose hypercube_help + MCP App viewer metadata
         const listRes = parsed.find(m => m.id === 2);
         const listJson = JSON.stringify(listRes.result.tools);
-        expect(listJson.length).toBeLessThan(6500);
+        expect(listJson.length).toBeLessThan(8000);
         expect(listRes.result.tools.some((t: any) => t.name === 'hypercube_help')).toBe(true);
+        const renderTool = listRes.result.tools.find((t: any) => t.name === 'hypercube_render');
+        expect(renderTool?._meta?.ui?.resourceUri).toBe('ui://hypercube/viewer.html');
+        const frameTool = listRes.result.tools.find((t: any) => t.name === 'hypercube_render_frame');
+        expect(frameTool?._meta?.ui?.visibility).toEqual(['app']);
 
         // hypercube_help returns WGSL directive & accessor reference
         const helpRes = parsed.find(m => m.id === 3);
@@ -226,6 +234,27 @@ describe.skipIf(!isNativeGpu)('GPU Audit: verify divergence/conservation, 3D wgZ
         const sweepHelpText = sweepHelpRes.result.content[0].text;
         expect(sweepHelpText).toMatch(/fourchette/i);
         expect(sweepHelpText).toMatch(/classe les hypothèses/i);
+
+        // MCP App UI resource serves self-contained HTML with profile=mcp-app
+        const resList = parsed.find(m => m.id === 6);
+        expect(resList.result.resources[0].uri).toBe('ui://hypercube/viewer.html');
+        expect(resList.result.resources[0].mimeType).toBe('text/html;profile=mcp-app');
+
+        const resRead = parsed.find(m => m.id === 7);
+        const viewerHtml: string = resRead.result.contents[0].text;
+        expect(viewerHtml).toContain('<!DOCTYPE html>');
+        expect(viewerHtml).toContain('<canvas');
+
+        // hypercube_render returns compact text summary for LLM + structuredContent with base64 field for viewer UI
+        const renderRes = parsed.find(m => m.id === 9);
+        expect(renderRes.result.isError).toBeFalsy();
+        const textSummary = JSON.parse(renderRes.result.content[0].text);
+        expect(textSummary.data).toBeUndefined();
+        expect(textSummary.viewSize).toBe('32x32');
+        expect(renderRes.result.structuredContent.empty).toBe(false);
+        expect(renderRes.result.structuredContent.data).toBeTypeOf('string');
+        expect(renderRes.result.structuredContent.width).toBe(32);
+        expect(renderRes.result.structuredContent.height).toBe(32);
     });
 
     it('mixed f32 and atomic_f32 globals compile and execute write/read/atomicAdd accurately on GPU', async () => {
