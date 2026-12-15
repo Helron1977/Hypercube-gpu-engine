@@ -22,6 +22,9 @@ export class GpuCoreFactory {
         if (!context.isInitialized) await context.initialize(undefined, debug);
 
         const report = new DirectiveScanner().scan(source);
+        if (report.errors.length > 0) {
+            throw new Error(`[Hypercube Directives] ${report.errors.join(' ')}`);
+        }
         const autoGrid = report.directives.grid || { x: 1, y: 1, z: 1 };
         const dimensions = {
             nx: configOverrides.dimensions?.nx || autoGrid.x,
@@ -51,7 +54,10 @@ export class GpuCoreFactory {
         const engineFaces: any[] = report.directives.faces.map(f => {
             const numSlots = f.numSlots || ((f.isPingPong || f.isSynchronized) ? 2 : 1);
             const isPP = !!(f.isPingPong || f.isSynchronized || numSlots > 1);
-            return { name: f.name, type: f.type || 'scalar', isSynchronized: isPP, isPingPong: isPP, numSlots };
+            return {
+                name: f.name, type: f.type || 'scalar', isSynchronized: isPP, isPingPong: isPP, numSlots,
+                ...(f.numComponents !== undefined ? { numComponents: f.numComponents } : {})
+            };
         });
 
         const rules: any[] = [];

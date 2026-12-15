@@ -1,4 +1,4 @@
-import { BoundarySide } from '../types';
+import { BoundaryCode, BoundarySide } from '../types';
 import { resolveBoundarySide, resolveBoundaryRule } from '../../topology/VirtualGrid';
 
 export interface WgslBlock {
@@ -43,9 +43,8 @@ const f32Lit = (n: number): string => (Number.isInteger(n) ? `${n}.0` : String(n
 const faceSlotExpr = (idx: number): string => `uniforms.faces[${idx >> 2}u][${idx & 3}u]`;
 
 const BOUNDARY_CONSTS: [string, number][] = [
-    ['JOINT', 0], ['CONTINUITY', 1], ['PERIODIC', 1], ['WALL', 2], ['INFLOW', 3],
-    ['OUTFLOW', 4], ['SYMMETRY', 5], ['ABSORBING', 6], ['CLAMPED', 7],
-    ['DIRICHLET', 8], ['NEUMANN', 9], ['MOVING_WALL', 10]
+    ['CONTINUITY', BoundaryCode.periodic],
+    ...(Object.entries(BoundaryCode).map(([k, v]) => [k.toUpperCase(), v] as [string, number]))
 ];
 
 export class WgslConstantsBlock implements WgslBlock {
@@ -204,14 +203,23 @@ export class WgslGlobalBlock implements WgslBlock {
     readonly id = 'globals_macros';
     readonly code: string;
     constructor(globals: ShaderResourceMapping[]) {
+        const controlPipeIsAtomic = globals.some(g => g.type.startsWith('atomic'));
         let idx = 0;
         const lines: string[] = [];
         for (const g of globals) {
-            if (g.type.startsWith('atomic')) {
-                lines.push(`fn read_global_${g.name}(d: u32) -> f32 { return bitcast<f32>(atomicLoad(&control_pipe[${idx}u + d])); }`);
-                lines.push(g.type === 'atomic_f32'
-                    ? `fn atomicAdd_global_${g.name}(d: u32, val: f32) { _hypercube_atomicAddF32_global(${idx}u + d, val); }`
-                    : `fn atomicAdd_global_${g.name}(d: u32, val: f32) { atomicAdd(&control_pipe[${idx}u + d], i32(val)); }`);
+            if (controlPipeIsAtomic) {
+                const isIntAtomic = g.type === 'atomic_i32' || g.type === 'i32';
+                lines.push(isIntAtomic
+                    ? `fn read_global_${g.name}(d: u32) -> f32 { return f32(atomicLoad(&control_pipe[${idx}u + d])); }`
+                    : `fn read_global_${g.name}(d: u32) -> f32 { return bitcast<f32>(atomicLoad(&control_pipe[${idx}u + d])); }`);
+                lines.push(isIntAtomic
+                    ? `fn write_global_${g.name}(d: u32, val: f32) { atomicStore(&control_pipe[${idx}u + d], i32(val)); }`
+                    : `fn write_global_${g.name}(d: u32, val: f32) { atomicStore(&control_pipe[${idx}u + d], bitcast<i32>(val)); }`);
+                if (g.type === 'atomic_f32') {
+                    lines.push(`fn atomicAdd_global_${g.name}(d: u32, val: f32) { _hypercube_atomicAddF32_global(${idx}u + d, val); }`);
+                } else if (g.type === 'atomic_i32') {
+                    lines.push(`fn atomicAdd_global_${g.name}(d: u32, val: f32) { atomicAdd(&control_pipe[${idx}u + d], i32(val)); }`);
+                }
             } else {
                 lines.push(`fn read_global_${g.name}(d: u32) -> f32 { return control_pipe[${idx}u + d]; }`);
                 lines.push(`fn write_global_${g.name}(d: u32, val: f32) { control_pipe[${idx}u + d] = val; }`);
@@ -303,7 +311,15 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
         const zeroGhost = !!(geometry?.isMonoChunk && geometry.ghosts === 0 && geometry.nx && geometry.ny);
         const sig = is3D ? 'ix: i32, iy: i32, iz: i32' : 'ix: i32, iy: i32';
 
-        const emitSide = (cIn: string, cOut: string, extent: number, isNeg: boolean, side: BoundarySide): string => {
+        const typedFixedLit = (val: number, retType: string): string => {
+            if (retType === 'vec2<f32>') return `vec2<f32>(${f32Lit(val)})`;
+            if (retType === 'vec4<f32>') return `vec4<f32>(${f32Lit(val)})`;
+            if (retType === 'u32') return `${Math.max(0, Math.trunc(val))}u`;
+            if (retType === 'i32') return `${Math.trunc(val)}i`;
+            return f32Lit(val);
+        };
+
+        const emitSide = (cIn: string, cOut: string, extent: number, isNeg: boolean, side: BoundarySide, retType: string): string => {
             const cond = isNeg ? `${cIn} < 0` : `${cIn} >= ${extent}`;
             const rule = resolveBoundaryRule(side, 0);
             const clampIdx = isNeg ? '0' : `${extent - 1}`;
@@ -311,7 +327,7 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
             const dist = isNeg ? `-${cIn}` : `${cIn} - ${extent - 1}`;
             const wrap = isPow2(extent) ? `i32(u32(${cIn}) & ${extent - 1}u)` : `(((${cIn}) % ${extent}) + ${extent}) % ${extent}`;
 
-            if (rule.kind === 'fixed') return `    if (${cond}) { return ${f32Lit(rule.bias)}; }`;
+            if (rule.kind === 'fixed') return `    if (${cond}) { return ${typedFixedLit(rule.bias, retType)}; }`;
             if (rule.kind === 'periodic') return `    if (${cond}) { ${cOut} = ${wrap}; }`;
             if (rule.kind === 'neumann') return `    if (${cond}) { ${cOut} = ${clampIdx}; bias = bias + f32(${dist}) * ${f32Lit(rule.bias)}; }`;
             const targetIdx = rule.kind === 'mirror' ? mirror : clampIdx;
@@ -370,11 +386,11 @@ export class WgslInlineBoundaryBlock implements WgslBlock {
                 const body = [
                     `    var rx = ix; var ry = iy;${is3D ? ' var rz = iz;' : ''}`,
                     `    var factor = 1.0; var bias = 0.0;`,
-                    emitSide('ix', 'rx', nx, true, sides.left),
-                    emitSide('ix', 'rx', nx, false, sides.right),
-                    emitSide('iy', 'ry', ny, true, sides.top),
-                    emitSide('iy', 'ry', ny, false, sides.bottom),
-                    ...(is3D ? [emitSide('iz', 'rz', nz, true, sides.front), emitSide('iz', 'rz', nz, false, sides.back)] : []),
+                    emitSide('ix', 'rx', nx, true, sides.left, ret),
+                    emitSide('ix', 'rx', nx, false, sides.right, ret),
+                    emitSide('iy', 'ry', ny, true, sides.top, ret),
+                    emitSide('iy', 'ry', ny, false, sides.bottom, ret),
+                    ...(is3D ? [emitSide('iz', 'rz', nz, true, sides.front, ret), emitSide('iz', 'rz', nz, false, sides.back, ret)] : []),
                     `    let off = ${is3D ? `u32(rz) * ${ss} + ` : ''}u32(ry) * ${sr} + u32(rx);`,
                     `    return ${decode('off', true)};`
                 ].join('\n');
@@ -407,11 +423,9 @@ export class WgslTileBlock implements WgslBlock {
         const ss = hasG ? 'HYPERCUBE_SLICE_SIZE' : 'uniforms.sliceSize';
         const gE = hasG ? 'HYPERCUBE_GHOSTS' : 'uniforms.ghosts';
         const b = geometry?.boundaries || {};
-        const zeroPer = !!(geometry?.isMonoChunk && geometry.ghosts === 0 && geometry.nx && geometry.ny &&
-            (b.all?.role === 'periodic' || (b.left?.role === 'periodic' && b.right?.role === 'periodic' && b.top?.role === 'periodic' && b.bottom?.role === 'periodic')));
-
-        const pExpr = (origin: string, tVar: string, n: number, pMax: string) =>
-            zeroPer && isPow2(n) ? `u32(${origin} + ${tVar}) & ${n - 1}u` : `u32(clamp(${origin} + ${tVar} + g, 0, ${pMax} - 1))`;
+        const zeroMono = !!(geometry?.isMonoChunk && geometry.ghosts === 0 && geometry.nx && geometry.ny);
+        const pExpr = (origin: string, tVar: string, n: number, pMax: string, axisPeriodic: boolean) =>
+            axisPeriodic && isPow2(n) ? `u32(${origin} + ${tVar}) & ${n - 1}u` : `u32(clamp(${origin} + ${tVar} + g, 0, ${pMax} - 1))`;
 
         for (const t of tiles) {
             const comp = t.numComponents || 1;
@@ -426,12 +440,16 @@ export class WgslTileBlock implements WgslBlock {
                 throw new Error(`[KernelCompiler] Workgroup SRAM budget exceeded: @tile declarations require ${totalSram} bytes (max WebGPU guarantee: ${MAX_WORKGROUP_SRAM_BYTES} bytes). Reduce workgroup_size or halo.`);
             }
 
+            const perX = zeroMono && resolveBoundarySide(b, t.face, 'left').role === 'periodic' && resolveBoundarySide(b, t.face, 'right').role === 'periodic';
+            const perY = zeroMono && resolveBoundarySide(b, t.face, 'top').role === 'periodic' && resolveBoundarySide(b, t.face, 'bottom').role === 'periodic';
+            const perZ = zeroMono && is3D && resolveBoundarySide(b, t.face, 'front').role === 'periodic' && resolveBoundarySide(b, t.face, 'back').role === 'periodic';
+
             const loadExpr = comp === 1 ? `main_pipe[baseSlot * sf + cellOff]`
                 : `${elem}(${Array.from({ length: comp }, (_, c) => `main_pipe[(baseSlot + ${c}u) * sf + cellOff]`).join(', ')})`;
             const vecT = is3D ? 'vec3<u32>' : 'vec2<u32>';
-            const px = pExpr('wgOriginX', 'tx', geometry?.nx || 0, 'pNx');
-            const py = pExpr('wgOriginY', 'ty', geometry?.ny || 0, 'pNy');
-            const pz = pExpr('wgOriginZ', 'tz', geometry?.nz || 0, 'pNz');
+            const px = pExpr('wgOriginX', 'tx', geometry?.nx || 0, 'pNx', perX);
+            const py = pExpr('wgOriginY', 'ty', geometry?.ny || 0, 'pNy', perY);
+            const pz = pExpr('wgOriginZ', 'tz', geometry?.nz || 0, 'pNz', perZ);
 
             blocks.push(
 `const HYPERCUBE_TILE_HALO_${t.face}: u32 = ${t.halo}u;

@@ -10,6 +10,11 @@ export const DEFAULT_MCP_READ_MAX_BYTES = 65_536;    // 64 KiB (16,384 float32)
 export const HARD_MCP_READ_MAX_BYTES = 262_144;      // 256 KiB hard ceiling
 export const MAX_MCP_SAMPLE_POINTS = 256;
 export const MAX_MCP_SWEEP_RUNS = 128;
+export const MAX_MCP_STEPS = 100_000;
+export const MAX_MCP_SUBMIT_CHUNK = 256;
+export const MAX_MCP_CALL_TIME_MS = 45_000;
+export const HARD_MCP_CALL_TIME_MS = 60_000;
+export const MAX_MCP_SWEEP_SNAPSHOT_BYTES = 64 * 1024 * 1024; // 64 MiB
 
 export interface McpVerifyOptions extends Omit<VerifyOptions, 'compareResolution'> {
     compareResolution?: {
@@ -32,6 +37,7 @@ export interface McpSweepOptions {
     grid?: Record<string, number[]>;
     steps: number;
     initRule?: string;
+    timeoutMs?: number;
     metrics: {
         faces?: string[];
         sums?: string[];
@@ -124,6 +130,9 @@ export class SessionManager {
     }
 
     async spawn(source: string, configOverrides: any = {}, options: { autoInit?: boolean } = {}): Promise<EngineSession> {
+        if (!source || typeof source !== 'string' || source.trim().length === 0) {
+            throw new Error(`shader must be a non-empty WGSL source string with '// @grid NxM', '// @face <name> scalar [pingpong]', and '// @rule <name> fn <entryPoint>' directives.`);
+        }
         const id = crypto.randomUUID();
         const normalizedOverrides = this.normalizeOverrides(configOverrides);
         const context = await this.ensureContext();
@@ -147,21 +156,93 @@ export class SessionManager {
         return session;
     }
 
+    private validateSteps(steps: number, label: string = 'steps', allowZero: boolean = false): number {
+        if (typeof steps !== 'number' || !Number.isFinite(steps)) {
+            throw new Error(`${label} must be a finite positive integer (got ${steps}).`);
+        }
+        const count = Math.trunc(steps);
+        const minVal = allowZero ? 0 : 1;
+        if (count < minVal) {
+            throw new Error(`${label} must be >= ${minVal} (got ${steps}).`);
+        }
+        if (count > MAX_MCP_STEPS) {
+            throw new Error(`${label} (${count}) exceeds maximum allowed per call (MAX_MCP_STEPS=${MAX_MCP_STEPS}). Split into smaller batches or increase dt within CFL stability limits.`);
+        }
+        return count;
+    }
+
+    private handleDeviceLoss(reason: string): never {
+        for (const s of this.sessions.values()) {
+            try { s.engine.destroy(); } catch { /* ignore on lost device */ }
+        }
+        this.sessions.clear();
+        this.sharedContext = undefined;
+        throw new Error(`GPU device lost (${reason}). All active sessions were cleared; check shader for infinite loops or GPU timeout (TDR) and call hypercube_spawn again to recover.`);
+    }
+
+    private async withDeviceGuard<T>(fn: () => Promise<T>): Promise<T> {
+        const ctx = this.sharedContext;
+        if (ctx?.isLost) {
+            this.handleDeviceLoss(ctx.lostMessage || 'unknown');
+        }
+        const lostP = ctx?.lostPromise;
+        if (!lostP) return fn();
+
+        let settled = false;
+        const guard = lostP.then((info) => {
+            if (!settled) this.handleDeviceLoss(`${info.reason}: ${info.message}`);
+            return undefined as never;
+        });
+
+        try {
+            const res = await Promise.race([fn(), guard]);
+            settled = true;
+            return res;
+        } catch (err) {
+            settled = true;
+            if (ctx?.isLost) {
+                this.handleDeviceLoss(ctx.lostMessage || (err instanceof Error ? err.message : String(err)));
+            }
+            throw err;
+        }
+    }
+
     async init(id: string, ruleName: string = 'init', params?: Record<string, any>): Promise<void> {
         const session = this.requireSession(id);
         if (params && Object.keys(params).length > 0) {
             Object.assign(session.engine.params, params);
         }
-        await session.engine.initialize(ruleName, params, true);
+        await this.withDeviceGuard(() => session.engine.initialize(ruleName, params, true));
     }
 
-    async step(id: string, steps: number = 1, params?: Record<string, any>): Promise<void> {
+    private resolveTimeoutMs(timeoutMs?: number): number {
+        if (timeoutMs === undefined) return MAX_MCP_CALL_TIME_MS;
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+            throw new Error(`timeoutMs must be a positive finite number (got ${timeoutMs}).`);
+        }
+        return Math.min(timeoutMs, HARD_MCP_CALL_TIME_MS);
+    }
+
+    private async stepChunked(eng: GpuEngine, count: number, deadline: number, label: string): Promise<void> {
+        let remaining = count;
+        while (remaining > 0) {
+            if (performance.now() > deadline) {
+                throw new Error(`${label} exceeded wall-clock time budget (${count - remaining}/${count} steps completed). Reduce steps, grid size, or split the call.`);
+            }
+            const chunk = Math.min(MAX_MCP_SUBMIT_CHUNK, remaining);
+            await this.withDeviceGuard(() => eng.step(chunk));
+            remaining -= chunk;
+        }
+    }
+
+    async step(id: string, steps: number = 1, params?: Record<string, any>, timeoutMs?: number): Promise<void> {
         const session = this.requireSession(id);
-        const count = Math.max(1, Math.floor(steps));
+        const count = this.validateSteps(steps, 'steps', false);
+        const deadline = performance.now() + this.resolveTimeoutMs(timeoutMs);
         if (params && Object.keys(params).length > 0) {
             Object.assign(session.engine.params, params);
         }
-        await session.engine.step(count);
+        await this.stepChunked(session.engine, count, deadline, 'step');
     }
 
     async writeFace(id: string, faceName: string, payload: McpWriteFacePayload): Promise<{ face: string; component: number; count: number; fillAllSlots: boolean }> {
@@ -348,12 +429,14 @@ export class SessionManager {
 
     async verify(id: string, options: McpVerifyOptions): Promise<VerifyResult> {
         const session = this.requireSession(id);
+        const steps = this.validateSteps(options.steps, 'verify.steps', true);
         const { compareResolution, ...rest } = options;
         const fullOpts: VerifyOptions = {
             ...rest,
+            steps,
             ...(compareResolution ? { compareResolution: { ...compareResolution, source: session.source } } : {})
         };
-        return session.engine.verify(fullOpts);
+        return this.withDeviceGuard(() => session.engine.verify(fullOpts));
     }
 
     async sweep(id: string, options: McpSweepOptions): Promise<McpSweepResult> {
@@ -366,12 +449,33 @@ export class SessionManager {
             throw new Error(`sweep configuration count (${configs.length}) exceeds maximum (${MAX_MCP_SWEEP_RUNS}).`);
         }
 
-        const steps = Math.max(1, Math.trunc(options.steps));
-        const maxAbsLimit = options.metrics?.maxAbs ?? 1e6;
-        const mFaces = options.metrics?.faces || [];
-        const mSums = options.metrics?.sums || [];
-        const mGlobals = options.metrics?.globals || [];
-        const mSamples = options.metrics?.samples || [];
+        const steps = this.validateSteps(options.steps, 'sweep.steps', false);
+        const deadline = performance.now() + this.resolveTimeoutMs(options.timeoutMs);
+        const rawMetrics: any = options.metrics;
+        if (!rawMetrics || typeof rawMetrics !== 'object' || Array.isArray(rawMetrics)) {
+            throw new Error(`sweep 'metrics' must be an object with optional keys: faces (string[]), sums (string[]), globals (string[]), samples ([{ face, points: [{x,y,z?}], component? }]), maxAbs (number).`);
+        }
+        const allowedMetricKeys = new Set(['faces', 'sums', 'globals', 'samples', 'maxAbs']);
+        for (const k of Object.keys(rawMetrics)) {
+            if (!allowedMetricKeys.has(k)) {
+                throw new Error(`sweep unknown metrics key '${k}'. Allowed keys: faces (string[]), sums (string[]), globals (string[]), samples ([{ face, points, component? }]), maxAbs (number).`);
+            }
+        }
+        const validateStrArray = (arr: any, field: string): string[] => {
+            if (arr === undefined) return [];
+            if (!Array.isArray(arr) || !arr.every((v: any) => typeof v === 'string' && v.length > 0)) {
+                throw new Error(`sweep metrics.${field} must be an array of non-empty strings (e.g. ["rho"]).`);
+            }
+            return arr;
+        };
+        const maxAbsLimit = rawMetrics.maxAbs ?? 1e6;
+        const mFaces = validateStrArray(rawMetrics.faces, 'faces');
+        const mSums = validateStrArray(rawMetrics.sums, 'sums');
+        const mGlobals = validateStrArray(rawMetrics.globals, 'globals');
+        const mSamples = rawMetrics.samples ?? [];
+        if (!Array.isArray(mSamples) || !mSamples.every((s: any) => s && typeof s.face === 'string' && Array.isArray(s.points))) {
+            throw new Error(`sweep metrics.samples must be an array of { face: string, points: [{ x, y, z? }], component?: number }.`);
+        }
 
         const registeredRules = eng.getRegisteredRuleNames();
         const reqInit = options.initRule || 'init';
@@ -380,30 +484,62 @@ export class SessionManager {
             throw new Error(`sweep initRule '${options.initRule}' not found. Available rules: ${registeredRules.join(', ')}.`);
         }
 
-        // Snapshot all faces if no init rule exists so every run starts from identical initial state
-        const initialSnapshots: Array<{ face: string; component: number; data: Float32Array }> = [];
-        if (!useInitRule) {
-            for (const f of eng.vGrid.dataContract.getFaceMappings()) {
-                for (let c = 0; c < f.numComponents; c++) {
-                    initialSnapshots.push({ face: f.name, component: c, data: await eng.readFace(f.name, undefined, c) });
-                }
-            }
+        const dims = eng.vGrid.dimensions;
+        const cells = dims.nx * dims.ny * (dims.nz || 1);
+        const faceMappings = eng.vGrid.dataContract.getFaceMappings();
+        const totalSnapshotBytes = faceMappings.reduce((acc, f) => acc + f.numComponents * cells * 4, 0);
+        if (totalSnapshotBytes > MAX_MCP_SWEEP_SNAPSHOT_BYTES) {
+            throw new Error(
+                `sweep state snapshot size (${totalSnapshotBytes} bytes) exceeds MAX_MCP_SWEEP_SNAPSHOT_BYTES (${MAX_MCP_SWEEP_SNAPSHOT_BYTES} bytes). Use a smaller grid for parametric sweeps.`
+            );
         }
 
+        // Snapshot tick/parity, params, all faces, and all globals so original simulation state is fully restored
+        const savedTick = eng.parityManager.currentTick;
         const savedParams = { ...eng.params };
+        const initialSnapshots: Array<{ face: string; component: number; data: Float32Array }> = [];
+        for (const f of faceMappings) {
+            for (let c = 0; c < f.numComponents; c++) {
+                initialSnapshots.push({
+                    face: f.name,
+                    component: c,
+                    data: new Float32Array(await this.withDeviceGuard(() => eng.readFace(f.name, undefined, c)))
+                });
+            }
+        }
+        const globalMappings = eng.vGrid.dataContract.getGlobalMappings();
+        const initialGlobals: Array<{ name: string; data: Uint8Array }> = [];
+        for (const g of globalMappings) {
+            const raw = await this.withDeviceGuard(() => eng.readGlobal(g.name));
+            initialGlobals.push({
+                name: g.name,
+                data: new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength))
+            });
+        }
+
         const results: McpSweepRunResult[] = [];
         try {
             for (const cfg of configs) {
+                if (performance.now() > deadline) {
+                    throw new Error(`sweep exceeded wall-clock time budget (${results.length}/${configs.length} runs completed). Reduce runs or steps.`);
+                }
                 Object.assign(eng.params, savedParams, cfg);
                 if (useInitRule) {
-                    await eng.initialize(reqInit, cfg, true);
+                    eng.parityManager.setTick(0);
+                    await this.withDeviceGuard(() => eng.initialize(reqInit, cfg, true));
                 } else {
+                    eng.parityManager.setTick(savedTick);
                     for (const snap of initialSnapshots) {
-                        await eng.writeFace(snap.face, snap.data, undefined, true, snap.component);
+                        await this.withDeviceGuard(() => eng.writeFace(snap.face, snap.data, undefined, true, snap.component));
+                    }
+                    if (eng.buffer.gpuGlobalBuffer) {
+                        for (const gs of initialGlobals) {
+                            eng.writeGlobal(gs.name, gs.data);
+                        }
                     }
                 }
 
-                await eng.step(steps);
+                await this.stepChunked(eng, steps, deadline, 'sweep');
 
                 let stable = true;
                 const metricsOut: McpSweepRunResult['metrics'] = {};
@@ -411,7 +547,7 @@ export class SessionManager {
                 if (mFaces.length > 0) {
                     metricsOut.faces = {};
                     for (const fName of mFaces) {
-                        const st = computeFieldNumericStats(await eng.readFace(fName));
+                        const st = computeFieldNumericStats(await this.withDeviceGuard(() => eng.readFace(fName)));
                         metricsOut.faces[fName] = st;
                         if (classifyStability(st, maxAbsLimit) !== 'ok') stable = false;
                     }
@@ -419,7 +555,7 @@ export class SessionManager {
                 if (mSums.length > 0) {
                     metricsOut.sums = {};
                     for (const fName of mSums) {
-                        const s = await eng.sumField(fName);
+                        const s = await this.withDeviceGuard(() => eng.sumField(fName));
                         metricsOut.sums[fName] = s;
                         if (!Number.isFinite(s)) stable = false;
                     }
@@ -427,7 +563,7 @@ export class SessionManager {
                 if (mGlobals.length > 0) {
                     metricsOut.globals = {};
                     for (const gName of mGlobals) {
-                        const vals = Array.from(await eng.readGlobal(gName));
+                        const vals = Array.from(await this.withDeviceGuard(() => eng.readGlobal(gName)));
                         metricsOut.globals[gName] = vals;
                         if (vals.some(v => !Number.isFinite(v))) stable = false;
                     }
@@ -436,7 +572,7 @@ export class SessionManager {
                     metricsOut.samples = [];
                     for (const spec of mSamples) {
                         const comp = spec.component ?? 0;
-                        const vals = Array.from(await eng.samplePoints(spec.face, spec.points, comp));
+                        const vals = Array.from(await this.withDeviceGuard(() => eng.samplePoints(spec.face, spec.points, comp)));
                         metricsOut.samples.push({ face: spec.face, component: comp, values: vals });
                         if (vals.some(v => !Number.isFinite(v) || Math.abs(v) > maxAbsLimit)) stable = false;
                     }
@@ -446,6 +582,21 @@ export class SessionManager {
             }
         } finally {
             Object.assign(eng.params, savedParams);
+            eng.parityManager.setTick(savedTick);
+            if (!this.sharedContext?.isLost) {
+                for (const snap of initialSnapshots) {
+                    try {
+                        await eng.writeFace(snap.face, snap.data, undefined, true, snap.component);
+                    } catch { /* ignore restore error if device was lost */ }
+                }
+                if (eng.buffer.gpuGlobalBuffer) {
+                    for (const gs of initialGlobals) {
+                        try {
+                            eng.writeGlobal(gs.name, gs.data);
+                        } catch { /* ignore restore error if device was lost */ }
+                    }
+                }
+            }
         }
 
         return { runsCount: results.length, stepsPerRun: steps, results };
@@ -500,7 +651,14 @@ export class SessionManager {
             globals: dc.getGlobalMappings().map(g => ({ name: g.name, type: g.type, count: g.count })),
             rules: dc.rules.map(r => r.type),
             params: { ...eng.params },
-            report: eng.sourceReport,
+            report: eng.sourceReport ? {
+                ...eng.sourceReport,
+                usedFaces: Array.from(eng.sourceReport.usedFaces),
+                usedGlobals: Array.from(eng.sourceReport.usedGlobals),
+                usedVec4Faces: Array.from(eng.sourceReport.usedVec4Faces),
+                usedInlineBcFaces: Array.from(eng.sourceReport.usedInlineBcFaces),
+                usedParityFaces: Array.from(eng.sourceReport.usedParityFaces)
+            } : undefined,
             createdAt: session.createdAt
         };
     }
@@ -551,6 +709,14 @@ export class SessionManager {
     destroyAll() {
         for (const id of this.sessions.keys()) {
             this.destroy(id);
+        }
+    }
+
+    shutdown() {
+        this.destroyAll();
+        if (this.sharedContext) {
+            try { this.sharedContext.destroy?.(); } catch { /* ignore */ }
+            this.sharedContext = undefined;
         }
     }
 }

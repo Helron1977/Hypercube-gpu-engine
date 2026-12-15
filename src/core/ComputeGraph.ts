@@ -179,7 +179,14 @@ export class ComputeGraph {
         let currentEnc = enc;
         for (const passSpec of passes) {
             if (passSpec.kind === 'clear_global') {
-                if (this.buffer.gpuGlobalBuffer) { currentEnc.clearBuffer(this.buffer.gpuGlobalBuffer); state.recorded = true; }
+                if (this.buffer.gpuGlobalBuffer) {
+                    for (const g of this.vGrid.dataContract.getGlobalMappings()) {
+                        if (g.type.startsWith('atomic')) {
+                            currentEnc.clearBuffer(this.buffer.gpuGlobalBuffer, g.byteOffset, g.count * 4);
+                        }
+                    }
+                    state.recorded = true;
+                }
             } else if (passSpec.kind === 'compute') {
                 if (passSpec.frequency && tick % passSpec.frequency !== 0) continue;
                 const pass = currentEnc.beginComputePass({ label: passSpec.label });

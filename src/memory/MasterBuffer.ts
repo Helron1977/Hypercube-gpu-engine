@@ -177,7 +177,7 @@ export class MasterBuffer implements IMasterBuffer {
             const dims = this.vGrid.config.dimensions;
             this._outputTexture = this.context.device.createTexture({
                 label: 'hypercube_output_texture',
-                size: [dims.nx, dims.ny, dims.nz || 1],
+                size: [dims.nx, dims.ny, 1],
                 format: 'rgba8unorm',
                 usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC
             });
@@ -494,6 +494,36 @@ export class MasterBuffer implements IMasterBuffer {
         } finally {
             this.globalLock = null;
             release();
+        }
+    }
+
+    public writeGlobalData(name: string, values: Float32Array | Int32Array | Uint8Array | number[]): void {
+        if (!this._gpuGlobalBuffer) throw new Error('Global storage not initialized.');
+        const mapping = this.vGrid.dataContract.getGlobal(name);
+        if (!mapping) throw new Error(`Global variable '${name}' not found.`);
+
+        let bytes: Uint8Array;
+        if (values instanceof Uint8Array) {
+            if (values.byteLength !== mapping.count * 4) {
+                throw new Error(`[MasterBuffer] writeGlobalData('${name}'): expected ${mapping.count * 4} bytes, got ${values.byteLength}.`);
+            }
+            bytes = values;
+        } else {
+            if (values.length !== mapping.count) {
+                throw new Error(`[MasterBuffer] writeGlobalData('${name}'): expected ${mapping.count} values, got ${values.length}.`);
+            }
+            const isInt = mapping.type === 'i32' || mapping.type === 'atomic_i32';
+            const typed = isInt
+                ? (values instanceof Int32Array ? values : Int32Array.from(values))
+                : (values instanceof Float32Array ? values : Float32Array.from(values));
+            bytes = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
+        }
+
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        this.context.device.queue.writeBuffer(this._gpuGlobalBuffer, mapping.byteOffset, copy.buffer as ArrayBuffer, 0, copy.byteLength);
+        if (this._globalHostBuffer) {
+            new Uint8Array(this._globalHostBuffer, mapping.byteOffset, copy.byteLength).set(copy);
         }
     }
 

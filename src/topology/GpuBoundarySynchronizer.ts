@@ -73,13 +73,6 @@ export class GpuBoundarySynchronizer implements IBoundarySynchronizer {
         this.device = context.device;
     }
 
-    private get batchBuffer(): GPUBuffer | undefined {
-        for (const stages of this.stagePlans.values()) {
-            for (const list of stages) if (list.length > 0) return list[0].batchBuf;
-        }
-        return undefined;
-    }
-
     private ensureInitialized(): void {
         if (this.pipeline || typeof this.device.createComputePipeline !== 'function') return;
         const mk = (sharded: boolean, label: string) => this.device.createComputePipeline({

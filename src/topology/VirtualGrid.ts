@@ -1,4 +1,4 @@
-import { BoundaryRole, BoundarySide, GridBoundaries, Dimension3D, HypercubeConfig, EngineDescriptor } from '../infrastructure/types';
+import { BoundaryCode, BoundaryRole, BoundarySide, GridBoundaries, Dimension3D, HypercubeConfig, EngineDescriptor } from '../infrastructure/types';
 import { DataContract } from '../infrastructure/DataContract';
 
 export type BoundaryKind = 'periodic' | 'fixed' | 'edge' | 'neumann' | 'mirror';
@@ -46,25 +46,17 @@ export class ChunkId {
     }
 }
 
-export enum BoundaryRoleID {
-    JOINT = 0, CONTINUITY = 1, WALL = 2, INFLOW = 3, OUTFLOW = 4,
-    SYMMETRY = 5, ABSORBING = 6, CLAMPED = 7, DIRICHLET = 8, NEUMANN = 9, MOVING_WALL = 10
-}
-
 export interface ResolvedTopology {
     leftRole: number; rightRole: number; topRole: number;
     bottomRole: number; frontRole: number; backRole: number;
 }
 
+export type AxialFace = 'left' | 'right' | 'top' | 'bottom' | 'front' | 'back';
+
 export interface JointDescriptor {
     role: BoundaryRole;
     neighborId?: string;
-    face: 'left' | 'right' | 'top' | 'bottom' | 'front' | 'back'
-        | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
-        | 'front-left' | 'front-right' | 'front-top' | 'front-bottom'
-        | 'back-left' | 'back-right' | 'back-top' | 'back-bottom'
-        | 'front-top-left' | 'front-top-right' | 'front-bottom-left' | 'front-bottom-right'
-        | 'back-top-left' | 'back-top-right' | 'back-bottom-left' | 'back-bottom-right';
+    face: AxialFace;
 }
 
 export interface VirtualChunk {
@@ -131,22 +123,7 @@ export interface IBoundarySynchronizer {
     syncAll(vGrid: IVirtualGrid, bridge: any, parityManager?: any, mode?: 'read' | 'write', encoder?: GPUCommandEncoder): void;
 }
 
-const ALL_26_FACES: JointDescriptor['face'][] = [
-    'left', 'right', 'top', 'bottom', 'front', 'back',
-    'top-left', 'top-right', 'bottom-left', 'bottom-right',
-    'front-left', 'front-right', 'front-top', 'front-bottom',
-    'back-left', 'back-right', 'back-top', 'back-bottom',
-    'front-top-left', 'front-top-right', 'front-bottom-left', 'front-bottom-right',
-    'back-top-left', 'back-top-right', 'back-bottom-left', 'back-bottom-right'
-];
-
-const ROLE_TO_ID: Record<string, BoundaryRoleID> = {
-    wall: BoundaryRoleID.WALL, inflow: BoundaryRoleID.INFLOW, outflow: BoundaryRoleID.OUTFLOW,
-    periodic: BoundaryRoleID.CONTINUITY, joint: BoundaryRoleID.CONTINUITY,
-    symmetry: BoundaryRoleID.SYMMETRY, absorbing: BoundaryRoleID.ABSORBING,
-    dirichlet: BoundaryRoleID.DIRICHLET, neumann: BoundaryRoleID.NEUMANN,
-    clamped: BoundaryRoleID.CLAMPED, moving_wall: BoundaryRoleID.MOVING_WALL
-};
+const AXIAL_6_FACES: AxialFace[] = ['left', 'right', 'top', 'bottom', 'front', 'back'];
 
 export function faceToDelta(face: string): [number, number, number] {
     const t = face.split('-');
@@ -173,7 +150,7 @@ export class MapConstructor implements IMapConstructor {
                 for (let cx = 0; cx < chunks.x; cx++) {
                     const lnx = sizeOf(dims.nx, chunks.x, cx);
                     const joints: JointDescriptor[] = [];
-                    for (const face of ALL_26_FACES) {
+                    for (const face of AXIAL_6_FACES) {
                         const j = this.deduceJoint(cx, cy, cz, face, chunks, globalBoundaries);
                         if (j) joints.push(j);
                     }
@@ -217,10 +194,10 @@ export class TopologyResolver {
     resolve(vChunk: VirtualChunk, _chunkLayout: { x: number; y: number; z?: number }, globalBoundaries: GridBoundaries): ResolvedTopology {
         const res: any = { leftRole: 0, rightRole: 0, topRole: 0, bottomRole: 0, frontRole: 0, backRole: 0 };
         const bounds = (globalBoundaries || {}) as Record<string, any>;
-        for (const face of ['left', 'right', 'top', 'bottom', 'front', 'back'] as const) {
+        for (const face of AXIAL_6_FACES) {
             const joint = vChunk.joints.find(j => j.face === face);
-            const roleStr = joint ? joint.role : (bounds[face] || bounds.all || { role: 'wall' }).role;
-            res[`${face}Role`] = ROLE_TO_ID[roleStr] ?? BoundaryRoleID.WALL;
+            const roleStr = (joint ? joint.role : (bounds[face] || bounds.all || { role: 'wall' }).role) as BoundaryRole;
+            res[`${face}Role`] = roleStr === 'joint' ? BoundaryCode.periodic : (BoundaryCode[roleStr] ?? BoundaryCode.wall);
         }
         return res;
     }

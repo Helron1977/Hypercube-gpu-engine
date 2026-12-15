@@ -97,19 +97,19 @@ describe('Lot 3 — Dispatcher Decomposition, GPU Caching & VRAM Lifecycle (TDD)
             const bgSpy = vi.spyOn(engine.dispatcher.device, 'createBindGroup');
             bgSpy.mockClear();
 
-            // 2 chunks -> at most 2 bindGroups created even across 4 calls
+            // 2 chunks * 2 slots -> 4 cached bindGroups total across 4 calls (zero recreation on calls 2..4)
             for (let i = 0; i < 4; i++) {
                 await engine.seed('u', 4 + i, 4, 2, 1.0);
             }
-            expect(bgSpy).toHaveBeenCalledTimes(2);
+            expect(bgSpy).toHaveBeenCalledTimes(4);
 
             bgSpy.mockClear();
             engine.shapes.add({ type: 'circle', position: { x: 4, y: 4 }, dimensions: { w: 2, h: 2 }, propertyValue: 1.0 });
             for (let i = 0; i < 4; i++) {
                 await engine.dispatcher.rasterizeShapes('u');
             }
-            // 2 chunks -> at most 2 cached bindGroups across 4 calls
-            expect(bgSpy).toHaveBeenCalledTimes(2);
+            // 2 chunks * 2 slots -> 4 cached bindGroups across 4 calls
+            expect(bgSpy).toHaveBeenCalledTimes(4);
 
             engine.destroy();
         });

@@ -18,18 +18,26 @@ export class HypercubeGPUContext implements IGpuContext {
     private _isMock = false;
     private _isNative = false;
     private _debug = false;
+    private _isLost = false;
+    private _isDestroyed = false;
+    private _lostMessage: string | null = null;
+    private _lostPromise: Promise<{ reason: string; message: string }> | null = null;
 
     public static fromDevice(device: GPUDevice, adapter?: GPUAdapter): HypercubeGPUContext {
         const ctx = new HypercubeGPUContext();
         ctx._device = device;
         ctx._adapter = adapter || null;
+        ctx.attachDeviceLost(device);
         return ctx;
     }
 
     public get isMock(): boolean { return this._isMock; }
     public get isNative(): boolean { return this._isNative; }
+    public get isLost(): boolean { return this._isLost; }
+    public get lostMessage(): string | null { return this._lostMessage; }
+    public get lostPromise(): Promise<{ reason: string; message: string }> | null { return this._lostPromise; }
     public get debug(): boolean { return this._debug; }
-    public get isInitialized(): boolean { return this._device !== null; }
+    public get isInitialized(): boolean { return this._device !== null && !this._isLost; }
     public get limits(): GPUSupportedLimits { return this.device.limits; }
     public get device(): GPUDevice {
         if (!this._device) throw new Error('[HypercubeGPUContext] Device not initialized. Call initialize() or use fromDevice().');
@@ -42,7 +50,16 @@ export class HypercubeGPUContext implements IGpuContext {
 
     public async initialize(mockDevice?: any, debug: boolean = false): Promise<void> {
         this._debug = debug;
-        if (mockDevice) { this._device = mockDevice; this._isMock = true; return; }
+        this._isLost = false;
+        this._isDestroyed = false;
+        this._lostMessage = null;
+        this._lostPromise = null;
+        if (mockDevice) {
+            this._device = mockDevice;
+            this._isMock = true;
+            this.attachDeviceLost(mockDevice);
+            return;
+        }
 
         const useNative = typeof process !== 'undefined' && process.env.HYPERCUBE_USE_NATIVE === 'true';
         if (typeof navigator === 'undefined' || !navigator.gpu || useNative) {
@@ -60,6 +77,33 @@ export class HypercubeGPUContext implements IGpuContext {
         this._adapter = adapter;
         this._device = await adapter.requestDevice({ label: 'gpu_context_device', requiredLimits: this.buildOptimalLimits(adapter) });
         this._isMock = (adapter as any).isMock === true;
+        this.attachDeviceLost(this._device);
+    }
+
+    private attachDeviceLost(device: any): void {
+        if (!device) return;
+        if (typeof device.addEventListener === 'function') {
+            try {
+                device.addEventListener('uncapturederror', (ev: any) => {
+                    const msg = ev?.error?.message || String(ev?.error || 'uncaptured GPU error');
+                    this._lostMessage = this._lostMessage || msg;
+                });
+            } catch { /* ignore if unsupported */ }
+        }
+        if (!device.lost || typeof device.lost.then !== 'function') {
+            this._lostPromise = null;
+            return;
+        }
+        this._lostPromise = device.lost.then((info: any) => {
+            const reason = String(info?.reason || 'unknown');
+            const message = String(info?.message || 'WebGPU device was lost');
+            if (!this._isDestroyed) {
+                this._isLost = true;
+                this._lostMessage = `${reason}: ${message}`;
+                this._device = null;
+            }
+            return { reason, message };
+        });
     }
 
     public buildOptimalLimits(adapter: GPUAdapter): Record<string, number> {
@@ -95,6 +139,7 @@ export class HypercubeGPUContext implements IGpuContext {
         this._adapter = adapter;
         this._device = await adapter.requestDevice({ label: 'native_node_device', requiredLimits: this.buildOptimalLimits(adapter) });
         this._isNative = true;
+        this.attachDeviceLost(this._device);
     }
 
     public async createComputePipelineAsync(code: string, label = 'Compute Pipeline', entryPoint = 'main'): Promise<GPUComputePipeline> {
@@ -107,6 +152,7 @@ export class HypercubeGPUContext implements IGpuContext {
     }
 
     public destroy(): void {
+        this._isDestroyed = true;
         this._device?.destroy();
         this._device = null; this._adapter = null; this._nativeGpu = null; this._isMock = false;
     }

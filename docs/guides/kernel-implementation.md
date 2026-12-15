@@ -35,8 +35,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 | `@grid` | `// @grid 512x512` or `// @grid 128x128x128` | Sets logical dimensions (`nz > 1` enables 3D mode). |
 | `@chunks` | `// @chunks 2x2` or `// @chunks 2x2x2` | Domain decomposition into sub-chunks. |
 | `@ghosts` | `// @ghosts 0` / `// @ghosts 1` | Halo thickness (`0` enables zero-pass inline `read_bc_*`). |
-| `@face` | `// @face <name> <type> [pingpong] [triple] [sync] [slots=N] [comp=N]` | Types: `scalar`, `f32`, `f16x2`, `f16x4`, `u32`, `i32`, `vec2`, `vec3`, `vec4`, `tensor`, `tensor3D`, `atomic_i32`, `atomic_f32`. |
-| `@param` | `// @param <name> <default>` | Exposed via `get_params().<name>` and `engine.params.<name>`. |
+| `@face` | `// @face <name> <type> [pingpong] [triple] [sync] [slots=N] [comp=N]` | Types: `scalar`, `f32`, `f16x2`, `f16x4`, `u32`, `i32`, `vec2`, `vec3`, `vec4`, `tensor`, `tensor3D`, `atomic_i32`, `atomic_f32`. `slots` in `1..4`. |
+| `@global` | `// @global <name> f32\|i32\|atomic_f32\|atomic_i32 [count]` | Shared global storage (`control_pipe`, binding 3). Atomic globals auto-clear at the start of each step; non-atomic globals persist. |
+| `@param` | `// @param <name> <default> [min, max, step]` | Exposed via `get_params().<name>` and `engine.params.<name>`. |
 | `@boundary` | `// @boundary [face] <side\|all> <role> [value]` | Roles: `wall` (`-1` mirror), `neumann`, `symmetry` (`+1` mirror), `dirichlet`, `periodic`, `outflow`, `clamped`, `absorbing`, `inflow`, `moving_wall`. |
 | `@tile` | `// @tile <face> <radius>` | Generates workgroup SRAM tile loader (`load_tile_<face>()` / `read_tile_<face>()`). |
 | `@rule` | `// @rule <name> fn <entryPoint>` | Declares a compute rule entry point. |
@@ -55,7 +56,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   - `u32` / `i32`: automatic `bitcast`
   - Contiguous 4-wide scalar loads: `read4_<face>(...)` / `write4_<face>(..., vec4<f32>)`
 - **Boundary-Safe Reads**:
-  - `read_bc_<face>(ix: i32, iy: i32[, iz: i32])` — reads ghost cells when `ghosts > 0`, or applies the boundary rule inline when `ghosts === 0` (mono-chunk).
+  - `read_bc_<face>(ix: i32, iy: i32[, iz: i32][, d: u32])` — reads ghost cells when `ghosts > 0`, or applies the boundary rule inline when `ghosts === 0` (mono-chunk), for scalar, packed (`f16x2`/`f16x4`), integer (`u32`/`i32`), and multi-component faces.
 - **Atomics & Globals**:
   - `atomicAdd_<face>(x, y[, z], val)`
   - `read_global_<name>(idx)`, `write_global_<name>(idx, val)`, `atomicAdd_global_<name>(idx, val)`
@@ -82,9 +83,11 @@ await engine.step(64);
 engine.params.alpha = 0.15;
 await engine.step(32);
 
-// Direct chunk-streamed readback & bit-exact GPU sum
+// Direct chunk-streamed readback, point probe, globals, sum, and built-in verifier
 const field = await engine.readFace('u');
+const samples = await engine.samplePoints('u', [{ x: 0, y: 0 }, { x: 64, y: 64 }]);
 const total = await engine.sumField('u');
+const check = await engine.verify({ face: 'u', steps: 32, conservationTol: 1e-5 });
 
 // Hot-reload kernel source
 await engine.use({ step: updatedWgslSource });

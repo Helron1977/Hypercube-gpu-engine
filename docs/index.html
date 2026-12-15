@@ -49,7 +49,7 @@
         <tbody>
           <tr><td>0</td><td><code>main_pipe</code></td><td><code>storage, read_write</code> <code>array&lt;f32&gt;</code></td><td>Standard field storage (per-chunk slice).</td></tr>
           <tr><td>1</td><td><code>sync_pipe</code> / <code>reduction_partials</code></td><td><code>storage, read_write</code></td><td>Atomic faces (Simulation) or workgroup partial sums (Reduction).</td></tr>
-          <tr><td>3</td><td><code>global_pipe</code></td><td><code>storage, read_write</code></td><td>Shared globals &amp; 2-pass GPU reduction target globals.</td></tr>
+          <tr><td>3</td><td><code>control_pipe</code></td><td><code>storage, read_write</code></td><td>Shared globals &amp; 2-pass GPU reduction target globals.</td></tr>
           <tr><td>4</td><td><code>uniforms</code></td><td><code>uniform</code> <code>Uniforms</code></td><td>Hardware constant-cache <code>vec4</code>-packed metadata and parity pointers.</td></tr>
         </tbody>
       </table>
@@ -86,9 +86,10 @@
       <pre>import { GpuCoreFactory } from 'hypercube-gpu-core';
 
 const engine = await GpuCoreFactory.build('Sim2D', wgslSource);
-await engine.writeFace('u', initialData);
+await engine.initialize('init');
 await engine.step(64);
-const out = await engine.readFace('u');
+const report = await engine.verify({ face: 'u', steps: 32, conservationTol: 1e-5 });
+const samples = await engine.samplePoints('u', [{ x: 0, y: 0 }, { x: 16, y: 16 }]);
 const sum = await engine.sumField('u');
 engine.destroy();</pre>
     </section>

@@ -46,8 +46,8 @@ export class GpuDispatcher {
             this.context = { device: this.device, isInitialized: true } as any;
         }
 
-        this.shapes = new ShapeSubsystem(this.device, this.context);
-        this.renderer = new GpuRenderer(this.device, this.vGrid, this.buffer, this.parityManager, this.debug);
+        this.shapes = new ShapeSubsystem(this.device);
+        this.renderer = new GpuRenderer(this.device, this.vGrid, this.buffer, this.parityManager);
         this.seeder = new GpuSeeder(this.device, this.vGrid, this.buffer, this.shapes);
         this.boundarySync = new GpuBoundarySynchronizer({ device: this.device, isInitialized: true } as any);
         this.calculateWorkgroupLimits();
@@ -71,7 +71,13 @@ export class GpuDispatcher {
             this.ghostsDirty = false;
         }
 
-        if (this.needsGlobalClear && this.buffer.gpuGlobalBuffer) enc.clearBuffer(this.buffer.gpuGlobalBuffer);
+        if (this.needsGlobalClear && this.buffer.gpuGlobalBuffer) {
+            for (const g of this.dataContract.getGlobalMappings()) {
+                if (g.type.startsWith('atomic')) {
+                    enc.clearBuffer(this.buffer.gpuGlobalBuffer, g.byteOffset, g.count * 4);
+                }
+            }
+        }
         await this.executeComputeChain(enc, rules, ruleIndex, paritySlot);
 
         if (!encoder && hasGhosts) this.boundarySync.syncAll(this.vGrid, this.buffer, this.parityManager, 'write', enc);

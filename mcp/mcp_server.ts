@@ -1,352 +1,465 @@
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { SessionManager, DEFAULT_MCP_READ_MAX_BYTES, HARD_MCP_READ_MAX_BYTES, MAX_MCP_SAMPLE_POINTS, MAX_MCP_SWEEP_RUNS, MAX_MCP_WRITE_BYTES } from "./SessionManager.js";
+import {
+    SessionManager,
+    DEFAULT_MCP_READ_MAX_BYTES,
+    HARD_MCP_READ_MAX_BYTES,
+    MAX_MCP_SAMPLE_POINTS,
+    MAX_MCP_SWEEP_RUNS,
+    MAX_MCP_WRITE_BYTES,
+    MAX_MCP_STEPS,
+    MAX_MCP_CALL_TIME_MS,
+    MAX_MCP_SWEEP_SNAPSHOT_BYTES
+} from "./SessionManager.js";
 
 /**
  * MCP SERVER [v8.0-core]
- * Hypercube AI Interface. Purely WGSL-driven.
+ * Process-isolated stdio transport: native C++ Dawn logs (fd 1) are routed to stderr (fd 2),
+ * while JSON-RPC frames travel exclusively over dedicated fd 3 -> parent stdout.
  */
+if (process.env.HYPERCUBE_MCP_WORKER !== "1") {
+    const child = spawn(process.execPath, process.argv.slice(1), {
+        stdio: ["pipe", 2, 2, "pipe"],
+        env: { ...process.env, HYPERCUBE_MCP_WORKER: "1" },
+        windowsHide: true
+    });
 
-const noop = () => {};
-console.log = noop;
-console.info = noop;
-console.debug = noop;
-console.warn = noop;
-
-// STDOUT PROTECTION for MCP Protocol
-const originalStdoutWrite = process.stdout.write;
-(process.stdout as any).write = function (chunk: any, _encoding?: any, _callback?: any) {
-    const str = typeof chunk === 'string' ? chunk : chunk.toString();
-    if (str.trim().startsWith('{')) {
-        return originalStdoutWrite.call(process.stdout, chunk, _encoding, _callback);
+    process.stdin.pipe(child.stdin!);
+    const rpcFromChild = child.stdio[3] as NodeJS.ReadableStream | null;
+    if (rpcFromChild) {
+        rpcFromChild.pipe(process.stdout);
     }
-    return process.stderr.write(chunk, _encoding, _callback);
+
+    child.on("close", (code, signal) => {
+        if (signal) process.kill(process.pid, signal);
+        else process.exit(code ?? 0);
+    });
+    child.on("error", (err) => {
+        process.stderr.write(`[hypercube-mcp] Failed to launch isolated worker: ${err.message}\n`);
+        process.exit(1);
+    });
+    process.on("SIGINT", () => child.kill("SIGINT"));
+    process.on("SIGTERM", () => child.kill("SIGTERM"));
+} else {
+    startWorker();
+}
+
+const HELP_SECTIONS: Record<string, string> = {
+    directives: [
+        "## Directives WGSL (strictement en commentaires `// @...`, jamais en attributs WGSL)",
+        "- `// @grid NxM` ou `// @grid NxMxP` (ex: `// @grid 80x48`)",
+        "- `// @chunks CxCy[xCz]` (optionnel, défaut 1x1)",
+        "- `// @ghosts 0` (inline `read_bc_*`) ou `1` (halo GPU)",
+        "- `// @face <name> scalar|vec2|vec4|f16x2|f16x4|u32|i32|atomic_f32 [pingpong|triple]`",
+        "- `// @param <name> <default> [min, max, step]`",
+        "- `// @global <name> f32|i32|atomic_f32 [count]`",
+        "- `// @rule init fn <entryInit>` (exécuté au spawn et via `hypercube_init`, exclu de `step()`, préserve le batching)",
+        "- `// @rule <name> fn <entryStep>` (règles exécutées dans l'ordre à chaque `step()`)"
+    ].join("\n"),
+    boundaries: [
+        "## Conditions aux limites (`// @boundary`)",
+        "- Syntaxe: `// @boundary [face] all|left|right|top|bottom|front|back <role> [value]`",
+        "- Rôles: `periodic`, `neumann`, `symmetry`, `wall`, `dirichlet`, `outflow`, `clamped`, `absorbing`.",
+        "- ATTENTION: `wall` effectue une réflexion antisymétrique (`-inner`, vitesses no-slip). Pour un scalaire à flux nul (densité, température, pression), utiliser `neumann 0` ou `symmetry`."
+    ].join("\n"),
+    accessors: [
+        "## Accesseurs WGSL générés (2D: `(x, y)`, 3D: `(x, y, z)`, coordonnées `u32`, `read_bc_*` en `i32`)",
+        "- Scalaires: `read_<f>(x, y)` / `write_<f>(x, y, val)` / `read_bc_<f>(ix, iy)`",
+        "- `vec2` / `vec4`: `read_vec_<f>(x, y)` / `write_vec_<f>(x, y, vec)` OU indexé par composante `read_<f>(x, y, comp)` / `write_<f>(x, y, comp, val)`",
+        "- Paramètres: `get_params().<name>` (ne pas indexer `uniforms.params` manuellement)",
+        "- Globaux: `read_global_<g>(idx)` / `write_global_<g>(idx, val)` / `atomicAdd_global_<g>(idx, val)` (`idx: u32`, `val: f32`). Les globaux `f32`/`i32` persistent entre les pas ; `atomic_f32`/`atomic_i32` sont remis à 0 en début de chaque pas.",
+        "- Multi-règles: les faces `pingpong` basculent une fois en fin de step; les faces sans `pingpong` sont immédiatement visibles par la règle suivante du même step.",
+        "- Workgroup: `@workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)` (ou `HYPERCUBE_WG_Z` en 3D); bornes: `uniforms.nx`, `uniforms.ny`, `uniforms.nz`; compteur: `uniforms.tick` (ne pas tester `uniforms.tick == 0u` dans une règle step — utiliser `@rule init`)."
+    ].join("\n"),
+    verify: [
+        "## Vérification (`hypercube_verify`)",
+        "- Détecte NaN, Inf, divergence (`maxAbs`) avec tick exact d'explosion (`checkEvery=1`), et dérive de conservation (`conservationTol`).",
+        "- `compareResolution`: par défaut `factor=2, stepsMultiplier=4` (diffusion parabolique dt ~ dx^2). Pour advection/ondes hyperboliques CFL, passer `stepsMultiplier: 2` et `params: { dt: dt / 2 }`."
+    ].join("\n"),
+    sweep: [
+        "## Balayage paramétrique (`hypercube_sweep`)",
+        "- Paramètres: `runs: [{ param: val }]` OU `grid: { param: [v1, v2] }` (<= " + MAX_MCP_SWEEP_RUNS + " configs), `steps` (<= " + MAX_MCP_STEPS + "), `initRule?` (défaut `'init'`), `timeoutMs?` (défaut " + MAX_MCP_CALL_TIME_MS + " ms), snapshot max " + Math.round(MAX_MCP_SWEEP_SNAPSHOT_BYTES / (1024 * 1024)) + " MiB.",
+        "- `metrics` (obligatoire, clés strictes): `{ faces?: [\"u\"], sums?: [\"u\"], globals?: [\"g\"], samples?: [{ face: \"u\", points: [{ x: 4, y: 4 }], component?: 0 }], maxAbs?: 1e6 }`.",
+        "- Réinitialise entre chaque run (`initRule` ou snapshot) et restaure intégralement faces, paramètres, tick/parité et globales d'origine en fin de balayage.",
+        "- Restitution utilisateur : ne donne pas un seul nombre ; présente une fourchette et classe les hypothèses par impact (tableau « résultat selon chaque hypothèse, la plus influente en tête »).",
+        "- Note: les résultats de modèles simplifiés (foule, incendie, inondation) sont illustratifs et non prédictifs pour la sécurité."
+    ].join("\n")
 };
 
-const server = new Server(
-    { name: "hypercube-gpu-core", version: "8.0.0" },
-    { capabilities: { tools: {} } }
-);
+function getHelpText(topic?: string): string {
+    const key = (topic || "all").toLowerCase().trim();
+    if (key === "wgsl") {
+        return [HELP_SECTIONS.directives, HELP_SECTIONS.boundaries, HELP_SECTIONS.accessors].join("\n\n");
+    }
+    if (key in HELP_SECTIONS) return HELP_SECTIONS[key];
+    return Object.values(HELP_SECTIONS).join("\n\n");
+}
 
-const sessions = new SessionManager();
+function startWorker(): void {
+    const noop = () => {};
+    console.log = noop;
+    console.info = noop;
+    console.debug = noop;
+    console.warn = noop;
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-        { name: "ping", description: "Vérifie la connectivité.", inputSchema: { type: "object", properties: {} } },
-        { name: "hypercube_list", description: "Liste les simulations actives.", inputSchema: { type: "object", properties: {} } },
-        {
-            name: "hypercube_spawn",
-            description: "Crée une simulation à partir d'un shader WGSL avec directives //@grid, //@face, //@rule. Exécute automatiquement //@rule init au spawn sauf si autoInit=false.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    shader: { type: "string", description: "Source WGSL avec directives souveraines." },
-                    topology: { type: "object", description: "Surcharges optionnelles {nx, ny, nz}" },
-                    autoInit: { type: "boolean", default: true, description: "Exécuter automatiquement @rule init au spawn." }
-                },
-                required: ["shader"]
-            }
-        },
-        {
-            name: "hypercube_destroy",
-            description: "Libère les ressources GPU d'une simulation.",
-            inputSchema: {
-                type: "object",
-                properties: { engineId: { type: "string" } },
-                required: ["engineId"]
-            }
-        },
-        {
-            name: "hypercube_init",
-            description: "Exécute une règle d'initialisation (@rule init ou nom personnalisé) une fois sur le GPU sans casser le batching.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    engineId: { type: "string" },
-                    ruleName: { type: "string", default: "init", description: "Nom de la règle à exécuter (défaut: 'init')." },
-                    params: { type: "object", description: "Surcharges de paramètres optionnelles." }
-                },
-                required: ["engineId"]
-            }
-        },
-        {
-            name: "hypercube_step",
-            description: "Avance la simulation de N pas.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    engineId: { type: "string" },
-                    steps: { type: "number", default: 1 },
-                    params: { type: "object", description: "Surcharges de paramètres." }
-                },
-                required: ["engineId"]
-            }
-        },
-        {
-            name: "hypercube_write_face",
-            description: `Injecte des données f32 dans une face depuis Base64 ('data') ou un tableau JSON ('values'). Plafond ${MAX_MCP_WRITE_BYTES} octets.`,
-            inputSchema: {
-                type: "object",
-                properties: {
-                    engineId: { type: "string" },
-                    faceName: { type: "string" },
-                    data: { type: "string", description: "Float32Array encodé en Base64." },
-                    values: { type: "array", items: { type: "number" }, description: "Tableau de flottants (taille = nx*ny*nz)." },
-                    component: { type: "number", default: 0 },
-                    fillAllSlots: { type: "boolean", default: true }
-                },
-                required: ["engineId", "faceName"]
-            }
-        },
-        {
-            name: "hypercube_read_face",
-            description: `Lit les statistiques d'une face (includeData=false par défaut). Supporte region, stride et maxBytes (défaut ${DEFAULT_MCP_READ_MAX_BYTES}, max ${HARD_MCP_READ_MAX_BYTES}) lorsque includeData=true.`,
-            inputSchema: {
-                type: "object",
-                properties: {
-                    engineId: { type: "string" },
-                    faceName: { type: "string" },
-                    component: { type: "number", default: 0 },
-                    includeData: { type: "boolean", default: false, description: "Si true, inclut le payload Base64 f32 (plafonné par maxBytes)." },
-                    region: {
-                        type: "object",
-                        description: "Sous-région {x, y, z, nx, ny, nz}.",
-                        properties: {
-                            x: { type: "number" }, y: { type: "number" }, z: { type: "number" },
-                            nx: { type: "number" }, ny: { type: "number" }, nz: { type: "number" }
+    const server = new Server(
+        { name: "hypercube-gpu-core", version: "8.0.0" },
+        { capabilities: { tools: {} } }
+    );
+
+    const sessions = new SessionManager();
+    const rpcOut = fs.createWriteStream("", { fd: 3, autoClose: false });
+
+    let inFlight = 0;
+    let stdinEnded = false;
+    let shutdownTimer: ReturnType<typeof setTimeout> | null = null;
+    let shuttingDown = false;
+
+    const scheduleShutdownIfIdle = () => {
+        if (!stdinEnded || inFlight > 0 || shuttingDown) return;
+        if (shutdownTimer) clearTimeout(shutdownTimer);
+        shutdownTimer = setTimeout(() => {
+            if (!stdinEnded || inFlight > 0 || shuttingDown) return;
+            shuttingDown = true;
+            sessions.shutdown();
+            rpcOut.end(() => process.exit(0));
+            setTimeout(() => process.exit(0), 250).unref();
+        }, 30);
+    };
+
+    const enterRequest = () => {
+        inFlight++;
+        if (shutdownTimer) {
+            clearTimeout(shutdownTimer);
+            shutdownTimer = null;
+        }
+    };
+    const leaveRequest = () => {
+        inFlight = Math.max(0, inFlight - 1);
+        scheduleShutdownIfIdle();
+    };
+
+    process.stdin.on("end", () => {
+        stdinEnded = true;
+        scheduleShutdownIfIdle();
+    });
+
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+        enterRequest();
+        try {
+            return {
+        tools: [
+            { name: "ping", description: "Vérifie la connectivité.", inputSchema: { type: "object", properties: {} } },
+            {
+                name: "hypercube_help",
+                description: "Référence WGSL des directives `// @...`, accesseurs, conditions aux limites, verify et sweep.",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        topic: {
+                            type: "string",
+                            enum: ["all", "wgsl", "directives", "boundaries", "accessors", "verify", "sweep"],
+                            default: "wgsl"
+                        }
+                    }
+                }
+            },
+            { name: "hypercube_list", description: "Liste les simulations actives.", inputSchema: { type: "object", properties: {} } },
+            {
+                name: "hypercube_spawn",
+                description: "Crée une simulation GPU depuis WGSL à directives `// @...` (appeler `hypercube_help('wgsl')` si besoin). Exécute `// @rule init` au spawn sauf si autoInit=false.",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        shader: { type: "string", description: "Source WGSL avec directives `// @...`." },
+                        topology: { type: "object", description: "Surcharges {nx, ny, nz}." },
+                        autoInit: { type: "boolean", default: true }
+                    },
+                    required: ["shader"]
+                }
+            },
+            {
+                name: "hypercube_destroy",
+                description: "Libère les ressources GPU d'une simulation.",
+                inputSchema: { type: "object", properties: { engineId: { type: "string" } }, required: ["engineId"] }
+            },
+            {
+                name: "hypercube_init",
+                description: "Exécute `// @rule init fn <entry>` (ou règle nommée) une fois sans casser le batching.",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        ruleName: { type: "string", default: "init" },
+                        params: { type: "object" }
+                    },
+                    required: ["engineId"]
+                }
+            },
+            {
+                name: "hypercube_step",
+                description: `Avance de N pas (1..${MAX_MCP_STEPS}, découpé anti-TDR, budget temps ${MAX_MCP_CALL_TIME_MS} ms).`,
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        steps: { type: "number", default: 1 },
+                        params: { type: "object" },
+                        timeoutMs: { type: "number" }
+                    },
+                    required: ["engineId"]
+                }
+            },
+            {
+                name: "hypercube_write_face",
+                description: `Injecte des f32 dans une face ('data' Base64 ou 'values' number[], max ${MAX_MCP_WRITE_BYTES} o).`,
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        faceName: { type: "string" },
+                        data: { type: "string" },
+                        values: { type: "array", items: { type: "number" } },
+                        component: { type: "number", default: 0 },
+                        fillAllSlots: { type: "boolean", default: true }
+                    },
+                    required: ["engineId", "faceName"]
+                }
+            },
+            {
+                name: "hypercube_read_face",
+                description: `Lit les stats d'une face (includeData=false par défaut; si true: region/stride/maxBytes <= ${HARD_MCP_READ_MAX_BYTES}).`,
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        faceName: { type: "string" },
+                        component: { type: "number", default: 0 },
+                        includeData: { type: "boolean", default: false },
+                        region: { type: "object" },
+                        stride: {},
+                        maxBytes: { type: "number", default: DEFAULT_MCP_READ_MAX_BYTES }
+                    },
+                    required: ["engineId", "faceName"]
+                }
+            },
+            {
+                name: "hypercube_read_global",
+                description: "Lit une variable globale GPU déclarée via `// @global`.",
+                inputSchema: {
+                    type: "object",
+                    properties: { engineId: { type: "string" }, globalName: { type: "string" } },
+                    required: ["engineId", "globalName"]
+                }
+            },
+            {
+                name: "hypercube_sample",
+                description: `Échantillonne 1..${MAX_MCP_SAMPLE_POINTS} cellules {x,y,z?} en VRAM sans transférer la grille.`,
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        faceName: { type: "string" },
+                        component: { type: "number", default: 0 },
+                        points: {
+                            type: "array",
+                            items: {
+                                type: "object",
+                                properties: { x: { type: "number" }, y: { type: "number" }, z: { type: "number" } },
+                                required: ["x", "y"]
+                            }
                         }
                     },
-                    stride: { description: "Pas de sous-échantillonnage entier ou {x, y, z} (>= 1)." },
-                    maxBytes: { type: "number", default: DEFAULT_MCP_READ_MAX_BYTES }
-                },
-                required: ["engineId", "faceName"]
-            }
-        },
-        {
-            name: "hypercube_read_global",
-            description: "Lit une variable globale GPU déclarée via //@global.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    engineId: { type: "string" },
-                    globalName: { type: "string" }
-                },
-                required: ["engineId", "globalName"]
-            }
-        },
-        {
-            name: "hypercube_sample",
-            description: `Échantillonne directement 1 à ${MAX_MCP_SAMPLE_POINTS} cellules (x, y, z) d'une face en VRAM sans transférer la grille complète.`,
-            inputSchema: {
-                type: "object",
-                properties: {
-                    engineId: { type: "string" },
-                    faceName: { type: "string" },
-                    component: { type: "number", default: 0 },
-                    points: {
-                        type: "array",
-                        items: {
+                    required: ["engineId", "faceName", "points"]
+                }
+            },
+            {
+                name: "hypercube_verify",
+                description: "Vérifie stabilité (NaN/Inf/divergence), conservation et convergence 2 résolutions (voir `hypercube_help('verify')`).",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        face: { type: "string" },
+                        steps: { type: "number" },
+                        component: { type: "number", default: 0 },
+                        checkEvery: { type: "number" },
+                        maxAbs: { type: "number", default: 1e6 },
+                        checkConservation: { type: "boolean", default: true },
+                        conservedFace: { type: "string" },
+                        conservedGlobal: { type: "string" },
+                        conservationTol: { type: "number" },
+                        compareResolution: { type: "object" }
+                    },
+                    required: ["engineId", "face", "steps"]
+                }
+            },
+            {
+                name: "hypercube_sweep",
+                description: `Balayage paramétrique (<= ${MAX_MCP_SWEEP_RUNS} runs) retournant des métriques scalaires (restaure l'état d'origine). Restitue une fourchette et classe les hypothèses par impact.`,
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        runs: { type: "array", items: { type: "object" }, description: "Liste de dicts { param: valeur }" },
+                        grid: { type: "object", description: "Produit cartésien { param: [v1, v2] }" },
+                        steps: { type: "number" },
+                        initRule: { type: "string" },
+                        timeoutMs: { type: "number" },
+                        metrics: {
                             type: "object",
-                            properties: { x: { type: "number" }, y: { type: "number" }, z: { type: "number" } },
-                            required: ["x", "y"]
+                            description: "{ faces?: string[], sums?: string[], globals?: string[], samples?: [{ face, points: [{x,y,z?}], component? }], maxAbs?: number }"
                         }
-                    }
-                },
-                required: ["engineId", "faceName", "points"]
+                    },
+                    required: ["engineId", "steps", "metrics"]
+                }
+            },
+            {
+                name: "hypercube_info",
+                description: "Détails techniques (tick, batched, storageMode, topologie, faces, globals, rules, directives).",
+                inputSchema: { type: "object", properties: { engineId: { type: "string" } }, required: ["engineId"] }
             }
-        },
-        {
-            name: "hypercube_verify",
-            description: "Vérifie stabilité (NaN/Inf/divergence + pas exact d'explosion), dérive de quantité conservée (masse/énergie) et optionnellement convergence à deux résolutions.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    engineId: { type: "string" },
-                    face: { type: "string", description: "Nom de la face à vérifier." },
-                    steps: { type: "number", description: "Nombre de pas à exécuter et vérifier." },
-                    component: { type: "number", default: 0 },
-                    checkEvery: { type: "number", description: "Fréquence de contrôle en pas (1 = détection au tick exact)." },
-                    maxAbs: { type: "number", default: 1e6, description: "Seuil de divergence absolue." },
-                    checkConservation: { type: "boolean", default: true },
-                    conservedFace: { type: "string", description: "Face pour le bilan de conservation (défaut: face)." },
-                    conservedGlobal: { type: "string", description: "Global scalaire pour le bilan de conservation (optionnel)." },
-                    conservationTol: { type: "number", description: "Tolérance relative optionnelle sur la dérive." },
-                    compareResolution: {
-                        type: "object",
-                        description: "Test de convergence à résolution fine {factor, stepsMultiplier, sampleGrid, initRule, params}.",
-                        properties: {
-                            factor: { type: "number", default: 2 },
-                            stepsMultiplier: { type: "number", default: 4 },
-                            sampleGrid: { type: "number", default: 4 },
-                            initRule: { type: "string" },
-                            params: { type: "object" }
-                        }
-                    }
-                },
-                required: ["engineId", "face", "steps"]
-            }
-        },
-        {
-            name: "hypercube_sweep",
-            description: `Balayage paramétrique (jusqu'à ${MAX_MCP_SWEEP_RUNS} configurations) retournant uniquement un tableau de métriques scalaires (zéro champ transféré).`,
-            inputSchema: {
-                type: "object",
-                properties: {
-                    engineId: { type: "string" },
-                    runs: { type: "array", items: { type: "object" }, description: "Liste explicite de dictionnaires de paramètres." },
-                    grid: { type: "object", description: "Grille cartésienne { paramName: [v1, v2, ...] }." },
-                    steps: { type: "number", description: "Nombre de pas par configuration." },
-                    initRule: { type: "string", description: "Règle d'initialisation GPU entre runs (défaut: 'init', sinon snapshot initial)." },
-                    metrics: {
-                        type: "object",
-                        description: "Métriques scalaires à collecter : {faces, sums, globals, samples, maxAbs}.",
-                        properties: {
-                            faces: { type: "array", items: { type: "string" } },
-                            sums: { type: "array", items: { type: "string" } },
-                            globals: { type: "array", items: { type: "string" } },
-                            samples: { type: "array", items: { type: "object" } },
-                            maxAbs: { type: "number" }
-                        }
-                    }
-                },
-                required: ["engineId", "steps", "metrics"]
-            }
-        },
-        {
-            name: "hypercube_info",
-            description: "Détails techniques (tick, batched, storageMode, topologie, faces, globals, rules, directives).",
-            inputSchema: {
-                type: "object",
-                properties: { engineId: { type: "string" } },
-                required: ["engineId"]
-            }
-        }
-    ]
-}));
-
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args = {} } = request.params;
-    const a = args as any;
-
-    try {
-        if (name === "ping") return { content: [{ type: "text", text: "PONG" }] };
-
-        if (name === "hypercube_spawn") {
-            const session = await sessions.spawn(a.shader, a.topology, { autoInit: a.autoInit });
-            const info = sessions.info(session.id);
-            return {
-                content: [{
-                    type: "text",
-                    text: JSON.stringify({
-                        id: session.id,
-                        tick: info.tick,
-                        batched: info.batched,
-                        storageMode: info.storageMode,
-                        topology: info.topology,
-                        rules: info.rules
-                    })
-                }]
+        ]
             };
+        } finally {
+            leaveRequest();
         }
+    });
 
-        if (name === "hypercube_list") {
-            return { content: [{ type: "text", text: JSON.stringify(sessions.list(), null, 2) }] };
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+        enterRequest();
+        const { name, arguments: args = {} } = request.params;
+        const a = args as any;
+
+        try {
+            if (name === "ping") return { content: [{ type: "text", text: "PONG" }] };
+            if (name === "hypercube_help") return { content: [{ type: "text", text: getHelpText(a.topic) }] };
+
+            if (name === "hypercube_spawn") {
+                const session = await sessions.spawn(a.shader, a.topology, { autoInit: a.autoInit });
+                const info = sessions.info(session.id);
+                const directiveWarnings = info.report?.errors || [];
+                return {
+                    content: [{
+                        type: "text",
+                        text: JSON.stringify({
+                            engineId: session.id,
+                            id: session.id,
+                            tick: info.tick,
+                            batched: info.batched,
+                            storageMode: info.storageMode,
+                            topology: info.topology,
+                            rules: info.rules,
+                            ...(directiveWarnings.length > 0 ? { directiveWarnings } : {})
+                        })
+                    }]
+                };
+            }
+
+            if (name === "hypercube_list") {
+                return { content: [{ type: "text", text: JSON.stringify(sessions.list(), null, 2) }] };
+            }
+
+            const engineId = a.engineId;
+            if (!engineId || !sessions.get(engineId)) {
+                throw new Error(`Engine not found: ${engineId}`);
+            }
+
+            if (name === "hypercube_destroy") {
+                sessions.destroy(engineId);
+                return { content: [{ type: "text", text: `Engine ${engineId} destroyed.` }] };
+            }
+
+            if (name === "hypercube_init") {
+                const ruleName = a.ruleName || "init";
+                await sessions.init(engineId, ruleName, a.params);
+                return { content: [{ type: "text", text: JSON.stringify({ initialized: ruleName, tick: sessions.info(engineId).tick }) }] };
+            }
+
+            if (name === "hypercube_step") {
+                const steps = a.steps ?? 1;
+                await sessions.step(engineId, steps, a.params, a.timeoutMs);
+                return { content: [{ type: "text", text: JSON.stringify({ executed: steps, tick: sessions.info(engineId).tick }) }] };
+            }
+
+            if (name === "hypercube_write_face") {
+                const res = await sessions.writeFace(engineId, a.faceName, {
+                    data: a.data,
+                    values: a.values,
+                    component: a.component,
+                    fillAllSlots: a.fillAllSlots
+                });
+                return { content: [{ type: "text", text: JSON.stringify(res) }] };
+            }
+
+            if (name === "hypercube_read_face") {
+                const res = await sessions.readFace(engineId, a.faceName, {
+                    includeData: a.includeData,
+                    component: a.component,
+                    region: a.region,
+                    stride: a.stride,
+                    maxBytes: a.maxBytes
+                });
+                return { content: [{ type: "text", text: JSON.stringify(res) }] };
+            }
+
+            if (name === "hypercube_read_global") {
+                const res = await sessions.readGlobal(engineId, a.globalName);
+                return { content: [{ type: "text", text: JSON.stringify(res) }] };
+            }
+
+            if (name === "hypercube_sample") {
+                const res = await sessions.sample(engineId, a.faceName, a.points, a.component ?? 0);
+                return { content: [{ type: "text", text: JSON.stringify(res) }] };
+            }
+
+            if (name === "hypercube_verify") {
+                const res = await sessions.verify(engineId, {
+                    face: a.face,
+                    steps: a.steps,
+                    component: a.component,
+                    checkEvery: a.checkEvery,
+                    maxAbs: a.maxAbs,
+                    checkConservation: a.checkConservation,
+                    conservedFace: a.conservedFace,
+                    conservedGlobal: a.conservedGlobal,
+                    conservationTol: a.conservationTol,
+                    compareResolution: a.compareResolution
+                });
+                return { content: [{ type: "text", text: JSON.stringify(res) }] };
+            }
+
+            if (name === "hypercube_sweep") {
+                const res = await sessions.sweep(engineId, {
+                    runs: a.runs,
+                    grid: a.grid,
+                    steps: a.steps,
+                    initRule: a.initRule,
+                    timeoutMs: a.timeoutMs,
+                    metrics: a.metrics || {}
+                });
+                return { content: [{ type: "text", text: JSON.stringify(res) }] };
+            }
+
+            if (name === "hypercube_info") {
+                return { content: [{ type: "text", text: JSON.stringify(sessions.info(engineId), null, 2) }] };
+            }
+
+            throw new Error(`Tool ${name} unknown.`);
+        } catch (e: any) {
+            const payload: any = { error: e?.message || String(e) };
+            if (Array.isArray(e?.wgslDiagnostics) && e.wgslDiagnostics.length > 0) {
+                payload.diagnostics = e.wgslDiagnostics;
+            }
+            return { content: [{ type: "text", text: JSON.stringify(payload) }], isError: true };
+        } finally {
+            leaveRequest();
         }
+    });
 
-        const engineId = a.engineId;
-        if (!engineId || !sessions.get(engineId)) {
-            throw new Error(`Engine not found: ${engineId}`);
-        }
-
-        if (name === "hypercube_destroy") {
-            sessions.destroy(engineId);
-            return { content: [{ type: "text", text: `Engine ${engineId} destroyed.` }] };
-        }
-
-        if (name === "hypercube_init") {
-            const ruleName = a.ruleName || "init";
-            await sessions.init(engineId, ruleName, a.params);
-            return { content: [{ type: "text", text: JSON.stringify({ initialized: ruleName, tick: sessions.info(engineId).tick }) }] };
-        }
-
-        if (name === "hypercube_step") {
-            const steps = a.steps ?? 1;
-            await sessions.step(engineId, steps, a.params);
-            return { content: [{ type: "text", text: JSON.stringify({ executed: steps, tick: sessions.info(engineId).tick }) }] };
-        }
-
-        if (name === "hypercube_write_face") {
-            const res = await sessions.writeFace(engineId, a.faceName, {
-                data: a.data,
-                values: a.values,
-                component: a.component,
-                fillAllSlots: a.fillAllSlots
-            });
-            return { content: [{ type: "text", text: JSON.stringify(res) }] };
-        }
-
-        if (name === "hypercube_read_face") {
-            const res = await sessions.readFace(engineId, a.faceName, {
-                includeData: a.includeData,
-                component: a.component,
-                region: a.region,
-                stride: a.stride,
-                maxBytes: a.maxBytes
-            });
-            return { content: [{ type: "text", text: JSON.stringify(res) }] };
-        }
-
-        if (name === "hypercube_read_global") {
-            const res = await sessions.readGlobal(engineId, a.globalName);
-            return { content: [{ type: "text", text: JSON.stringify(res) }] };
-        }
-
-        if (name === "hypercube_sample") {
-            const res = await sessions.sample(engineId, a.faceName, a.points, a.component ?? 0);
-            return { content: [{ type: "text", text: JSON.stringify(res) }] };
-        }
-
-        if (name === "hypercube_verify") {
-            const res = await sessions.verify(engineId, {
-                face: a.face,
-                steps: a.steps,
-                component: a.component,
-                checkEvery: a.checkEvery,
-                maxAbs: a.maxAbs,
-                checkConservation: a.checkConservation,
-                conservedFace: a.conservedFace,
-                conservedGlobal: a.conservedGlobal,
-                conservationTol: a.conservationTol,
-                compareResolution: a.compareResolution
-            });
-            return { content: [{ type: "text", text: JSON.stringify(res) }] };
-        }
-
-        if (name === "hypercube_sweep") {
-            const res = await sessions.sweep(engineId, {
-                runs: a.runs,
-                grid: a.grid,
-                steps: a.steps,
-                initRule: a.initRule,
-                metrics: a.metrics || {}
-            });
-            return { content: [{ type: "text", text: JSON.stringify(res) }] };
-        }
-
-        if (name === "hypercube_info") {
-            return { content: [{ type: "text", text: JSON.stringify(sessions.info(engineId), null, 2) }] };
-        }
-
-        throw new Error(`Tool ${name} unknown.`);
-    } catch (e: any) {
-        const payload: any = { error: e?.message || String(e) };
-        if (Array.isArray(e?.wgslDiagnostics) && e.wgslDiagnostics.length > 0) {
-            payload.diagnostics = e.wgslDiagnostics;
-        }
-        return { content: [{ type: "text", text: JSON.stringify(payload) }], isError: true };
-    }
-});
-
-const transport = new StdioServerTransport();
-server.connect(transport).catch(noop);
+    const transport = new StdioServerTransport(process.stdin, rpcOut);
+    server.connect(transport).catch(noop);
+}

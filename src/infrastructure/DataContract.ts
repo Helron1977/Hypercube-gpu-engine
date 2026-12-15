@@ -72,13 +72,6 @@ export class DataContract {
         return last ? last.byteOffset + last.count * 4 : 0;
     }
 
-    public calculateChunkBytes(nx: number, ny: number, nz: number, padding: number): number {
-        const pNx = nx + padding * 2, pNy = ny + padding * 2, pNz = nz > 1 ? nz + padding * 2 : 1;
-        const strideFace = Math.ceil((Math.ceil(pNx / 16) * 16 * pNy * pNz) / 4) * 4;
-        const totalSlots = this.faceMappings.reduce((acc, f) => acc + f.numComponents * f.numSlots, 0);
-        return strideFace * 4 * totalSlots;
-    }
-
     private computeFaceMappings(): FaceMapping[] {
         let logOff = 0, stdOff = this._basePhysicalOffset, atomOff = 0;
         return (this.descriptor.faces || []).map((face, faceIndex) => {
@@ -92,6 +85,9 @@ export class DataContract {
                 : face.type === 'tensor' ? (this.is3D ? 27 : 9)
                 : face.type === 'tensor3D' ? 27 : 1;
             const numSlots = face.numSlots || (needsRot ? 2 : 1);
+            if (!Number.isInteger(numSlots) || numSlots < 1 || numSlots > 4) {
+                throw new Error(`[DataContract] Face '${face.name}': numSlots must be an integer between 1 and 4 (got ${numSlots}).`);
+            }
             const physicalOffset = isAtomic ? atomOff : stdOff;
             const m: FaceMapping = { faceIndex, name: face.name, type: face.type, requiresSync: isSync, isPingPong: needsRot, numSlots, numComponents, pointerOffset: logOff, physicalOffset };
             logOff += numSlots;

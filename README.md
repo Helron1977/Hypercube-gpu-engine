@@ -38,11 +38,13 @@ engine.destroy();
 
 ## Tooling
 - `npm run build`: Vite library bundle + TypeScript declarations (`tsconfig.build.json`).
-- `npm test`: Full headless Vitest suite (unit, directives, stress).
+- `npm run typecheck`: Strict TypeScript check across the entire workspace (`src/`, `mcp/`, `tests/`).
+- `npm test`: Full headless Vitest suite (unit, directives, stress, MCP).
 - `npm run test:golden`: Dedicated Golden GPU vs CPU reference suite (`tests/gpu/golden_gpu_vs_cpu.test.ts` — 13 tests: odd-step 2D halo sharded, 2D inline, 3D 7-pt, `f16x2` RNE over 101 steps, 3D > 2 GB halo across 8 chunk seams + 3D periodic wrap, random float reduce, `wall`/`neumann`/`symmetry`/`absorbing` + `ghosts=2` + uneven chunks, 9-pt diagonal `wall × periodic`, 144 M-cell `wgY > 1` 1D reduction, 3D `32³` sharded `maxDispatchZ=1` halo grid-stride loop, physically validated 3D LBM D3Q19 pull-streaming + BGK, 3D custom `@workgroup_size(8, 8, 1)` per-pipeline dispatch + `@rule init` + `samplePoints` + `readGlobal`, and `verify`/`sweep` CFL stability + conservation + 2-resolution convergence).
-- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden certification suite (30 GPU tests, requires real GPU).
+- `npm run test:gpu`: Full native Dawn WebGPU E2E + Golden + GPU audit certification suite (35 GPU tests, requires real GPU).
 - `npm run test:browser`: Automated headless Chrome WebGPU smoke test (`scripts/test_browser.mjs` → `tests/gpu/browser_smoke.html` loading `/dist/hypercube-gpu-core.js`: Golden 1, Golden 2, `f16x2` RNE 101 steps with `shader-f16=false`, and 3D `sharded 2×2×2`).
-- `npm run build:mcp`: esbuild production bundle for the MCP server (`dist/mcp_bundle.min.js`).
+- `npm run build:mcp`: esbuild production bundle for the MCP server (`dist/mcp_bundle.min.mjs`).
+- **Node.js / Native Dawn prerequisite**: `npm i webgpu` is required on the host to run headless GPU simulations, `npm run test:gpu`, or the MCP server (`node dist/mcp_bundle.min.mjs`) outside a browser.
 
 ## Verified Hardware Measurements (Single Reference GPU: NVIDIA RTX 2080, 448 GB/s peak)
 - **2D 5-pt `f32` `2048²` (`ghosts=0`)**: `0.123 ms/step` — `272 GB/s` actual VRAM traffic (vs `0.132 ms` hand-written raw WGSL).

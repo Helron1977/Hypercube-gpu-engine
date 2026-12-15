@@ -47,6 +47,11 @@ export class ParityManager {
         this.refresh();
     }
 
+    public setTick(tick: number): void {
+        this.currentTick = Math.max(0, Math.trunc(tick));
+        this.refresh();
+    }
+
     public getFaceIndices(faceName: string): FaceIndices {
         const idx = this.faceIndexCache.get(faceName);
         if (!idx) throw new Error(`ParityManager: Face '${faceName}' not found.`);

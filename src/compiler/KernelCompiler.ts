@@ -216,12 +216,65 @@ fn getIndex3D(x: u32, y: u32, z: u32) -> u32 { return (z + ${g}) * ${ss} + (y + 
             .replace(/\b(\d+)[ui]\b/g, '$1')
             .replace(/\b([a-zA-Z_]\w*)\b/g, (tok) => constants.has(tok) ? String(constants.get(tok)) : tok);
         if (!/^[\d\s+\-*/()]+$/.test(cleaned)) return null;
-        try {
-            const v = Function(`"use strict"; return (${cleaned});`)();
-            return typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : null;
-        } catch {
+
+        const tokens = cleaned.match(/\d+|[+\-*/()]/g);
+        if (!tokens || tokens.length === 0) return null;
+        let pos = 0;
+
+        const parseExpr = (): number | null => {
+            let left = parseTerm();
+            if (left === null) return null;
+            while (pos < tokens.length && (tokens[pos] === '+' || tokens[pos] === '-')) {
+                const op = tokens[pos++];
+                const right = parseTerm();
+                if (right === null) return null;
+                left = op === '+' ? left + right : left - right;
+            }
+            return left;
+        };
+
+        const parseTerm = (): number | null => {
+            let left = parseFactor();
+            if (left === null) return null;
+            while (pos < tokens.length && (tokens[pos] === '*' || tokens[pos] === '/')) {
+                const op = tokens[pos++];
+                const right = parseFactor();
+                if (right === null) return null;
+                if (op === '/') {
+                    if (right === 0) return null;
+                    left = Math.trunc(left / right);
+                } else {
+                    left = left * right;
+                }
+            }
+            return left;
+        };
+
+        const parseFactor = (): number | null => {
+            if (pos >= tokens.length) return null;
+            const tok = tokens[pos];
+            if (tok === '+' || tok === '-') {
+                pos++;
+                const inner = parseFactor();
+                return inner === null ? null : (tok === '-' ? -inner : inner);
+            }
+            if (tok === '(') {
+                pos++;
+                const inner = parseExpr();
+                if (inner === null || tokens[pos] !== ')') return null;
+                pos++;
+                return inner;
+            }
+            if (/^\d+$/.test(tok)) {
+                pos++;
+                return parseInt(tok, 10);
+            }
             return null;
-        }
+        };
+
+        const result = parseExpr();
+        if (result === null || pos !== tokens.length || !Number.isFinite(result)) return null;
+        return Math.trunc(result);
     }
 
     private fastAudit(code: string): FastAuditResult {

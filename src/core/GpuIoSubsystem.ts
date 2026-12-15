@@ -1,4 +1,4 @@
-import { IVirtualGrid, GpuChunk, ChunkId } from '../topology/VirtualGrid';
+import { IVirtualGrid } from '../topology/VirtualGrid';
 import { MasterBuffer } from '../memory/MasterBuffer';
 import { GpuDispatcher } from './GpuDispatcher';
 import { ParityManager } from '../infrastructure/ParityManager';
@@ -14,10 +14,6 @@ export class GpuIoSubsystem {
         private dispatcher: GpuDispatcher,
         private parityManager: ParityManager
     ) { }
-
-    private get main(): GpuChunk {
-        return this.buffer.getChunk(this.vGrid.chunks[0]?.id || ChunkId.FIRST);
-    }
 
     public validateFace(name: string): void {
         if (!this.vGrid.dataContract.getFace(name)) throw new Error(`[GpuIo] Unknown face: '${name}'.`);
@@ -121,34 +117,12 @@ export class GpuIoSubsystem {
         this.dispatcher.ghostsDirty = true;
     }
 
-    public writeGlobalFace(faceName: string, data: Float32Array | number[], parity?: number, fillAllSlots: boolean = false, component: number = 0): void {
-        this.validateFace(faceName);
-        const { nx: gNx, ny: gNy, nz: gNz } = this.vGrid.dimensions;
-        const expected = gNx * gNy * (gNz || 1);
-        if (data.length !== expected) throw new Error(`[GpuIo] writeGlobalFace: Global data length mismatch. Expected ${expected}, got ${data.length}`);
-
-        for (const chunk of this.vGrid.chunks) {
-            const { nx: lNx, ny: lNy, nz: lNz } = chunk.localDimensions;
-            const realLNz = lNz || 1;
-            const local = new Float32Array(lNx * lNy * realLNz);
-            const { x: x0, y: y0, z: z0 } = this.vGrid.getChunkOrigin(chunk);
-            for (let z = 0; z < realLNz; z++) {
-                for (let y = 0; y < lNy; y++) {
-                    const gStart = (z + z0) * gNy * gNx + (y + y0) * gNx + x0;
-                    const lStart = z * lNy * lNx + y * lNx;
-                    for (let x = 0; x < lNx; x++) local[lStart + x] = data[gStart + x];
-                }
-            }
-            this.writeInnerFace(chunk.id, faceName, local, parity, fillAllSlots, false, component);
-        }
-    }
-
-    public async readGlobalFace(faceName: string, parity?: number, component: number = 0): Promise<Float32Array> {
-        return this.readFace(faceName, parity, component);
-    }
-
     public async readGlobal(name: string): Promise<Float32Array | Int32Array> {
         return name === 'raw' ? new Float32Array(this.buffer.rawGlobalBuffer) : this.buffer.readGlobalData(name);
+    }
+
+    public writeGlobal(name: string, values: Float32Array | Int32Array | Uint8Array | number[]): void {
+        this.buffer.writeGlobalData(name, values);
     }
 
     public async reduceField(faceName: string, source: string): Promise<number> {

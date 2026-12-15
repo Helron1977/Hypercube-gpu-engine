@@ -8,7 +8,7 @@ All compute shaders compiled by `KernelCompiler` share the Group 0 layout:
 | :---: | :--- | :--- | :--- | :--- |
 | **0** | `main_pipe` | `storage, read_write` | `array<f32>` | Standard per-chunk field storage (all standard faces, slots, and components). |
 | **1** | `sync_pipe` / `reduction_partials` / `reduction_results` | `storage, read_write` | `array<atomic<i32>>` or `array<f32>` | Atomic faces in `Simulation` mode; per-workgroup partial sums or CAS results in `Reduction` mode. |
-| **3** | `global_pipe` | `storage, read_write` | `array<f32>` or `array<atomic<i32>>` | Shared global variables (`@global`, workflow `reduce` target globals). |
+| **3** | `control_pipe` | `storage, read_write` | `array<f32>` or `array<atomic<i32>>` | Shared global variables (`@global`, workflow `reduce` target globals). Mixed `f32`/`atomic_f32` globals use atomic load/store automatically. |
 | **4** | `uniforms` | `uniform` | `Uniforms` | Constant-cache `vec4`-packed metadata (grid dims, strides, `t`, `tick`, params, parity slot offsets, topology roles). |
 
 ## 2. Memory & Hybrid Storage (`MasterBuffer` / `MemoryLayout`)
@@ -26,7 +26,8 @@ All compute shaders compiled by `KernelCompiler` share the Group 0 layout:
 - **Multi-Parity Ring**: `UniformRing` computes `parityPeriod = lcm(numSlots)` across all faces (supports single-slot, ping-pong `2`, and triple-buffered `3` simultaneously). Frame `p` encodes slot pointers for `tick % parityPeriod === p`.
 - **Single Execution Plan**: `ComputeGraph` compiles one `CompiledPass[][]` table per parity slot (`clear_global`, `compute`, `sync`, `reduce_gpu`, `reduce_cpu`) reused by both batched (`N` ticks in 1 `GPUCommandEncoder`) and per-tick (`uniforms.t`/`tick` or CPU readback) execution via `UniformRing.syncTickFrame`.
 - **Workflow Validation at Construction**: `DataContract.validateWorkflow()` rejects `frequency > 1` on `compute` steps when ping-pong faces exist and on `sync` steps when `ghosts > 0` or ping-pong is active, preventing slot desynchronization and stale ghost cells.
-- **Workgroup Sizing**: Default 2D workgroups are capped at `16×16` (`256` threads) for optimal SM occupancy; 3D uses `8×8×4` (`256` threads).
+- **Workgroup Sizing & Per-Entry-Point Bindings**: Default 2D workgroups are capped at `16×16` (`256` threads) and 3D at `8×8×4` (`256` threads). `KernelCompiler` parses each entry point's declared `@workgroup_size(...)` (CSP-safe arithmetic parser, validated against `device.limits`) so dispatch counts always match shader declarations, and scopes `usesGlobals`/`usesAtomics` to each entry point's reachable call graph to match WebGPU `layout: 'auto'`.
+- **Built-In Verification (`SimulationVerifier`)**: `engine.verify()` checks NaN/Inf/divergence with exact `explodedAtTick`, conserved quantity drift, and optional 2-resolution convergence via `samplePoints()`.
 
 ## 4. Boundary Conditions & Halo Exchange
 

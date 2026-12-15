@@ -368,13 +368,15 @@ describe('Lot 2 — Critical Bugfix Certification (TDD)', () => {
 
             await engine.seed('u', 8, 4, 3, 1.0);
 
-            // 2 chunks * 2 slots = 4 dispatches
-            expect(submitSpy).toHaveBeenCalledTimes(4);
+            // 2 chunks * 2 slots = 4 dispatches batched into 1 single queue.submit()
+            expect(submitSpy).toHaveBeenCalledTimes(1);
 
-            // Verify ghosts = 2 in 64-byte 3D-capable seed uniform header (index 3)
-            const headerCalls = writeSpy.mock.calls.filter(c => c[2] instanceof Uint32Array && (c[2] as Uint32Array).length === 16);
-            expect(headerCalls.length).toBe(4);
-            expect((headerCalls[0][2] as Uint32Array)[3]).toBe(2);
+            // Verify ghosts = 2 in batched 256-byte-aligned uniform staging (4 slots * 256 bytes = 1024 bytes)
+            const stagingCall = writeSpy.mock.calls.find(c => c[2] instanceof ArrayBuffer && (c[2] as ArrayBuffer).byteLength === 1024);
+            expect(stagingCall).toBeDefined();
+            const u32 = new Uint32Array(stagingCall![2] as ArrayBuffer);
+            expect(u32[3]).toBe(2);
+            expect(u32[64 + 3]).toBe(2);
 
             engine.destroy();
         });

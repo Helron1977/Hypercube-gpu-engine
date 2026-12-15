@@ -26,8 +26,14 @@ jobs:
       - name: Build Library & Declarations
         run: npm run build
 
+      - name: Typecheck Full Workspace (src, mcp, tests)
+        run: npm run typecheck
+
       - name: Build MCP Bundle
         run: npm run build:mcp
 
       - name: Run Headless Test Suite
         run: npm test
+
+      - name: Verify Package Tarball
+        run: npm pack --dry-run

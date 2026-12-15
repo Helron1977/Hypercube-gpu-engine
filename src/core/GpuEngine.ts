@@ -151,6 +151,10 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         return this.io.readGlobal(name);
     }
 
+    public writeGlobal(name: string, values: Float32Array | Int32Array | Uint8Array | number[]): void {
+        this.io.writeGlobal(name, values);
+    }
+
     public async samplePoints(faceName: string, points: Array<{ x: number; y: number; z?: number }>, component: number = 0): Promise<Float32Array> {
         return this.io.samplePoints(faceName, points, undefined, component);
     }

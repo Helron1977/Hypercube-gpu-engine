@@ -71,7 +71,9 @@ describe('Topology: GpuBoundarySynchronizer (Canonical Halo Exchange)', () => {
         const sync = new GpuBoundarySynchronizer({ device, isInitialized: true } as any);
         sync.syncAll(engine.vGrid, engine.buffer, engine.parityManager, 'write');
 
-        const batchBuf = (sync as any).batchBuffer;
+        const plans: Map<string, any[][]> = (sync as any).stagePlans;
+        const firstStageList = Array.from(plans.values())[0]?.find(s => s.length > 0);
+        const batchBuf = firstStageList?.[0]?.batchBuf;
         expect(batchBuf).toBeDefined();
         const destroySpy = vi.spyOn(batchBuf, 'destroy');
 

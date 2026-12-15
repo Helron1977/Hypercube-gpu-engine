@@ -84,14 +84,21 @@ describe('WgslBlocks Certification (Canonical 4-Pipe)', () => {
             expect(block.code).toContain('atomicCompareExchangeWeak');
         });
 
-        it('should generate global accessors on control_pipe with cumulative offsets', () => {
+        it('should generate global accessors on control_pipe with cumulative offsets (atomic-safe when mixed)', () => {
             const globals = [
                 { name: 'g1', type: 'f32', pointerOffset: 0, numSlots: 1, count: 1 },
                 { name: 'g2', type: 'atomic_f32', pointerOffset: 0, numSlots: 1, count: 4 }
             ];
             const block = new WgslGlobalBlock(globals);
-            expect(block.code).toContain('fn read_global_g1(d: u32) -> f32 { return control_pipe[0u + d]; }');
+            // When any global is atomic, control_pipe is array<atomic<i32>>, so BOTH g1 and g2 use atomicLoad/atomicStore
+            expect(block.code).toContain('fn read_global_g1(d: u32) -> f32 { return bitcast<f32>(atomicLoad(&control_pipe[0u + d])); }');
+            expect(block.code).toContain('fn write_global_g1(d: u32, val: f32) { atomicStore(&control_pipe[0u + d], bitcast<i32>(val)); }');
+            expect(block.code).toContain('fn write_global_g2(d: u32, val: f32) { atomicStore(&control_pipe[1u + d], bitcast<i32>(val)); }');
             expect(block.code).toContain('fn atomicAdd_global_g2(d: u32, val: f32) { _hypercube_atomicAddF32_global(1u + d, val); }');
+
+            const plainOnly = new WgslGlobalBlock([{ name: 'p1', type: 'f32', pointerOffset: 0, numSlots: 1, count: 1 }]);
+            expect(plainOnly.code).toContain('fn read_global_p1(d: u32) -> f32 { return control_pipe[0u + d]; }');
+            expect(plainOnly.code).toContain('fn write_global_p1(d: u32, val: f32) { control_pipe[0u + d] = val; }');
         });
 
         it('should compose blocks in order without duplicates', () => {

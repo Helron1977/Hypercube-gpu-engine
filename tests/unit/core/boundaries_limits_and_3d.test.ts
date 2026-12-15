@@ -177,11 +177,11 @@ describe('Core Completeness Certification — Automatic BCs, Hardware Limits, Se
             submitSpy.mockClear();
 
             await engine.dispatcher.rasterizeShapes('u');
-            // 2 chunks * 2 pingpong slots = 4 dispatches (previously hardcoded to chunk 0 only -> 2 dispatches)
-            // or batched into 1 submit with 4 passes -> check shapeBindGroups cache has 2 chunks!
-            const bindGroups: Map<number, any> = (engine.dispatcher.seeder as any).shapeBindGroups;
+            // 2 chunks * 2 pingpong slots = 4 dispatches batched into 1 submit
+            expect(submitSpy).toHaveBeenCalledTimes(1);
+            const bindGroups: Map<string, any> = (engine.dispatcher.seeder as any).shapeBindGroups;
             expect(bindGroups).toBeDefined();
-            expect(bindGroups.size).toBe(2);
+            expect(bindGroups.size).toBe(4);
 
             engine.destroy();
         });

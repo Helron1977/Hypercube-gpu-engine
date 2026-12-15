@@ -59,19 +59,26 @@ export class DirectiveScanner {
             if (cmd === 'face' && parts.length >= 2) {
                 let type = 'scalar', modIdx = 2;
                 const cand = parts[2]?.toLowerCase();
-                if (parts.length >= 3 && !FACE_MODS.has(cand) && !/^slots=\d+$/.test(cand)) {
+                if (parts.length >= 3 && !FACE_MODS.has(cand) && !/^(?:slots|comp)=\d+$/.test(cand)) {
                     type = FACE_TYPES[cand] || cand;
                     modIdx = 3;
                 }
                 const mods = parts.slice(modIdx).map(s => s.toLowerCase());
                 let numSlots: number | undefined;
+                let numComponents: number | undefined;
                 if (mods.includes('triple')) numSlots = 3;
                 for (const mod of mods) {
                     const sm = mod.match(/^slots=(\d+)$/);
                     if (sm) numSlots = Math.max(1, parseInt(sm[1], 10));
+                    const cm = mod.match(/^comp=(\d+)$/);
+                    if (cm) numComponents = Math.max(1, parseInt(cm[1], 10));
                 }
                 const isPP = mods.includes('pingpong') || mods.includes('sync') || mods.includes('synced') || (numSlots !== undefined && numSlots > 1);
-                report.directives.faces.push({ name: parts[1], type: type as any, isSynchronized: isPP, isPingPong: isPP, ...(numSlots ? { numSlots } : {}) });
+                report.directives.faces.push({
+                    name: parts[1], type: type as any, isSynchronized: isPP, isPingPong: isPP,
+                    ...(numSlots ? { numSlots } : {}),
+                    ...(numComponents ? { numComponents } : {})
+                });
             } else if (cmd === 'global' && parts.length >= 3) {
                 const count = parts[3] ? parseInt(parts[3], 10) : 1;
                 report.directives.globals.push({ name: parts[1], type: parts[2].toLowerCase() as any, count: Number.isNaN(count) ? 1 : count });
@@ -82,8 +89,13 @@ export class DirectiveScanner {
             } else if (cmd === 'grid' || cmd === 'chunks') {
                 const gm = content.match(/(\d+)\s*x\s*(\d+)(?:\s*x\s*(\d+))?/i);
                 if (gm) report.directives[cmd] = { x: +gm[1], y: +gm[2], z: +(gm[3] || 1) };
-            } else if (cmd === 'rule' && parts.length >= 4 && parts[2].toLowerCase() === 'fn') {
-                report.directives.rules.push({ name: parts[1], entryPoint: parts[3] });
+                else report.errors.push(`Invalid @${cmd} directive '${line.trim()}'. Expected '// @${cmd} NxM' or '// @${cmd} NxMxP'.`);
+            } else if (cmd === 'rule') {
+                if (parts.length >= 4 && parts[2].toLowerCase() === 'fn') {
+                    report.directives.rules.push({ name: parts[1], entryPoint: parts[3] });
+                } else {
+                    report.errors.push(`Invalid @rule directive '${line.trim()}'. Expected '// @rule <name> fn <entryPoint>'.`);
+                }
             } else if (cmd === 'tile' && parts.length >= 2) {
                 const h = parts[2] ? parseInt(parts[2], 10) : 1;
                 report.directives.tiles.push({ face: parts[1], halo: Number.isNaN(h) || h < 1 ? 1 : h });
@@ -155,7 +167,10 @@ export class DirectiveScanner {
         //   // @boundary <side> <role> [args...]
         //   // @boundary <faceName> <side> <role> [args...]
         const tokens = content.split(/\s+/);
-        if (tokens.length < 3) return;
+        if (tokens.length < 3) {
+            report.errors.push(`Invalid @boundary directive '// @${content}'. Expected '// @boundary [face] all|left|right|top|bottom|front|back periodic|neumann|symmetry|wall|dirichlet|outflow|clamped|absorbing [value]'.`);
+            return;
+        }
         let faceName: string | undefined;
         let sideIdx = 1;
         if (!VALID_SIDES.has(tokens[1].toLowerCase()) && tokens.length >= 4 && VALID_SIDES.has(tokens[2].toLowerCase())) {
@@ -164,7 +179,10 @@ export class DirectiveScanner {
         }
         const side = tokens[sideIdx].toLowerCase();
         const role = tokens[sideIdx + 1]?.toLowerCase();
-        if (!VALID_SIDES.has(side) || !role || !VALID_ROLES.has(role)) return;
+        if (!VALID_SIDES.has(side) || !role || !VALID_ROLES.has(role)) {
+            report.errors.push(`Invalid @boundary directive '// @${content}'. Side must be all|left|right|top|bottom|front|back and role must be periodic|neumann|symmetry|wall|dirichlet|outflow|clamped|absorbing.`);
+            return;
+        }
 
         const entry: any = { role };
         const nums: number[] = [];

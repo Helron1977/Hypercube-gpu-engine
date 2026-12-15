@@ -9,6 +9,7 @@
     "dist",
     "agents",
     "docs",
+    "schemas",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -18,7 +19,7 @@
       "types": "./dist/src/index.d.ts",
       "import": "./dist/hypercube-gpu-core.js"
     },
-    "./mcp": "./dist/mcp_bundle.min.js"
+    "./mcp": "./dist/mcp_bundle.min.mjs"
   },
   "repository": {
     "type": "git",
@@ -27,17 +28,17 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run tests/unit",
     "test:golden": "node -e \"import('node:child_process').then(m => m.execFileSync('npx', ['vitest', 'run', 'tests/gpu/golden_gpu_vs_cpu.test.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, HYPERCUBE_USE_NATIVE: 'true' } }))\"",
-    "test:gpu": "node -e \"import('node:child_process').then(m => m.execFileSync('npx', ['vitest', 'run', 'tests/gpu/golden_gpu_vs_cpu.test.ts', 'tests/directives/EndToEndSimulation.test.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, HYPERCUBE_USE_NATIVE: 'true' } }))\"",
+    "test:gpu": "node -e \"import('node:child_process').then(m => m.execFileSync('npx', ['vitest', 'run', 'tests/gpu/golden_gpu_vs_cpu.test.ts', 'tests/gpu/reserves_gpu_audit.test.ts', 'tests/directives/EndToEndSimulation.test.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, HYPERCUBE_USE_NATIVE: 'true' } }))\"",
     "test:browser": "node scripts/test_browser.mjs",
     "bench": "tsx scripts/benchmark.ts",
-    "clean": "powershell ./scripts/clean_debug.ps1",
     "mcp": "tsx mcp/mcp_server.ts",
-    "build:mcp": "esbuild mcp/mcp_server.ts --bundle --platform=node --format=esm --outfile=dist/mcp_bundle.min.js --external:@webgpu/types --external:webgpu --define:process.env.NODE_ENV=\\\"production\\\" --minify-whitespace --minify-syntax",
-    "start:mcp": "node dist/mcp_bundle.min.js",
-    "prepublishOnly": "npm run build && npm run build:mcp && npm test"
+    "build:mcp": "esbuild mcp/mcp_server.ts --bundle --platform=node --format=esm --outfile=dist/mcp_bundle.min.mjs --external:@webgpu/types --external:webgpu --define:process.env.NODE_ENV=\\\"production\\\" --minify-whitespace --minify-syntax",
+    "start:mcp": "node dist/mcp_bundle.min.mjs",
+    "prepublishOnly": "npm run build && npm run typecheck && npm run build:mcp && npm test"
   },
   "keywords": [
     "webgpu",
