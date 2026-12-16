@@ -1,6 +1,6 @@
 {
   "name": "hypercube-gpu-core",
-  "version": "8.0.0-core",
+  "version": "8.0.0",
   "description": "Structured-grid WebGPU compute engine and MCP server for 2D/3D numerical simulations (browser WebGPU & native Node/Dawn).",
   "type": "module",
   "main": "./dist/hypercube-gpu-core.js",
