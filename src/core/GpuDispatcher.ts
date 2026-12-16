@@ -146,21 +146,48 @@ export class GpuDispatcher {
 
     private calculateWorkgroupLimits(): void {
         const is3D = !!this.dataContract.requirements.is3D;
-        if (!this.device?.limits) {
+        const override = this.vGrid.config?.workgroupSize;
+        const L = this.device?.limits;
+        const maxInv = L?.maxComputeInvocationsPerWorkgroup || 256;
+        const maxX = L?.maxComputeWorkgroupSizeX || 256;
+        const maxY = L?.maxComputeWorkgroupSizeY || 256;
+        const maxZ = L?.maxComputeWorkgroupSizeZ || (is3D ? 64 : 1);
+
+        if (override) {
+            const x = Math.trunc(override.x ?? (is3D ? 32 : 16));
+            const y = Math.trunc(override.y ?? (is3D ? 4 : 16));
+            const z = Math.trunc(override.z ?? (is3D ? 2 : 1));
+            if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(z) || x < 1 || y < 1 || z < 1) {
+                throw new Error(`[GpuDispatcher] Invalid config.workgroupSize (${x}, ${y}, ${z}): all components must be positive integers.`);
+            }
+            if (L && (x > maxX || y > maxY || z > maxZ || x * y * z > maxInv)) {
+                throw new Error(`[GpuDispatcher] config.workgroupSize(${x}, ${y}, ${z}) (${x * y * z} invocations) exceeds device limits (max ${maxX}x${maxY}x${maxZ}, ${maxInv} invocations).`);
+            }
+            this.workgroupSize = { x, y, z };
+            return;
+        }
+
+        if (!L) {
             this.workgroupSize = is3D ? { x: 4, y: 4, z: 4 } : { x: 8, y: 8, z: 1 };
             return;
         }
-        const L = this.device.limits;
-        const maxInv = L.maxComputeInvocationsPerWorkgroup || 256;
-        const maxX = L.maxComputeWorkgroupSizeX || 16, maxY = L.maxComputeWorkgroupSizeY || 16, maxZ = L.maxComputeWorkgroupSizeZ || 1;
         if (is3D) {
-            const z = Math.min(4, maxZ);
-            let xy = Math.min(maxInv >= 256 && z <= 4 ? 8 : 4, maxX, maxY);
-            while (xy > 1 && xy * xy * z > maxInv) xy = Math.floor(xy / 2);
-            this.workgroupSize = { x: xy, y: xy, z };
+            // Prefer 32-wide X warps for stride-1 SoA memory coalescing (avoids 4x cache-line splits of 8x8x4)
+            if (maxInv >= 256 && maxX >= 32 && maxY >= 4 && maxZ >= 2) {
+                this.workgroupSize = { x: 32, y: 4, z: 2 };
+                return;
+            }
+            let z = Math.min(2, maxZ);
+            let x = Math.min(maxInv >= 64 ? 16 : 8, maxX);
+            let y = Math.min(4, maxY);
+            while (y > 1 && x * y * z > maxInv) y = Math.floor(y / 2);
+            while (x > 1 && x * y * z > maxInv) x = Math.floor(x / 2);
+            while (z > 1 && x * y * z > maxInv) z = Math.floor(z / 2);
+            this.workgroupSize = { x, y, z };
             return;
         }
-        const s = Math.min(maxInv >= 256 ? 16 : 8, maxX, maxY);
+        let s = Math.min(maxInv >= 256 ? 16 : 8, maxX, maxY);
+        while (s > 1 && s * s > maxInv) s = Math.floor(s / 2);
         this.workgroupSize = { x: s, y: s, z: 1 };
     }
 

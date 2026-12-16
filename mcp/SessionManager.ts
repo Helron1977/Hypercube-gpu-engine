@@ -1,8 +1,9 @@
 import { GpuEngine } from '../src/core/GpuEngine.js';
 import { GpuCoreFactory } from '../src/core/GpuCoreFactory.js';
 import { HypercubeGPUContext } from '../src/gpu/HypercubeGPUContext.js';
+import { MAX_SAMPLE_POINTS } from '../src/memory/MasterBuffer.js';
 import { IGpuContext } from '../src/infrastructure/types.js';
-import { VerifyOptions, VerifyResult, FieldNumericStats, computeFieldNumericStats, classifyStability } from '../src/core/SimulationVerifier.js';
+import { VerifyOptions, VerifyResult, FieldNumericStats, MetricSensitivitySummary, computeFieldNumericStats, computeFieldDiffMetrics, classifyStability, computeSweepSensitivity } from '../src/core/SimulationVerifier.js';
 import { extractParamsMeta, generateStandaloneHtml, ParamSliderMeta } from './render_html.js';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
@@ -12,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 export const MAX_MCP_WRITE_BYTES = 16 * 1024 * 1024; // 16 MiB (4M float32)
 export const DEFAULT_MCP_READ_MAX_BYTES = 65_536;    // 64 KiB (16,384 float32)
 export const HARD_MCP_READ_MAX_BYTES = 262_144;      // 256 KiB hard ceiling
-export const MAX_MCP_SAMPLE_POINTS = 256;
+export const MAX_MCP_SAMPLE_POINTS = MAX_SAMPLE_POINTS;
 export const MAX_MCP_SWEEP_RUNS = 128;
 export const MAX_MCP_STEPS = 100_000;
 export const MAX_MCP_SUBMIT_CHUNK = 256;
@@ -20,6 +21,7 @@ export const MAX_MCP_CALL_TIME_MS = 45_000;
 export const HARD_MCP_CALL_TIME_MS = 60_000;
 export const MAX_MCP_SWEEP_SNAPSHOT_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const MAX_MCP_RENDER_DIM = 256;
+export const MAX_MCP_RECORD_SAMPLES = 256;
 
 export interface McpRenderFrameOptions {
     faceName?: string;
@@ -99,6 +101,8 @@ export interface McpSweepOptions {
     steps: number;
     initRule?: string;
     timeoutMs?: number;
+    steadyStateTol?: number;
+    paramUncertainties?: Record<string, number>;
     metrics: {
         faces?: string[];
         sums?: string[];
@@ -111,6 +115,8 @@ export interface McpSweepOptions {
 export interface McpSweepRunResult {
     params: Record<string, number>;
     stable: boolean;
+    regime?: 'steady' | 'transient';
+    tailRelDelta?: number;
     metrics: {
         faces?: Record<string, FieldNumericStats>;
         sums?: Record<string, number>;
@@ -119,10 +125,60 @@ export interface McpSweepRunResult {
     };
 }
 
+export interface McpSweepRegimeSummary {
+    steadyRuns: number;
+    transientRuns: number;
+    allSteady: boolean;
+    tailSteps: number;
+    tol: number;
+    note?: string;
+}
+
 export interface McpSweepResult {
     runsCount: number;
     stepsPerRun: number;
     results: McpSweepRunResult[];
+    sensitivity: MetricSensitivitySummary[];
+    regimeSummary?: McpSweepRegimeSummary;
+}
+
+export interface McpRecordOptions {
+    samples: number;
+    every: number;
+    sample?: { face: string; x: number; y: number; z?: number; component?: number };
+    global?: { name: string; index?: number };
+    sum?: string;
+    faceAvg?: string;
+    params?: Record<string, number>;
+    timeoutMs?: number;
+}
+
+export interface McpRecordResult {
+    target: string;
+    every: number;
+    samplesCount: number;
+    windowSteps: number;
+    startTick: number;
+    endTick: number;
+    ticks: number[];
+    values: number[];
+    stats: {
+        min: number;
+        max: number;
+        mean: number;
+        std: number;
+        amplitude: number;
+        peakToPeak: number;
+    };
+    oscillation: {
+        crossingsDown: number;
+        crossingsUp: number;
+        cyclesObserved: number;
+        periodSteps: number | null;
+        frequencyPerStep: number | null;
+        maxAutocorrPeak: number;
+        periodic: boolean;
+    };
 }
 
 export interface EngineSession {
@@ -579,6 +635,12 @@ export class SessionManager {
         }
 
         const results: McpSweepRunResult[] = [];
+        const steadyStateTol = options.steadyStateTol ?? 1e-4;
+        const canCheckRegime = steps >= 2 && (mFaces.length > 0 || mSums.length > 0);
+        const tailSteps = canCheckRegime ? Math.max(1, Math.min(256, Math.floor(steps / 10))) : 0;
+        let steadyRuns = 0;
+        let transientRuns = 0;
+
         try {
             for (const cfg of configs) {
                 if (performance.now() > deadline) {
@@ -600,25 +662,51 @@ export class SessionManager {
                     }
                 }
 
-                await this.stepChunked(eng, steps, deadline, 'sweep');
+                let preTailField: Float32Array | null = null;
+                let preTailSum: number | null = null;
+                if (canCheckRegime) {
+                    await this.stepChunked(eng, steps - tailSteps, deadline, 'sweep');
+                    if (mFaces.length > 0) {
+                        preTailField = new Float32Array(await this.withDeviceGuard(() => eng.readFace(mFaces[0])));
+                    } else if (mSums.length > 0) {
+                        preTailSum = await this.withDeviceGuard(() => eng.sumField(mSums[0]));
+                    }
+                    await this.stepChunked(eng, tailSteps, deadline, 'sweep');
+                } else {
+                    await this.stepChunked(eng, steps, deadline, 'sweep');
+                }
 
                 let stable = true;
+                let regime: 'steady' | 'transient' | undefined;
+                let tailRelDelta: number | undefined;
                 const metricsOut: McpSweepRunResult['metrics'] = {};
 
                 if (mFaces.length > 0) {
                     metricsOut.faces = {};
-                    for (const fName of mFaces) {
-                        const st = computeFieldNumericStats(await this.withDeviceGuard(() => eng.readFace(fName)));
+                    for (let i = 0; i < mFaces.length; i++) {
+                        const fName = mFaces[i];
+                        const rawFace = await this.withDeviceGuard(() => eng.readFace(fName));
+                        const st = computeFieldNumericStats(rawFace);
                         metricsOut.faces[fName] = st;
                         if (classifyStability(st, maxAbsLimit) !== 'ok') stable = false;
+                        if (i === 0 && preTailField) {
+                            tailRelDelta = computeFieldDiffMetrics(preTailField, rawFace).relL2Delta;
+                            regime = Number.isFinite(tailRelDelta) && tailRelDelta <= steadyStateTol ? 'steady' : 'transient';
+                        }
                     }
                 }
                 if (mSums.length > 0) {
                     metricsOut.sums = {};
-                    for (const fName of mSums) {
+                    for (let i = 0; i < mSums.length; i++) {
+                        const fName = mSums[i];
                         const s = await this.withDeviceGuard(() => eng.sumField(fName));
                         metricsOut.sums[fName] = s;
                         if (!Number.isFinite(s)) stable = false;
+                        if (i === 0 && preTailSum !== null && regime === undefined) {
+                            const denom = Math.max(Math.abs(preTailSum), Math.abs(s), 1e-12);
+                            tailRelDelta = Math.abs(s - preTailSum) / denom;
+                            regime = Number.isFinite(tailRelDelta) && tailRelDelta <= steadyStateTol ? 'steady' : 'transient';
+                        }
                     }
                 }
                 if (mGlobals.length > 0) {
@@ -639,7 +727,15 @@ export class SessionManager {
                     }
                 }
 
-                results.push({ params: { ...cfg }, stable, metrics: metricsOut });
+                if (regime === 'steady') steadyRuns++;
+                else if (regime === 'transient') transientRuns++;
+
+                results.push({
+                    params: { ...cfg },
+                    stable,
+                    ...(regime !== undefined ? { regime, tailRelDelta } : {}),
+                    metrics: metricsOut
+                });
             }
         } finally {
             Object.assign(eng.params, savedParams);
@@ -660,7 +756,208 @@ export class SessionManager {
             }
         }
 
-        return { runsCount: results.length, stepsPerRun: steps, results };
+        const regimeSummary: McpSweepRegimeSummary | undefined = canCheckRegime
+            ? {
+                steadyRuns,
+                transientRuns,
+                allSteady: transientRuns === 0 && steadyRuns > 0,
+                tailSteps,
+                tol: steadyStateTol,
+                ...(transientRuns > 0
+                    ? { note: `${transientRuns}/${results.length} run(s) still transient at step ${steps} (tail=${tailSteps} steps): secant elasticities reflect a transient state, not equilibrium.` }
+                    : {})
+            }
+            : undefined;
+
+        return {
+            runsCount: results.length,
+            stepsPerRun: steps,
+            results,
+            sensitivity: computeSweepSensitivity(results, options.paramUncertainties),
+            ...(regimeSummary ? { regimeSummary } : {})
+        };
+    }
+
+    async record(id: string, options: McpRecordOptions): Promise<McpRecordResult> {
+        const session = this.requireSession(id);
+        const eng = session.engine;
+
+        const samples = Math.trunc(options.samples);
+        if (!Number.isFinite(options.samples) || samples < 2) {
+            throw new Error(`record 'samples' must be an integer >= 2 (got ${options.samples}).`);
+        }
+        if (samples > MAX_MCP_RECORD_SAMPLES) {
+            throw new Error(`record 'samples' (${samples}) exceeds maximum (${MAX_MCP_RECORD_SAMPLES}).`);
+        }
+        const every = this.validateSteps(options.every, 'record.every', false);
+        const windowSteps = (samples - 1) * every;
+        if (windowSteps > MAX_MCP_STEPS) {
+            throw new Error(`record total steps (${windowSteps}) exceeds MAX_MCP_STEPS (${MAX_MCP_STEPS}).`);
+        }
+
+        const targetKinds = [
+            options.sample !== undefined ? 'sample' : null,
+            options.global !== undefined ? 'global' : null,
+            options.sum !== undefined ? 'sum' : null,
+            options.faceAvg !== undefined ? 'faceAvg' : null
+        ].filter(Boolean);
+        if (targetKinds.length !== 1) {
+            throw new Error(`record requires exactly one target among 'sample', 'global', 'sum', or 'faceAvg'.`);
+        }
+
+        let targetLabel = '';
+        let readScalar: () => Promise<number>;
+        if (options.sample) {
+            const s = options.sample;
+            const comp = s.component ?? 0;
+            const pt = { x: Math.trunc(s.x), y: Math.trunc(s.y), z: Math.trunc(s.z ?? 0) };
+            targetLabel = `sample:${s.face}(${pt.x},${pt.y},${pt.z})`;
+            readScalar = async () => (await this.withDeviceGuard(() => eng.samplePoints(s.face, [pt], comp)))[0];
+        } else if (options.global) {
+            const g = options.global;
+            const idx = Math.max(0, Math.trunc(g.index ?? 0));
+            const mapping = eng.vGrid.dataContract.getGlobal(g.name);
+            if (!mapping) throw new Error(`Unknown global '${g.name}'.`);
+            if (idx >= mapping.count) {
+                throw new Error(`Global '${g.name}' index ${idx} out of bounds (count=${mapping.count}).`);
+            }
+            targetLabel = `global:${g.name}[${idx}]`;
+            readScalar = async () => (await this.withDeviceGuard(() => eng.readGlobal(g.name)))[idx];
+        } else if (options.sum) {
+            const fName = options.sum;
+            eng.io.validateFace(fName);
+            targetLabel = `sum:${fName}`;
+            readScalar = async () => this.withDeviceGuard(() => eng.sumField(fName));
+        } else {
+            const fName = options.faceAvg!;
+            eng.io.validateFace(fName);
+            targetLabel = `faceAvg:${fName}`;
+            readScalar = async () => {
+                const raw = await this.withDeviceGuard(() => eng.readFace(fName));
+                return computeFieldNumericStats(raw).avg;
+            };
+        }
+
+        if (options.params && Object.keys(options.params).length > 0) {
+            Object.assign(eng.params, options.params);
+        }
+
+        const deadline = performance.now() + this.resolveTimeoutMs(options.timeoutMs);
+        const ticks: number[] = [];
+        const values: number[] = [];
+
+        const startTick = eng.parityManager.currentTick;
+        ticks.push(startTick);
+        values.push(await readScalar());
+
+        for (let i = 1; i < samples; i++) {
+            if (performance.now() > deadline) {
+                throw new Error(`record exceeded wall-clock time budget (${i}/${samples} samples recorded).`);
+            }
+            await this.stepChunked(eng, every, deadline, 'record');
+            ticks.push(eng.parityManager.currentTick);
+            values.push(await readScalar());
+        }
+        const endTick = eng.parityManager.currentTick;
+
+        let min = Infinity;
+        let max = -Infinity;
+        let sum = 0;
+        let finiteCount = 0;
+        for (const v of values) {
+            if (!Number.isFinite(v)) continue;
+            if (v < min) min = v;
+            if (v > max) max = v;
+            sum += v;
+            finiteCount++;
+        }
+        const mean = finiteCount > 0 ? sum / finiteCount : 0;
+        let sq = 0;
+        for (const v of values) {
+            if (!Number.isFinite(v)) continue;
+            const d = v - mean;
+            sq += d * d;
+        }
+        const std = finiteCount > 0 ? Math.sqrt(sq / finiteCount) : 0;
+        if (min === Infinity) { min = 0; max = 0; }
+        const peakToPeak = max - min;
+        const amplitude = 0.5 * peakToPeak;
+
+        // Interpolated mean-crossings for period estimation
+        const downCrossings: number[] = [];
+        const upCrossings: number[] = [];
+        for (let i = 1; i < values.length; i++) {
+            const y0 = values[i - 1] - mean;
+            const y1 = values[i] - mean;
+            if (!Number.isFinite(y0) || !Number.isFinite(y1)) continue;
+            if (y0 > 0 && y1 <= 0) {
+                const frac = y0 / (y0 - y1);
+                downCrossings.push(ticks[i - 1] + frac * (ticks[i] - ticks[i - 1]));
+            } else if (y0 < 0 && y1 >= 0) {
+                const frac = -y0 / (y1 - y0);
+                upCrossings.push(ticks[i - 1] + frac * (ticks[i] - ticks[i - 1]));
+            }
+        }
+
+        const meanSpacing = (xs: number[]): number | null => {
+            if (xs.length < 2) return null;
+            let total = 0;
+            for (let i = 1; i < xs.length; i++) total += xs[i] - xs[i - 1];
+            return total / (xs.length - 1);
+        };
+        const periodSteps = meanSpacing(downCrossings) ?? meanSpacing(upCrossings);
+        const frequencyPerStep = periodSteps && periodSteps > 0 ? 1 / periodSteps : null;
+        const cyclesObserved = periodSteps && periodSteps > 0 ? windowSteps / periodSteps : 0;
+
+        // Pearson lag-autocorrelation peak after first negative lobe (rejects white noise)
+        let maxAutocorrPeak = 0;
+        const maxLag = Math.floor(values.length / 2);
+        if (maxLag >= 2 && std > 1e-12) {
+            let seenNeg = false;
+            for (let lag = 1; lag <= maxLag; lag++) {
+                let num = 0, denA = 0, denB = 0;
+                const lim = values.length - lag;
+                for (let k = 0; k < lim; k++) {
+                    const a = values[k] - mean;
+                    const b = values[k + lag] - mean;
+                    if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+                    num += a * b;
+                    denA += a * a;
+                    denB += b * b;
+                }
+                const denom = Math.sqrt(denA * denB);
+                if (denom <= 1e-24) continue;
+                const r = num / denom;
+                if (!seenNeg) {
+                    if (r < 0) seenNeg = true;
+                } else if (r > maxAutocorrPeak) {
+                    maxAutocorrPeak = r;
+                }
+            }
+        }
+
+        const periodic = periodSteps !== null && maxAutocorrPeak >= 0.5 && cyclesObserved >= 1.5;
+
+        return {
+            target: targetLabel,
+            every,
+            samplesCount: values.length,
+            windowSteps,
+            startTick,
+            endTick,
+            ticks,
+            values,
+            stats: { min, max, mean, std, amplitude, peakToPeak },
+            oscillation: {
+                crossingsDown: downCrossings.length,
+                crossingsUp: upCrossings.length,
+                cyclesObserved,
+                periodSteps,
+                frequencyPerStep,
+                maxAutocorrPeak,
+                periodic
+            }
+        };
     }
 
     async renderFrame(id?: string, options: McpRenderFrameOptions = {}): Promise<McpRenderFrameResult> {

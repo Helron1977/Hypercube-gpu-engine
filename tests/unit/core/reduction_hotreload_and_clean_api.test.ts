@@ -230,4 +230,32 @@ describe('Lot S6 — Critical Bugfixes (Reduction Isolation, Hot-Reload, targetG
         expect(Object.getOwnPropertyDescriptor(GpuEngine.prototype, 'paramManager')).toBeUndefined();
         expect((MasterBuffer.prototype as any).getChunkViews).toBeUndefined();
     });
+
+    it('8. sumField runs 2-pass GPU finalize and reads back only 16 bytes (1 scalar total, never all workgroup partials)', async () => {
+        const src = `
+            // @grid 512x512
+            // @face u scalar
+            // @rule noop fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
+        `;
+        const engine = await GpuCoreFactory.build('SumFieldSingleTotal', src);
+        const copySizes: number[] = [];
+        const origCreateEnc = engine.dispatcher.device.createCommandEncoder.bind(engine.dispatcher.device);
+        vi.spyOn(engine.dispatcher.device, 'createCommandEncoder').mockImplementation((desc?: any) => {
+            const enc = origCreateEnc(desc);
+            const origCopy = enc.copyBufferToBuffer.bind(enc);
+            (enc as any).copyBufferToBuffer = (...args: any[]) => {
+                copySizes.push(args[args.length - 1]);
+                return (origCopy as any)(...args);
+            };
+            return enc;
+        });
+
+        await engine.sumField('u');
+        // 512x512 = 128 workgroups -> 2048 bytes of partials; single-total readback MUST copy only 16 bytes!
+        expect(copySizes).toEqual([16]);
+
+        engine.destroy();
+    });
 });

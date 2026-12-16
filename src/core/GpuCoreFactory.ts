@@ -42,7 +42,8 @@ export class GpuCoreFactory {
             boundaries,
             params: {},
             engine: ruleName,
-            storageMode: configOverrides.storageMode
+            storageMode: configOverrides.storageMode,
+            ...(configOverrides.workgroupSize ? { workgroupSize: configOverrides.workgroupSize } : {})
         };
 
         const unwrap = (v: any) => (typeof v === 'object' && v !== null && 'value' in v) ? v.value : v;

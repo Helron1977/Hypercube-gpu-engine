@@ -39,31 +39,48 @@ struct FinalizeUniforms {
 @group(0) @binding(1) var<storage, read> slices: array<SliceMeta>;
 @group(0) @binding(2) var<storage, read_write> globals: array<f32>;
 @group(0) @binding(3) var<uniform> u: FinalizeUniforms;
-var<workgroup> _hc_fin_sram: array<f32, 256>;
+var<workgroup> _hc_fin_hi: array<f32, 256>;
+var<workgroup> _hc_fin_lo: array<f32, 256>;
+
+fn _hc_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    let bb = s - a;
+    let err = (a - (s - bb)) + (b - bb);
+    return vec2<f32>(s, err);
+}
 
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) lid: u32) {
     for (var r: u32 = 0u; r < u.numResults; r = r + 1u) {
-        var acc: f32 = 0.0;
+        var hi: f32 = 0.0;
+        var lo: f32 = 0.0;
         for (var c: u32 = 0u; c < u.numChunks; c = c + 1u) {
             let sl = slices[c];
             for (var w: u32 = lid; w < sl.wgCount; w = w + 256u) {
-                acc = acc + partials[sl.fBase + w * 4u + r];
+                let ts = _hc_two_sum(hi, partials[sl.fBase + w * 4u + r]);
+                hi = ts.x;
+                lo = lo + ts.y;
             }
         }
-        _hc_fin_sram[lid] = acc;
+        let norm0 = _hc_two_sum(hi, lo);
+        _hc_fin_hi[lid] = norm0.x;
+        _hc_fin_lo[lid] = norm0.y;
         workgroupBarrier();
         var stride: u32 = 128u;
         loop {
             if (stride == 0u) { break; }
             if (lid < stride) {
-                _hc_fin_sram[lid] = _hc_fin_sram[lid] + _hc_fin_sram[lid + stride];
+                let ts = _hc_two_sum(_hc_fin_hi[lid], _hc_fin_hi[lid + stride]);
+                let loSum = _hc_fin_lo[lid] + _hc_fin_lo[lid + stride] + ts.y;
+                let norm = _hc_two_sum(ts.x, loSum);
+                _hc_fin_hi[lid] = norm.x;
+                _hc_fin_lo[lid] = norm.y;
             }
             workgroupBarrier();
             stride = stride >> 1u;
         }
         if (lid == 0u) {
-            globals[u.globalBaseIdx + r] = _hc_fin_sram[0u];
+            globals[u.globalBaseIdx + r] = _hc_fin_hi[0u] + _hc_fin_lo[0u];
         }
         workgroupBarrier();
     }
@@ -81,13 +98,34 @@ export class Reduction {
     private forceResultsBuffer?: GPUBuffer;
     private forceResultsStaging?: GPUBuffer;
     private partialsBuffer?: GPUBuffer;
-    private partialsStaging?: GPUBuffer;
+    private singleResultBuffer?: GPUBuffer;
+    private singleResultStaging?: GPUBuffer;
+    private reduceSlicesBuffer?: GPUBuffer;
+    private reduceFinUniformBuffer?: GPUBuffer;
+    private reduceFinBindGroup?: GPUBindGroup;
+    private reduceFinCacheKey?: string;
     private reductionUniformBuffer?: GPUBuffer;
     private reductionUniformStaging?: Uint32Array;
+    private lastUniformParityKey?: string;
     private finalizePipeline?: GPUComputePipeline;
     private finalizeDevice?: GPUDevice;
     private compiledDisposers: Set<() => void> = new Set();
     private bindGroupCache: WeakMap<GPUComputePipeline, Map<string, GPUBindGroup>> = new WeakMap();
+
+    private ensureFinalizePipeline(device: GPUDevice): GPUComputePipeline {
+        if (!this.finalizePipeline || this.finalizeDevice !== device) {
+            const mod = device.createShaderModule({ label: 'reduction_finalize_wgsl', code: FINALIZE_REDUCE_WGSL });
+            this.finalizePipeline = device.createComputePipeline({
+                label: 'reduction_finalize_pipeline',
+                layout: 'auto',
+                compute: { module: mod, entryPoint: 'main' }
+            });
+            this.finalizeDevice = device;
+            this.reduceFinBindGroup = undefined;
+            this.reduceFinCacheKey = undefined;
+        }
+        return this.finalizePipeline;
+    }
 
     /**
      * Builds a 1D 256-thread coalesced deterministic sum kernel (8 elements per thread)
@@ -220,15 +258,7 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
         const meta = await pipelineCache.getPipeline(device, `Reduce_${targetGlobalName}`, source, faces, layout, globals, [], requestedWg, vGrid.dataContract.requirements.is3D, 'Reduction', 'main', geometry);
         const { slices, totalPartialBytes } = this.resolveDispatch(dispatch, meta.workgroupSize || requestedWg, dispatchMeta, align);
 
-        if (!this.finalizePipeline || this.finalizeDevice !== device) {
-            const mod = device.createShaderModule({ label: 'reduction_finalize_wgsl', code: FINALIZE_REDUCE_WGSL });
-            this.finalizePipeline = device.createComputePipeline({
-                label: 'reduction_finalize_pipeline',
-                layout: 'auto',
-                compute: { module: mod, entryPoint: 'main' }
-            });
-            this.finalizeDevice = device;
-        }
+        const finPipe = this.ensureFinalizePipeline(device);
 
         const period = Math.max(1, uniforms.getParityPeriod());
         const stride = uniforms.getBytesPerChunkAligned();
@@ -297,7 +327,7 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
         }
 
         const finalizeBindGroup = device.createBindGroup({
-            layout: this.finalizePipeline.getBindGroupLayout(0),
+            layout: finPipe.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: ownedPartialsBuf, offset: 0, size: totalPartialBytes } },
                 { binding: 1, resource: { buffer: ownedSlicesBuf, offset: 0, size: sliceMetaData.byteLength } },
@@ -323,7 +353,7 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
             pass1Pipeline: meta.pipeline,
             perParity,
             slices,
-            finalizePipeline: this.finalizePipeline,
+            finalizePipeline: finPipe,
             finalizeBindGroup,
             dispose
         };
@@ -372,47 +402,99 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
                 label: 'reduction_isolated_uniforms'
             });
             this.reductionUniformStaging = new Uint32Array(totalUniformBytes / 4);
+            this.lastUniformParityKey = undefined;
             this.bindGroupCache = new WeakMap();
         }
-        uniforms.writeStandaloneFrame(this.reductionUniformStaging!, parityManager.currentTick, faces, { p7: 1.0 });
-        device.queue.writeBuffer(this.reductionUniformBuffer, 0, this.reductionUniformStaging!.buffer);
+        const period = Math.max(1, uniforms.getParityPeriod());
+        const paritySlot = ((parityManager.currentTick % period) + period) % period;
+        const uniformKey = `${paritySlot}_${vGrid.chunks.length}_${stride}_${faces.length}`;
+        if (this.lastUniformParityKey !== uniformKey) {
+            uniforms.writeStandaloneFrame(this.reductionUniformStaging!, parityManager.currentTick, faces, { p7: 1.0 });
+            device.queue.writeBuffer(this.reductionUniformBuffer, 0, this.reductionUniformStaging!.buffer);
+            this.lastUniformParityKey = uniformKey;
+        }
 
         const globalSize = vGrid.dataContract.calculateGlobalBytes();
 
         if (isDeterministic) {
+            const finPipe = this.ensureFinalizePipeline(device);
             if (!this.partialsBuffer || this.partialsBuffer.size < totalPartialBytes) {
                 this.partialsBuffer?.destroy();
-                this.partialsStaging?.destroy();
-                this.partialsBuffer = device.createBuffer({ size: totalPartialBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, label: 'reduction_partials_gpu' });
-                this.partialsStaging = device.createBuffer({ size: totalPartialBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, label: 'reduction_partials_staging' });
+                this.partialsBuffer = device.createBuffer({ size: totalPartialBytes, usage: GPUBufferUsage.STORAGE, label: 'reduction_partials_gpu' });
                 this.bindGroupCache = new WeakMap();
+                this.reduceFinBindGroup = undefined;
+                this.reduceFinCacheKey = undefined;
+            }
+            if (!this.singleResultBuffer) {
+                this.singleResultBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, label: 'reduction_single_total_gpu' });
+                this.singleResultStaging = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, label: 'reduction_single_total_staging' });
+            }
+
+            const count = Math.min(Math.max(1, numResults), 4);
+            const sliceKey = `${this.partialsBuffer.size}_${count}_` + slices.map(s => `${s.byteOffset}:${s.wgCount}`).join(',');
+            if (!this.reduceFinBindGroup || this.reduceFinCacheKey !== sliceKey) {
+                const sliceMetaData = new Uint32Array(Math.max(slices.length * 2, 4));
+                for (let i = 0; i < slices.length; i++) {
+                    sliceMetaData[i * 2] = slices[i].byteOffset / 4;
+                    sliceMetaData[i * 2 + 1] = slices[i].wgCount;
+                }
+                if (!this.reduceSlicesBuffer || this.reduceSlicesBuffer.size < sliceMetaData.byteLength) {
+                    this.reduceSlicesBuffer?.destroy();
+                    this.reduceSlicesBuffer = device.createBuffer({
+                        size: sliceMetaData.byteLength,
+                        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                        label: 'reduction_single_slices'
+                    });
+                }
+                device.queue.writeBuffer(this.reduceSlicesBuffer, 0, sliceMetaData);
+
+                if (!this.reduceFinUniformBuffer) {
+                    this.reduceFinUniformBuffer = device.createBuffer({
+                        size: 16,
+                        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                        label: 'reduction_single_fin_u'
+                    });
+                }
+                device.queue.writeBuffer(this.reduceFinUniformBuffer, 0, new Uint32Array([0, count, slices.length, 0]));
+
+                this.reduceFinBindGroup = device.createBindGroup({
+                    layout: finPipe.getBindGroupLayout(0),
+                    entries: [
+                        { binding: 0, resource: { buffer: this.partialsBuffer, offset: 0, size: totalPartialBytes } },
+                        { binding: 1, resource: { buffer: this.reduceSlicesBuffer, offset: 0, size: sliceMetaData.byteLength } },
+                        { binding: 2, resource: { buffer: this.singleResultBuffer, offset: 0, size: 16 } },
+                        { binding: 3, resource: { buffer: this.reduceFinUniformBuffer, offset: 0, size: 16 } }
+                    ]
+                });
+                this.reduceFinCacheKey = sliceKey;
             }
 
             const enc = device.createCommandEncoder({ label: 'mechanics_reduction_deterministic_encoder' });
-            const pass = enc.beginComputePass();
-            pass.setPipeline(meta.pipeline);
+            const pass1 = enc.beginComputePass();
+            pass1.setPipeline(meta.pipeline);
             for (let i = 0; i < dispatchMeta.length; i++) {
                 const s = slices[i];
                 const bg = this.getOrCreateBindGroup(device, meta, buffer, dispatchMeta[i], i * stride, stride, globalSize, this.partialsBuffer, s.byteOffset, s.byteSize);
-                pass.setBindGroup(0, bg);
-                pass.dispatchWorkgroups(s.wgX, s.wgY, s.wgZ);
+                pass1.setBindGroup(0, bg);
+                pass1.dispatchWorkgroups(s.wgX, s.wgY, s.wgZ);
             }
-            pass.end();
-            enc.copyBufferToBuffer(this.partialsBuffer, 0, this.partialsStaging!, 0, totalPartialBytes);
+            pass1.end();
+
+            const pass2 = enc.beginComputePass();
+            pass2.setPipeline(finPipe);
+            pass2.setBindGroup(0, this.reduceFinBindGroup);
+            pass2.dispatchWorkgroups(1, 1, 1);
+            pass2.end();
+
+            enc.copyBufferToBuffer(this.singleResultBuffer, 0, this.singleResultStaging!, 0, 16);
             device.queue.submit([enc.finish()]);
 
-            await this.partialsStaging!.mapAsync(GPUMapMode.READ);
-            const mapped = new Float32Array(this.partialsStaging!.getMappedRange());
-            const sums = new Float64Array(numResults);
-            for (const s of slices) {
-                const fBase = s.byteOffset / 4;
-                for (let w = 0; w < s.wgCount; w++) {
-                    const off = fBase + w * 4;
-                    for (let r = 0; r < numResults; r++) sums[r] += mapped[off + r];
-                }
-            }
-            this.partialsStaging!.unmap();
-            return Array.from(sums);
+            await this.singleResultStaging!.mapAsync(GPUMapMode.READ, 0, 16);
+            const mapped = new Float32Array(this.singleResultStaging!.getMappedRange(0, 16));
+            const out: number[] = [];
+            for (let r = 0; r < numResults; r++) out.push(mapped[r]);
+            this.singleResultStaging!.unmap();
+            return out;
         }
 
         // Legacy custom kernel path (f32 CAS into 16-byte results buffer)
@@ -474,14 +556,23 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: ve
         this.forceResultsBuffer?.destroy();
         this.forceResultsStaging?.destroy();
         this.partialsBuffer?.destroy();
-        this.partialsStaging?.destroy();
+        this.singleResultBuffer?.destroy();
+        this.singleResultStaging?.destroy();
+        this.reduceSlicesBuffer?.destroy();
+        this.reduceFinUniformBuffer?.destroy();
         this.reductionUniformBuffer?.destroy();
         this.forceResultsBuffer = undefined;
         this.forceResultsStaging = undefined;
         this.partialsBuffer = undefined;
-        this.partialsStaging = undefined;
+        this.singleResultBuffer = undefined;
+        this.singleResultStaging = undefined;
+        this.reduceSlicesBuffer = undefined;
+        this.reduceFinUniformBuffer = undefined;
+        this.reduceFinBindGroup = undefined;
+        this.reduceFinCacheKey = undefined;
         this.reductionUniformBuffer = undefined;
         this.reductionUniformStaging = undefined;
+        this.lastUniformParityKey = undefined;
         this.finalizePipeline = undefined;
         this.finalizeDevice = undefined;
         this.bindGroupCache = new WeakMap();

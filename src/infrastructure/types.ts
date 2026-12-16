@@ -164,6 +164,7 @@ export interface HypercubeConfig<TParams = any> {
     params: TParams;
     storageMode?: StorageMode;
     maxRules?: number;
+    workgroupSize?: Partial<WorkgroupSize>;
 }
 
 export interface IGpuContext {
@@ -175,6 +176,7 @@ export interface IGpuContext {
     readonly isMock: boolean;
     readonly isLost?: boolean;
     readonly lostMessage?: string | null;
+    readonly lastError?: string | null;
     readonly lostPromise?: Promise<{ reason: string; message: string }> | null;
     readonly debug?: boolean;
     initialize(mockDevice?: any, debug?: boolean): Promise<void>;

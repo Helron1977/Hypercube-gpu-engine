@@ -37,7 +37,8 @@ import {
     MAX_MCP_WRITE_BYTES,
     MAX_MCP_STEPS,
     MAX_MCP_CALL_TIME_MS,
-    MAX_MCP_SWEEP_SNAPSHOT_BYTES
+    MAX_MCP_SWEEP_SNAPSHOT_BYTES,
+    MAX_MCP_RECORD_SAMPLES
 } from "./SessionManager.js";
 
 /**
@@ -95,22 +96,33 @@ const HELP_SECTIONS: Record<string, string> = {
         "- Scalaires: `read_<f>(x, y)` / `write_<f>(x, y, val)` / `read_bc_<f>(ix, iy)`",
         "- `vec2` / `vec4`: `read_vec_<f>(x, y)` / `write_vec_<f>(x, y, vec)` OU indexé par composante `read_<f>(x, y, comp)` / `write_<f>(x, y, comp, val)`",
         "- Paramètres: `get_params().<name>` (ne pas indexer `uniforms.params` manuellement)",
-        "- Globaux: `read_global_<g>(idx)` / `write_global_<g>(idx, val)` / `atomicAdd_global_<g>(idx, val)` (`idx: u32`, `val: f32`). Les globaux `f32`/`i32` persistent entre les pas ; `atomic_f32`/`atomic_i32` sont remis à 0 en début de chaque pas.",
+        "- Globaux: `read_global_<g>(idx)` / `write_global_<g>(idx, val)` / `atomicAdd_global_<g>(idx, val)` (`idx: u32`, `val: f32`). Pour `i32`/`atomic_i32` sans perte de précision au-delà de 2^24, utiliser `read_global_i32_<g>(idx) -> i32`, `write_global_i32_<g>(idx, val: i32)`, `atomicAdd_global_i32_<g>(idx, val: i32) -> i32`. Les globaux `f32`/`i32` persistent entre les pas ; `atomic_f32`/`atomic_i32` sont remis à 0 en début de chaque pas.",
         "- Multi-règles: les faces `pingpong` basculent une fois en fin de step; les faces sans `pingpong` sont immédiatement visibles par la règle suivante du même step.",
         "- Workgroup: `@workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)` (ou `HYPERCUBE_WG_Z` en 3D); bornes: `uniforms.nx`, `uniforms.ny`, `uniforms.nz`; compteur: `uniforms.tick` (ne pas tester `uniforms.tick == 0u` dans une règle step — utiliser `@rule init`)."
     ].join("\n"),
     verify: [
         "## Vérification (`hypercube_verify`)",
-        "- Détecte NaN, Inf, divergence (`maxAbs`) avec tick exact d'explosion (`checkEvery=1`), et dérive de conservation (`conservationTol`).",
+        "- Détecte NaN, Inf, divergence (`maxAbs`) avec tick exact d'explosion (`checkEvery=1`), dérive de conservation (`conservationTol`), et régime (`steadyState.regime`: `steady` sur variation L2 <= `steadyStateTol` [défaut `1e-4`] sans croissance des fluctuations ; `periodic` exige >= 6 points, >= 4 passages par la moyenne [~2 périodes] sur sonde spatiale `probePoint`, enveloppe d'écart-type des fluctuations stable <= `periodicTol` [défaut `0.05`], non-monotonie, `growingFluctuations=false` ET pic d'autocorrélation `maxAutocorrPeak >= 0.5` ; `stationary` si statistiques d'ordre 2 stationnaires sans cohérence périodique [bruit/turbulence] ; sinon `transient`).",
+        "- ATTENTION `clamp(...)` : un `clamp(x, lo, hi)` dans le noyau WGSL borne `maxAbs` et masque les divergences numériques/CFL vis-à-vis de `verify`. Pour valider la stabilité numérique, tester sans `clamp` artificiel ou compter les saturations dans un `@global`.",
         "- `compareResolution`: par défaut `factor=2, stepsMultiplier=4` (diffusion parabolique dt ~ dx^2). Pour advection/ondes hyperboliques CFL, passer `stepsMultiplier: 2` et `params: { dt: dt / 2 }`."
     ].join("\n"),
     sweep: [
         "## Balayage paramétrique (`hypercube_sweep`)",
-        "- Paramètres: `runs: [{ param: val }]` OU `grid: { param: [v1, v2] }` (<= " + MAX_MCP_SWEEP_RUNS + " configs), `steps` (<= " + MAX_MCP_STEPS + "), `initRule?` (défaut `'init'`), `timeoutMs?` (défaut " + MAX_MCP_CALL_TIME_MS + " ms), snapshot max " + Math.round(MAX_MCP_SWEEP_SNAPSHOT_BYTES / (1024 * 1024)) + " MiB.",
+        "- Paramètres: `runs: [{ param: val }]` OU `grid: { param: [v1, v2] }` (<= " + MAX_MCP_SWEEP_RUNS + " configs), `steps` (<= " + MAX_MCP_STEPS + "), `initRule?` (défaut `'init'`), `timeoutMs?` (défaut " + MAX_MCP_CALL_TIME_MS + " ms), `steadyStateTol?` (défaut `1e-4`), `paramUncertainties?` (hypothèses utilisateur d'incertitude relative `delta_p/p`, ex: `{ feed: 0.5, kill: 0.01 }`), snapshot max " + Math.round(MAX_MCP_SWEEP_SNAPSHOT_BYTES / (1024 * 1024)) + " MiB.",
         "- `metrics` (obligatoire, clés strictes): `{ faces?: [\"u\"], sums?: [\"u\"], globals?: [\"g\"], samples?: [{ face: \"u\", points: [{ x: 4, y: 4 }], component?: 0 }], maxAbs?: 1e6 }`.",
+        "- Calcule automatiquement `sensitivity` (`elasticityType: 'secant'`) : fourchette `[min, max]` et classe les hypothèses par élasticité sécante ceteris-paribus (`|elasticity|`), ou par impact pondéré `|elasticity| * relUncertainty` si `paramUncertainties` est fourni (`uncertaintySource: 'user_assumption'`, avec `extrapolatesBeyondTestedRange` / `uncertaintyWarning` dès que `delta_p/p` dépasse la demi-plage testée).",
+        "- Attention : l'élasticité calculée est une élasticité sécante sur l'intervalle testé (pas une dérivée locale) ; sur une réponse non linéaire, sa valeur dépend de la plage choisie. `regimeSummary` vérifie la queue de chaque run (`tailSteps` = 10 % des pas, <= 256) et signale si les runs sont encore `transient`.",
         "- Réinitialise entre chaque run (`initRule` ou snapshot) et restaure intégralement faces, paramètres, tick/parité et globales d'origine en fin de balayage.",
-        "- Restitution utilisateur : ne donne pas un seul nombre ; présente une fourchette et classe les hypothèses par impact (tableau « résultat selon chaque hypothèse, la plus influente en tête »).",
         "- Note: les résultats de modèles simplifiés (foule, incendie, inondation) sont illustratifs et non prédictifs pour la sécurité."
+    ].join("\n"),
+    protocol: [
+        "## Protocole de validation (restitution scientifique rigoureuse)",
+        "1. Régime : ne jamais annoncer `steady`, `periodic`, `stationary`, `laminaire` ou `chaotique` sans l'avoir vérifié par `hypercube_verify` (ou `hypercube_record` pour une période).",
+        "2. Références : pour toute valeur de référence physique ou numérique (ex. $C_d$, $St$, $Re_c$), citer explicitement la source (auteur, année, géométrie) ; sinon écrire explicitement « non sourcé ».",
+        "3. Stabilité vs précision : distinguer explicitement la stabilité numérique (`stable: true`, absence de NaN/Inf/divergence) de la précision physique (erreur de schéma, blocage de canal, compressibilité $Ma$, convergence `compareResolution`).",
+        "4. Séries temporelles : pour toute période, fréquence ou moyenne temporelle, préférer `hypercube_record` en un appel et indiquer systématiquement la fréquence d'échantillonnage (`every`), la durée de la fenêtre (`windowSteps`) et le nombre de cycles observés (`cyclesObserved`).",
+        "5. Masquage et extrapolation : signaler tout `clamp(...)` dans le noyau (masque les divergences CFL vis-à-vis de `verify`), distinguer les incertitudes fournies par l'utilisateur (`user_assumption`) des résultats mesurés, et signaler toute extrapolation au-delà de la plage testée.",
+        "6. Transitoires : si `sweep.regimeSummary.allSteady` est `false`, indiquer explicitement que les élasticités sécantes décrivent un transitoire et non un régime établi."
     ].join("\n")
 };
 
@@ -227,13 +239,13 @@ function startWorker(): void {
             { name: "ping", description: "Vérifie la connectivité.", inputSchema: { type: "object", properties: {} } },
             {
                 name: "hypercube_help",
-                description: "Référence WGSL des directives `// @...`, accesseurs, conditions aux limites, verify et sweep.",
+                description: "Référence WGSL des directives `// @...`, accesseurs, CL, verify, sweep et protocole de validation.",
                 inputSchema: {
                     type: "object",
                     properties: {
                         topic: {
                             type: "string",
-                            enum: ["all", "wgsl", "directives", "boundaries", "accessors", "verify", "sweep"],
+                            enum: ["all", "wgsl", "directives", "boundaries", "accessors", "verify", "sweep", "protocol"],
                             default: "wgsl"
                         }
                     }
@@ -360,6 +372,9 @@ function startWorker(): void {
                         component: { type: "number", default: 0 },
                         checkEvery: { type: "number" },
                         maxAbs: { type: "number", default: 1e6 },
+                        steadyStateTol: { type: "number", default: 1e-4 },
+                        periodicTol: { type: "number", default: 0.05 },
+                        probePoint: { type: "object", description: "Sonde spatiale {x, y, z?} pour vérifier les oscillations en régime périodique." },
                         checkConservation: { type: "boolean", default: true },
                         conservedFace: { type: "string" },
                         conservedGlobal: { type: "string" },
@@ -381,12 +396,33 @@ function startWorker(): void {
                         steps: { type: "number" },
                         initRule: { type: "string" },
                         timeoutMs: { type: "number" },
+                        steadyStateTol: { type: "number", default: 1e-4 },
+                        paramUncertainties: { type: "object", description: "Incertitudes relatives delta_p/p par paramètre (ex: { feed: 0.5, kill: 0.01 }) pour pondérer le classement." },
                         metrics: {
                             type: "object",
                             description: "{ faces?: string[], sums?: string[], globals?: string[], samples?: [{ face, points: [{x,y,z?}], component? }], maxAbs?: number }"
                         }
                     },
                     required: ["engineId", "steps", "metrics"]
+                }
+            },
+            {
+                name: "hypercube_record",
+                description: `Enregistre une série temporelle (<= ${MAX_MCP_RECORD_SAMPLES} points) en un appel et renvoie période, amplitude et autocorrélation.`,
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        engineId: { type: "string" },
+                        samples: { type: "number" },
+                        every: { type: "number" },
+                        sample: { type: "object" },
+                        global: { type: "object" },
+                        sum: { type: "string" },
+                        faceAvg: { type: "string" },
+                        params: { type: "object" },
+                        timeoutMs: { type: "number" }
+                    },
+                    required: ["engineId", "samples", "every"]
                 }
             },
             {
@@ -586,6 +622,9 @@ function startWorker(): void {
                     component: a.component,
                     checkEvery: a.checkEvery,
                     maxAbs: a.maxAbs,
+                    steadyStateTol: a.steadyStateTol,
+                    periodicTol: a.periodicTol,
+                    probePoint: a.probePoint,
                     checkConservation: a.checkConservation,
                     conservedFace: a.conservedFace,
                     conservedGlobal: a.conservedGlobal,
@@ -602,7 +641,23 @@ function startWorker(): void {
                     steps: a.steps,
                     initRule: a.initRule,
                     timeoutMs: a.timeoutMs,
+                    steadyStateTol: a.steadyStateTol,
+                    paramUncertainties: a.paramUncertainties,
                     metrics: a.metrics || {}
+                });
+                return { content: [{ type: "text", text: JSON.stringify(res) }] };
+            }
+
+            if (name === "hypercube_record") {
+                const res = await sessions.record(engineId, {
+                    samples: a.samples,
+                    every: a.every,
+                    sample: a.sample,
+                    global: a.global,
+                    sum: a.sum,
+                    faceAvg: a.faceAvg,
+                    params: a.params,
+                    timeoutMs: a.timeoutMs
                 });
                 return { content: [{ type: "text", text: JSON.stringify(res) }] };
             }

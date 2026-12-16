@@ -5,6 +5,8 @@ import { ParityManager } from '../infrastructure/ParityManager';
 
 export type { HostMemory };
 
+export const MAX_SAMPLE_POINTS = 256;
+
 export interface ChunkBufferSlice {
     buffer: GPUBuffer;
     offset: number;
@@ -389,8 +391,8 @@ export class MasterBuffer implements IMasterBuffer {
     }
 
     /**
-     * Samples individual (x, y, z) cells directly from GPU VRAM via 4-byte-per-point copies
-     * in a single CommandEncoder (zero host mirror, zero full-face transfer, packed & sharded).
+     * Samples up to MAX_SAMPLE_POINTS (256) individual (x, y, z) cells directly from GPU VRAM
+     * via 4-byte-per-point copies in a single CommandEncoder (O(points * chunks) lookup).
      */
     public async sampleFacePoints(
         faceName: string,
@@ -405,6 +407,9 @@ export class MasterBuffer implements IMasterBuffer {
             throw new Error(`Component index ${component} out of bounds for face '${faceName}' (numComponents=${mapping.numComponents}).`);
         }
         if (points.length === 0) return new Float32Array(0);
+        if (points.length > MAX_SAMPLE_POINTS) {
+            throw new Error(`[MasterBuffer] sampleFacePoints: points count (${points.length}) exceeds MAX_SAMPLE_POINTS (${MAX_SAMPLE_POINTS}). Use readFace() for bulk reads.`);
+        }
 
         const { nx: gNx, ny: gNy, nz: gNz } = this.vGrid.dimensions;
         const realGNz = gNz || 1;

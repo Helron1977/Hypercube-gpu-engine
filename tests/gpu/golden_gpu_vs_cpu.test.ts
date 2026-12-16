@@ -1201,4 +1201,232 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             sessions.destroyAll();
         }
     });
+
+    it('Golden 14: 3D workgroup shape equivalence (8x8x4 vs 16x4x4 vs 32x4x2 vs 32x4x1) on sharded 2x2x2 (32^3, ghosts=1, ODD 7 steps) is bit-exact', async () => {
+        const N = 32, STEPS = 7;
+        const src = `
+            // @grid 32x32x32
+            // @chunks 2x2x2
+            // @ghosts 1
+            // @boundary all periodic
+            // @face u scalar pingpong sync
+            // @param alpha 0.08
+            // @rule heat3d fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+                let x = i32(id.x); let y = i32(id.y); let z = i32(id.z);
+                let c = read_u(id.x, id.y, id.z);
+                let n = read_bc_u(x-1,y,z) + read_bc_u(x+1,y,z)
+                      + read_bc_u(x,y-1,z) + read_bc_u(x,y+1,z)
+                      + read_bc_u(x,y,z-1) + read_bc_u(x,y,z+1);
+                write_u(id.x, id.y, id.z, c + get_params().alpha * (n - 6.0 * c));
+            }
+        `;
+        const init = new Float32Array(N * N * N);
+        for (let z = 0; z < N; z++) {
+            for (let y = 0; y < N; y++) {
+                for (let x = 0; x < N; x++) {
+                    init[z * N * N + y * N + x] = Math.fround(0.5 + Math.sin(x * 0.23 + 0.1) * Math.cos(y * 0.31 - 0.2) * Math.sin(z * 0.19 + 0.4));
+                }
+            }
+        }
+
+        const shapes = [
+            { x: 8, y: 8, z: 4 },
+            { x: 16, y: 4, z: 4 },
+            { x: 32, y: 4, z: 2 },
+            { x: 32, y: 4, z: 1 }
+        ];
+        let reference: Float32Array | null = null;
+        for (const wg of shapes) {
+            const eng = await GpuCoreFactory.build(`Golden14_WG_${wg.x}x${wg.y}x${wg.z}`, src, { storageMode: 'sharded', workgroupSize: wg }, false, context);
+            expect(eng.dispatcher.workgroupSize).toEqual(wg);
+            await eng.writeFace('u', init);
+            await eng.step(STEPS);
+            const field = await eng.readFace('u');
+            if (!reference) {
+                reference = new Float32Array(field);
+            } else {
+                let maxDiff = 0;
+                for (let i = 0; i < field.length; i++) {
+                    const d = Math.abs(field[i] - reference[i]);
+                    if (d > maxDiff) maxDiff = d;
+                }
+                expect(maxDiff).toBe(0);
+            }
+            eng.destroy();
+        }
+    });
+
+    it('Golden 15: 3D halo multi-wg grid-stride (maxDispatchZ=2, plane=756 > 512) with ghosts=2, uneven 2x2x2 chunks (49x47x45), mixed BCs (wall/neumann/symmetry/absorbing/periodic) in packed & sharded modes matches CPU', async () => {
+        const { GpuBoundarySynchronizer } = await import('../../src/index');
+        const NX = 49, NY = 47, NZ = 45, STEPS = 3;
+        const NXY = NX * NY;
+        const descriptor: any = {
+            name: 'Golden15_3DGridStrideG2Uneven',
+            version: '8.0',
+            faces: [{ name: 'u', type: 'scalar', isSynchronized: true, isPingPong: true }],
+            rules: [{ type: 'stencil3d', entryPoint: 'main', source: '' }],
+            requirements: { ghostCells: 2, pingPong: true, is3D: true }
+        };
+        const baseConfig: any = {
+            dimensions: { nx: NX, ny: NY, nz: NZ },
+            chunks: { x: 2, y: 2, z: 2 }, // uneven 25+24, 24+23, 23+22 -> physical planes up to 28*27=756 > 2*256
+            boundaries: {
+                left: { role: 'wall' },
+                right: { role: 'neumann', value: 0.1 },
+                top: { role: 'symmetry' },
+                bottom: { role: 'absorbing', factor: 0.5, value: 0.15 },
+                front: { role: 'periodic' },
+                back: { role: 'periodic' }
+            },
+            params: {},
+            engine: 'Golden15_3DGridStrideG2Uneven'
+        };
+        const wgsl = `@compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+    let x = i32(id.x); let y = i32(id.y); let z = i32(id.z);
+    let c = read_u(id.x, id.y, id.z);
+    let r1 = read_bc_u(x-1,y,z) + read_bc_u(x+1,y,z) + read_bc_u(x,y-1,z) + read_bc_u(x,y+1,z) + read_bc_u(x,y,z-1) + read_bc_u(x,y,z+1);
+    let r2 = read_bc_u(x-2,y,z) + read_bc_u(x+2,y,z) + read_bc_u(x,y-2,z) + read_bc_u(x,y+2,z) + read_bc_u(x,y,z-2) + read_bc_u(x,y,z+2);
+    write_u(id.x, id.y, id.z, 0.4 * c + 0.06 * r1 + 0.04 * r2);
+}`;
+
+        const init = new Float32Array(NX * NY * NZ);
+        for (let z = 0; z < NZ; z++) {
+            for (let y = 0; y < NY; y++) {
+                for (let x = 0; x < NX; x++) {
+                    init[z * NXY + y * NX + x] = Math.fround(0.7 + 0.3 * Math.sin(x * 0.21 + 0.1) * Math.cos(y * 0.27 - 0.3) * Math.sin(z * 0.17 + 0.2));
+                }
+            }
+        }
+
+        // Exact axial X -> Y -> Z CPU reference for radius 2
+        let cpuCur = new Float32Array(init);
+        let cpuNext = new Float32Array(init.length);
+        const sX = (a: Float32Array, x: number, y: number, z: number): number => {
+            if (x < 0) return -a[z * NXY + y * NX + Math.min(NX - 1, -1 - x)];
+            if (x >= NX) return Math.fround(a[z * NXY + y * NX + (NX - 1)] + (x - (NX - 1)) * 0.1);
+            return a[z * NXY + y * NX + x];
+        };
+        const sXY = (a: Float32Array, x: number, y: number, z: number): number => {
+            if (y < 0) return sX(a, x, Math.min(NY - 1, -1 - y), z);
+            if (y >= NY) return Math.fround(0.5 * sX(a, x, NY - 1, z) + 0.15);
+            return sX(a, x, y, z);
+        };
+        const sXYZ = (a: Float32Array, x: number, y: number, z: number): number => {
+            const wz = ((z % NZ) + NZ) % NZ;
+            return sXY(a, x, y, wz);
+        };
+        for (let s = 0; s < STEPS; s++) {
+            for (let z = 0; z < NZ; z++) {
+                for (let y = 0; y < NY; y++) {
+                    for (let x = 0; x < NX; x++) {
+                        const i = z * NXY + y * NX + x;
+                        const c = cpuCur[i];
+                        const r1 = sXYZ(cpuCur, x - 1, y, z) + sXYZ(cpuCur, x + 1, y, z)
+                                 + sXYZ(cpuCur, x, y - 1, z) + sXYZ(cpuCur, x, y + 1, z)
+                                 + sXYZ(cpuCur, x, y, z - 1) + sXYZ(cpuCur, x, y, z + 1);
+                        const r2 = sXYZ(cpuCur, x - 2, y, z) + sXYZ(cpuCur, x + 2, y, z)
+                                 + sXYZ(cpuCur, x, y - 2, z) + sXYZ(cpuCur, x, y + 2, z)
+                                 + sXYZ(cpuCur, x, y, z - 2) + sXYZ(cpuCur, x, y, z + 2);
+                        cpuNext[i] = Math.fround(0.4 * c + 0.06 * r1 + 0.04 * r2);
+                    }
+                }
+            }
+            [cpuCur, cpuNext] = [cpuNext, cpuCur];
+        }
+
+        for (const storageMode of ['packed', 'sharded'] as const) {
+            const cfg = { ...baseConfig, storageMode };
+            const contract = new DataContract(descriptor);
+            const vGrid = new VirtualGrid(cfg, descriptor, contract);
+            const parity = new ParityManager(contract);
+            const buffer = new MasterBuffer(vGrid, parity, context);
+            const uniforms = new UniformRing(vGrid, buffer, parity, context.device);
+            const dispatcher = new GpuDispatcher(vGrid, buffer, uniforms, parity, context);
+            dispatcher.boundarySync.destroy();
+            (dispatcher as any).boundarySync = new GpuBoundarySynchronizer(context, 2);
+            const eng = new GpuEngine(vGrid, buffer, dispatcher, parity, context);
+
+            await eng.use({ stencil3d: wgsl });
+            await eng.writeFace('u', init);
+            await eng.step(STEPS);
+            const gpuField = await eng.readFace('u');
+
+            let maxAbsErr = 0;
+            for (let i = 0; i < init.length; i++) {
+                const e = Math.abs(gpuField[i] - cpuCur[i]);
+                if (e > maxAbsErr) maxAbsErr = e;
+            }
+            expect(maxAbsErr).toBeLessThan(1e-5);
+            eng.destroy();
+        }
+    });
+
+    it('Golden 16: Gray-Scott 256x256 1500-step sweep acceptance test flags all 6 runs transient and ranks secant elasticity (kill ~ -14 vs feed ~ +1.1)', async () => {
+        const grayScott = `
+            // @grid 256x256
+            // @ghosts 0
+            // @boundary all periodic
+            // @face u scalar pingpong
+            // @face v scalar pingpong
+            // @param feed 0.037 [0.01, 0.08, 0.001]
+            // @param kill 0.060 [0.03, 0.075, 0.001]
+            // @param du 0.16
+            // @param dv 0.08
+            // @rule init fn init_field
+            // @rule step fn step_gs
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn init_field(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let fx = f32(id.x) - f32(uniforms.nx) * 0.5;
+                let fy = f32(id.y) - f32(uniforms.ny) * 0.5;
+                let r2 = fx * fx + fy * fy;
+                let ring = abs(sqrt(r2) - 28.0) < 4.5 && (sin(atan2(fy, fx) * 5.0) > -0.2);
+                let core = (abs(fx) < 8.0 && abs(fy) < 8.0);
+                let seed = core || ring;
+                write_u(id.x, id.y, select(1.0, 0.50, seed));
+                write_v(id.x, id.y, select(0.0, 0.25, seed));
+            }
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn step_gs(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                let x = i32(id.x); let y = i32(id.y);
+                let u = read_u(id.x, id.y); let v = read_v(id.x, id.y);
+                let lapU = read_bc_u(x-1,y) + read_bc_u(x+1,y) + read_bc_u(x,y-1) + read_bc_u(x,y+1) - 4.0 * u;
+                let lapV = read_bc_v(x-1,y) + read_bc_v(x+1,y) + read_bc_v(x,y-1) + read_bc_v(x,y+1) - 4.0 * v;
+                let p = get_params();
+                let uvv = u * v * v;
+                write_u(id.x, id.y, clamp(u + (p.du * lapU - uvv + p.feed * (1.0 - u)), 0.0, 1.0));
+                write_v(id.x, id.y, clamp(v + (p.dv * lapV + uvv - (p.feed + p.kill) * v), 0.0, 1.0));
+            }
+        `;
+        const sessions = new SessionManager(context);
+        try {
+            const s = await sessions.spawn(grayScott);
+            const out = await sessions.sweep(s.id, {
+                grid: { feed: [0.025, 0.037, 0.055], kill: [0.055, 0.062] },
+                steps: 1500,
+                metrics: { faces: ['v'], sums: ['v'] }
+            });
+            expect(out.regimeSummary).toBeDefined();
+            expect(out.regimeSummary!.tailSteps).toBe(150);
+            expect(out.regimeSummary!.allSteady).toBe(false);
+            expect(out.regimeSummary!.transientRuns).toBe(6);
+            expect(out.results.every(r => r.regime === 'transient')).toBe(true);
+
+            const sumSens = out.sensitivity.find(m => m.metric === 'sums.v')!;
+            expect(sumSens.elasticityType).toBe('secant');
+            expect(sumSens.rankedParams[0].param).toBe('kill');
+            expect(sumSens.rankedParams[0].elasticity!).toBeLessThan(-10);
+            expect(sumSens.rankedParams[1].param).toBe('feed');
+            expect(sumSens.rankedParams[1].elasticity!).toBeGreaterThan(0.8);
+            expect(sumSens.rankedParams[1].elasticity!).toBeLessThan(1.5);
+        } finally {
+            sessions.destroyAll();
+        }
+    });
 });

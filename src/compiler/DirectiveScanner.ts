@@ -143,9 +143,9 @@ export class DirectiveScanner {
         while ((m = re.exec(code)) !== null) {
             const name = m[0];
             if (name === 'sync_pipe' || name.includes('atomic')) report.usesAtomics = true;
-            if (name === 'control_pipe' || /^(?:read|write|atomicAdd)_global_/.test(name)) {
+            if (name === 'control_pipe' || /^(?:read|write|atomicAdd)_global_(?:i32_)?/.test(name)) {
                 report.usesGlobals = true;
-                const gm = name.match(/^(?:read|write|atomicAdd)_global_(.+)$/);
+                const gm = name.match(/^(?:read|write|atomicAdd)_global_(?:i32_)?(.+)$/);
                 if (gm?.[1]) report.usedGlobals.add(gm[1]);
             }
             const vec4m = name.match(/^(?:read4|write4)_(.+)$/);

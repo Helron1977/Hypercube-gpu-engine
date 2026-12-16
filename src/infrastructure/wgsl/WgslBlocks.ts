@@ -207,22 +207,37 @@ export class WgslGlobalBlock implements WgslBlock {
         let idx = 0;
         const lines: string[] = [];
         for (const g of globals) {
+            const isInt = g.type === 'atomic_i32' || g.type === 'i32';
             if (controlPipeIsAtomic) {
-                const isIntAtomic = g.type === 'atomic_i32' || g.type === 'i32';
-                lines.push(isIntAtomic
+                // Note: read_global_<name> returns f32 (exact for integers only up to 2^24).
+                // For exact 32-bit integer reads/writes/adds on i32/atomic_i32 globals, use *_global_i32_<name>.
+                lines.push(isInt
                     ? `fn read_global_${g.name}(d: u32) -> f32 { return f32(atomicLoad(&control_pipe[${idx}u + d])); }`
                     : `fn read_global_${g.name}(d: u32) -> f32 { return bitcast<f32>(atomicLoad(&control_pipe[${idx}u + d])); }`);
-                lines.push(isIntAtomic
+                lines.push(isInt
                     ? `fn write_global_${g.name}(d: u32, val: f32) { atomicStore(&control_pipe[${idx}u + d], i32(val)); }`
                     : `fn write_global_${g.name}(d: u32, val: f32) { atomicStore(&control_pipe[${idx}u + d], bitcast<i32>(val)); }`);
+                if (isInt) {
+                    lines.push(`fn read_global_i32_${g.name}(d: u32) -> i32 { return atomicLoad(&control_pipe[${idx}u + d]); }`);
+                    lines.push(`fn write_global_i32_${g.name}(d: u32, val: i32) { atomicStore(&control_pipe[${idx}u + d], val); }`);
+                }
                 if (g.type === 'atomic_f32') {
                     lines.push(`fn atomicAdd_global_${g.name}(d: u32, val: f32) { _hypercube_atomicAddF32_global(${idx}u + d, val); }`);
                 } else if (g.type === 'atomic_i32') {
                     lines.push(`fn atomicAdd_global_${g.name}(d: u32, val: f32) { atomicAdd(&control_pipe[${idx}u + d], i32(val)); }`);
+                    lines.push(`fn atomicAdd_global_i32_${g.name}(d: u32, val: i32) -> i32 { return atomicAdd(&control_pipe[${idx}u + d], val); }`);
                 }
             } else {
-                lines.push(`fn read_global_${g.name}(d: u32) -> f32 { return control_pipe[${idx}u + d]; }`);
-                lines.push(`fn write_global_${g.name}(d: u32, val: f32) { control_pipe[${idx}u + d] = val; }`);
+                lines.push(isInt
+                    ? `fn read_global_${g.name}(d: u32) -> f32 { return f32(bitcast<i32>(control_pipe[${idx}u + d])); }`
+                    : `fn read_global_${g.name}(d: u32) -> f32 { return control_pipe[${idx}u + d]; }`);
+                lines.push(isInt
+                    ? `fn write_global_${g.name}(d: u32, val: f32) { control_pipe[${idx}u + d] = bitcast<f32>(i32(val)); }`
+                    : `fn write_global_${g.name}(d: u32, val: f32) { control_pipe[${idx}u + d] = val; }`);
+                if (isInt) {
+                    lines.push(`fn read_global_i32_${g.name}(d: u32) -> i32 { return bitcast<i32>(control_pipe[${idx}u + d]); }`);
+                    lines.push(`fn write_global_i32_${g.name}(d: u32, val: i32) { control_pipe[${idx}u + d] = bitcast<f32>(val); }`);
+                }
             }
             idx += g.count || 1;
         }

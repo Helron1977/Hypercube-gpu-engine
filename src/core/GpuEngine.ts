@@ -155,6 +155,7 @@ export class GpuEngine<TParams extends HypercubeParams = any, TFaces = any> {
         this.io.writeGlobal(name, values);
     }
 
+    /** Samples up to MAX_SAMPLE_POINTS (256) cells directly from GPU VRAM. */
     public async samplePoints(faceName: string, points: Array<{ x: number; y: number; z?: number }>, component: number = 0): Promise<Float32Array> {
         return this.io.samplePoints(faceName, points, undefined, component);
     }

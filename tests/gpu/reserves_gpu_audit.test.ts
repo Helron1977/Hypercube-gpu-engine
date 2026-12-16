@@ -194,7 +194,8 @@ describe.skipIf(!isNativeGpu)('GPU Audit: verify divergence/conservation, 3D wgZ
             JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'resources/list', params: {} }),
             JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'resources/read', params: { uri: 'ui://hypercube/viewer.html' } }),
             JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'hypercube_spawn', arguments: { shader: HEAT_2D_WGSL } } }),
-            JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'hypercube_render', arguments: {} } })
+            JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'hypercube_render', arguments: {} } }),
+            JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'hypercube_help', arguments: { topic: 'protocol' } } })
         ].join('\n') + '\n';
 
         const res = spawnSync(process.execPath, [bundlePath], {
@@ -215,6 +216,7 @@ describe.skipIf(!isNativeGpu)('GPU Audit: verify divergence/conservation, 3D wgZ
         const listJson = JSON.stringify(listRes.result.tools);
         expect(listJson.length).toBeLessThan(8000);
         expect(listRes.result.tools.some((t: any) => t.name === 'hypercube_help')).toBe(true);
+        expect(listRes.result.tools.some((t: any) => t.name === 'hypercube_record')).toBe(true);
         const renderTool = listRes.result.tools.find((t: any) => t.name === 'hypercube_render');
         expect(renderTool?._meta?.ui?.resourceUri).toBe('ui://hypercube/viewer.html');
         const frameTool = listRes.result.tools.find((t: any) => t.name === 'hypercube_render_frame');
@@ -255,6 +257,14 @@ describe.skipIf(!isNativeGpu)('GPU Audit: verify divergence/conservation, 3D wgZ
         expect(renderRes.result.structuredContent.data).toBeTypeOf('string');
         expect(renderRes.result.structuredContent.width).toBe(32);
         expect(renderRes.result.structuredContent.height).toBe(32);
+
+        // hypercube_help('protocol') returns validation protocol (verify before regime, cite or 'non sourcé', stability vs precision, sampling frequency/window)
+        const protoRes = parsed.find(m => m.id === 10);
+        const protoText: string = protoRes.result.content[0].text;
+        expect(protoText).toMatch(/verify/i);
+        expect(protoText).toMatch(/non sourcé/i);
+        expect(protoText).toMatch(/stabilité.*précision/i);
+        expect(protoText).toMatch(/every/i);
     });
 
     it('mixed f32 and atomic_f32 globals compile and execute write/read/atomicAdd accurately on GPU', async () => {

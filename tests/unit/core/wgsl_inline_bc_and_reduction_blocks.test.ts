@@ -48,8 +48,10 @@ describe('High-ROI WebGPU Optimizations Certification (TDD)', () => {
             await engine.io.reduceField('u', customA);
             await engine.io.sumField('u');
 
-            // Two distinct auto-layout reduction pipelines MUST create two distinct bind groups (never reuse layout from pipeline A for pipeline B)
-            expect(bgSpy).toHaveBeenCalledTimes(2);
+            // customA (1) + sumField pass1 (1) + sumField pass2 finalize (1) = 3 distinct cached bind groups
+            expect(bgSpy).toHaveBeenCalledTimes(3);
+            await engine.io.sumField('u');
+            expect(bgSpy).toHaveBeenCalledTimes(3);
 
             engine.destroy();
         });

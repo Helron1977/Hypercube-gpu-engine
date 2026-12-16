@@ -94,7 +94,7 @@ describe('P0-1: Per-Pipeline Declared @workgroup_size Dispatch Derivation', () =
         expect(r3.metadata.workgroupSize).toEqual({ x: 4, y: 8, z: 1 });
     });
 
-    it('should dispatch 3D kernel declaring @workgroup_size(8, 8, 1) across ALL Z slices when dispatcher default is 8x8x4', async () => {
+    it('should dispatch 3D kernel declaring @workgroup_size(8, 8, 1) across ALL Z slices when dispatcher default is X-coalesced 32x4x2', async () => {
         const calls: Array<[number, number, number]> = [];
         const ctx = new HypercubeGPUContext();
         await ctx.initialize(create3DMockDevice(calls));
@@ -110,7 +110,7 @@ describe('P0-1: Per-Pipeline Declared @workgroup_size Dispatch Derivation', () =
             }
         `;
         const engine = await GpuCoreFactory.build('Workgroup3DZ1', source, {}, false, ctx);
-        expect(engine.dispatcher.workgroupSize).toEqual({ x: 8, y: 8, z: 4 });
+        expect(engine.dispatcher.workgroupSize).toEqual({ x: 32, y: 4, z: 2 });
 
         calls.length = 0;
         await engine.step(1);
@@ -199,5 +199,63 @@ describe('P0-1: Per-Pipeline Declared @workgroup_size Dispatch Derivation', () =
         expect(resStep.metadata.usesGlobals).toBe(true);
         // Both modules still contain control_pipe declaration so sibling function parses without WGSL error
         expect(resInit.code).toContain('control_pipe');
+    });
+
+    it('should fallback cleanly for 3D default workgroup when maxComputeInvocationsPerWorkgroup < 256 (128, 64, 32, 16, 4, 1)', async () => {
+        const source = `
+            // @grid 16x16x16
+            // @face u scalar pingpong sync
+            // @rule step fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+                write_u(id.x, id.y, id.z, 1.0);
+            }
+        `;
+        for (const maxInv of [128, 64, 32, 16, 4, 1]) {
+            const dev = create3DMockDevice([]) as any;
+            dev.limits.maxComputeInvocationsPerWorkgroup = maxInv;
+            dev.limits.maxComputeWorkgroupSizeX = Math.min(256, Math.max(4, maxInv));
+            dev.limits.maxComputeWorkgroupSizeY = Math.min(256, Math.max(4, maxInv));
+            dev.limits.maxComputeWorkgroupSizeZ = Math.min(64, Math.max(2, maxInv));
+            const ctx = new HypercubeGPUContext();
+            await ctx.initialize(dev);
+            const eng = await GpuCoreFactory.build(`WgFallback_${maxInv}`, source, {}, false, ctx);
+            const wg = eng.dispatcher.workgroupSize;
+            expect(wg.x).toBeGreaterThanOrEqual(1);
+            expect(wg.y).toBeGreaterThanOrEqual(1);
+            expect(wg.z).toBeGreaterThanOrEqual(1);
+            expect(wg.x * wg.y * wg.z).toBeLessThanOrEqual(maxInv);
+            expect(wg.x).toBeLessThanOrEqual(dev.limits.maxComputeWorkgroupSizeX);
+            expect(wg.y).toBeLessThanOrEqual(dev.limits.maxComputeWorkgroupSizeY);
+            expect(wg.z).toBeLessThanOrEqual(dev.limits.maxComputeWorkgroupSizeZ);
+            eng.destroy();
+        }
+    });
+
+    it('should allow explicit config.workgroupSize override and reject overrides exceeding device limits', async () => {
+        const calls: Array<[number, number, number]> = [];
+        const ctx = new HypercubeGPUContext();
+        await ctx.initialize(create3DMockDevice(calls));
+        const source = `
+            // @grid 16x16x16
+            // @face u scalar pingpong sync
+            // @rule step fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, HYPERCUBE_WG_Z)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny || id.z >= uniforms.nz) { return; }
+                write_u(id.x, id.y, id.z, 1.0);
+            }
+        `;
+        const eng = await GpuCoreFactory.build('WgOverride', source, { workgroupSize: { x: 8, y: 8, z: 4 } }, false, ctx);
+        expect(eng.dispatcher.workgroupSize).toEqual({ x: 8, y: 8, z: 4 });
+        calls.length = 0;
+        await eng.step(1);
+        expect(calls).toEqual([[2, 2, 4]]);
+        eng.destroy();
+
+        await expect(
+            GpuCoreFactory.build('WgOverrideBad', source, { workgroupSize: { x: 32, y: 32, z: 2 } }, false, ctx)
+        ).rejects.toThrow(/workgroupSize/i);
     });
 });

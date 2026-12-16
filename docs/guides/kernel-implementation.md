@@ -70,7 +70,8 @@ import { GpuCoreFactory } from 'hypercube-gpu-core';
 
 const engine = await GpuCoreFactory.build('Heat2D', wgslSource, {
     storageMode: 'auto', // 'auto' | 'packed' | 'sharded'
-    params: { alpha: 0.2 }
+    params: { alpha: 0.2 },
+    workgroupSize: { x: 16, y: 16, z: 1 } // optional override for HYPERCUBE_WG_X/Y/Z
 });
 
 // Direct VRAM upload (zero full-grid CPU HostMemory allocation)
@@ -87,13 +88,18 @@ await engine.step(32);
 const field = await engine.readFace('u');
 const samples = await engine.samplePoints('u', [{ x: 0, y: 0 }, { x: 64, y: 64 }]);
 const total = await engine.sumField('u');
-const check = await engine.verify({ face: 'u', steps: 32, conservationTol: 1e-5 });
+const check = await engine.verify({ face: 'u', steps: 32, conservationTol: 1e-5, steadyStateTol: 1e-4 });
 
 // Hot-reload kernel source
 await engine.use({ step: updatedWgslSource });
 
 engine.destroy();
 ```
+
+### Verification Caveats (`verify` / `sweep`)
+- **Steady-state, periodic, stationary, and transient regimes**: `engine.verify(...)` reports `steadyState` (`regime: 'steady' | 'periodic' | 'stationary' | 'transient'`, `windowRelL2Delta`, `horizonRelL2Delta`, `fluctStdDrift`, `probeStdDrift`, `meanCrossings`, `maxAutocorrPeak`, `growingFluctuations`) from existing stability check snapshots. Pointwise invariance (`<= steadyStateTol`, default `1e-4`, without growing fluctuations) yields `steady`. Second-order fluctuation stationarity (`>= 6` checkpoints, `>= 4` mean crossings, non-monotonicity, `growingFluctuations === false`, stable spatial & probe std `<= periodicTol`) yields `periodic` when lag-autocorrelation coherence `maxAutocorrPeak >= 0.5`, or `stationary` for broadband/white-noise regimes without periodic coherence.
+- **`clamp(...)` masks numerical divergence**: clamping state variables inside a WGSL kernel (`clamp(x, lo, hi)`) bounds `maxAbs` and hides CFL blow-up or numerical instability from `verify`. Validate numerical stability without artificial clamping, or increment an `@global` saturation counter whenever values hit clamp bounds.
+- **Secant elasticities, regime flags, and parameter uncertainty in `sweep`**: `hypercube_sweep` computes ceteris-paribus **secant** log/arc elasticities over the tested interval (`sensitivity[].elasticityType === 'secant'`). On strongly nonlinear responses, secant elasticity depends on the chosen interval; `regimeSummary` checks a tail window (`10%` of steps, up to `256`) and flags transient runs. User-supplied `paramUncertainties` ($\delta p / p$, marked `uncertaintySource: 'user_assumption'`) weight ranking by $|\varepsilon_p| \cdot (\delta p / p)$ and emit `extrapolatesBeyondTestedRange: true` + `uncertaintyWarning` whenever $\delta p / p$ exceeds the tested half-span.
 
 ## 4. Workflow Graph & In-Loop GPU Reduction
 

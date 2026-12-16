@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { GpuCoreFactory, HypercubeGPUContext } from '../../../src/index';
-import { SessionManager, MAX_MCP_WRITE_BYTES, DEFAULT_MCP_READ_MAX_BYTES } from '../../../mcp/SessionManager';
+import { SessionManager, MAX_MCP_WRITE_BYTES, DEFAULT_MCP_READ_MAX_BYTES, MAX_MCP_RECORD_SAMPLES } from '../../../mcp/SessionManager';
 
 describe('P0-2, P1, P2: Engine Facade (readGlobal, samplePoints, canBatch) & MCP SessionManager', () => {
     const sessions = new SessionManager();
@@ -222,5 +222,69 @@ describe('P0-2, P1, P2: Engine Facade (readGlobal, samplePoints, canBatch) & MCP
         expect(caught.message).toContain('line 6:5');
         expect(caught.message).toContain('BROKEN_TOKEN');
         expect(caught.wgslDiagnostics?.[0]).toMatchObject({ rule: 'step', line: 6, column: 5 });
+    });
+
+    it('MCP record: records time series, amplitude, period, and autocorrelation in one call (periodic signal vs white noise + validation)', async () => {
+        const shader = `
+            // @grid 4x4
+            // @face u scalar pingpong sync
+            // @global force f32 2
+            // @rule step fn main
+            @compute @workgroup_size(HYPERCUBE_WG_X, HYPERCUBE_WG_Y, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x >= uniforms.nx || id.y >= uniforms.ny) { return; }
+                write_u(id.x, id.y, read_u(id.x, id.y));
+            }
+        `;
+        const session = await sessions.spawn(shader);
+        const eng = session.engine;
+
+        // 1. Periodic global signal: period = 200 steps, amplitude = 0.02, offset = 0.05
+        const origReadGlobal = eng.readGlobal.bind(eng);
+        (eng as any).readGlobal = async () => {
+            const t = eng.parityManager.currentTick;
+            return new Float32Array([0.05, 0.05 + 0.02 * Math.sin((2 * Math.PI * t) / 200)]);
+        };
+
+        const rec = await sessions.record(session.id, {
+            samples: 61,
+            every: 10,
+            global: { name: 'force', index: 1 }
+        });
+        expect(rec.target).toBe('global:force[1]');
+        expect(rec.samplesCount).toBe(61);
+        expect(rec.every).toBe(10);
+        expect(rec.windowSteps).toBe(600);
+        expect(rec.ticks.length).toBe(61);
+        expect(rec.values.length).toBe(61);
+        expect(rec.stats.mean).toBeCloseTo(0.05, 3);
+        expect(rec.stats.amplitude).toBeCloseTo(0.02, 3);
+        expect(rec.oscillation.periodic).toBe(true);
+        expect(rec.oscillation.periodSteps!).toBeGreaterThan(195);
+        expect(rec.oscillation.periodSteps!).toBeLessThan(205);
+        expect(rec.oscillation.frequencyPerStep!).toBeCloseTo(0.005, 4);
+        expect(rec.oscillation.cyclesObserved).toBeCloseTo(3.0, 1);
+        expect(rec.oscillation.maxAutocorrPeak).toBeGreaterThanOrEqual(0.8);
+
+        // 2. White noise signal MUST NOT be flagged periodic
+        let seed = 0x12345678;
+        const nextRand = () => {
+            seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+            return (seed / 0xffffffff) * 2 - 1;
+        };
+        (eng as any).readGlobal = async () => new Float32Array([0, nextRand() * 0.01]);
+        const noiseRec = await sessions.record(session.id, {
+            samples: 40,
+            every: 10,
+            global: { name: 'force', index: 1 }
+        });
+        (eng as any).readGlobal = origReadGlobal;
+        expect(noiseRec.oscillation.periodic).toBe(false);
+        expect(noiseRec.oscillation.maxAutocorrPeak).toBeLessThan(0.5);
+
+        // 3. Validation errors (zero/multiple targets & sample cap)
+        await expect(sessions.record(session.id, { samples: 10, every: 1 })).rejects.toThrow(/exactly one/i);
+        await expect(sessions.record(session.id, { samples: 10, every: 1, sum: 'u', faceAvg: 'u' })).rejects.toThrow(/exactly one/i);
+        await expect(sessions.record(session.id, { samples: MAX_MCP_RECORD_SAMPLES + 1, every: 1, sum: 'u' })).rejects.toThrow(/exceeds maximum/i);
     });
 });

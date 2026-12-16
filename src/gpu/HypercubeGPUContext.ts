@@ -21,6 +21,7 @@ export class HypercubeGPUContext implements IGpuContext {
     private _isLost = false;
     private _isDestroyed = false;
     private _lostMessage: string | null = null;
+    private _lastError: string | null = null;
     private _lostPromise: Promise<{ reason: string; message: string }> | null = null;
 
     public static fromDevice(device: GPUDevice, adapter?: GPUAdapter): HypercubeGPUContext {
@@ -35,6 +36,7 @@ export class HypercubeGPUContext implements IGpuContext {
     public get isNative(): boolean { return this._isNative; }
     public get isLost(): boolean { return this._isLost; }
     public get lostMessage(): string | null { return this._lostMessage; }
+    public get lastError(): string | null { return this._lastError; }
     public get lostPromise(): Promise<{ reason: string; message: string }> | null { return this._lostPromise; }
     public get debug(): boolean { return this._debug; }
     public get isInitialized(): boolean { return this._device !== null && !this._isLost; }
@@ -53,6 +55,7 @@ export class HypercubeGPUContext implements IGpuContext {
         this._isLost = false;
         this._isDestroyed = false;
         this._lostMessage = null;
+        this._lastError = null;
         this._lostPromise = null;
         if (mockDevice) {
             this._device = mockDevice;
@@ -86,7 +89,7 @@ export class HypercubeGPUContext implements IGpuContext {
             try {
                 device.addEventListener('uncapturederror', (ev: any) => {
                     const msg = ev?.error?.message || String(ev?.error || 'uncaptured GPU error');
-                    this._lostMessage = this._lostMessage || msg;
+                    this._lastError = msg;
                 });
             } catch { /* ignore if unsupported */ }
         }
