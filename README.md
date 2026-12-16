@@ -48,7 +48,35 @@ engine.destroy();
 
 Hypercube ships a production-bundled MCP server (`dist/mcp_bundle.min.mjs`) over process-isolated stdio (native C++ Dawn logs are routed to `stderr`, while JSON-RPC frames travel exclusively over dedicated `fd 3 -> stdout`).
 
-### Setup (Node.js / Native Dawn)
+### Setup (npx — Recommended, Node.js ≥ 20 + GPU)
+
+No clone required once published on npm (`webgpu` native Dawn bindings install automatically via `optionalDependencies`):
+
+- **Claude Desktop / Cursor / Antigravity** (`mcpServers`):
+```json
+{
+  "mcpServers": {
+    "hypercube": {
+      "command": "npx",
+      "args": ["-y", "hypercube-gpu-core"]
+    }
+  }
+}
+```
+
+- **Claude Code CLI**:
+```bash
+claude mcp add hypercube -- npx -y hypercube-gpu-core
+```
+
+- **Codex CLI** (`~/.codex/config.toml`):
+```toml
+[mcp_servers.hypercube]
+command = "npx"
+args = ["-y", "hypercube-gpu-core"]
+```
+
+### Setup (From Source)
 
 ```bash
 npm install
@@ -56,8 +84,6 @@ npm install webgpu     # native Dawn WebGPU bindings required outside a browser
 npm run build
 npm run build:mcp      # produces dist/mcp_bundle.min.mjs (with embedded viewer UI)
 ```
-
-Add the server to your MCP client configuration (Claude Desktop, Cursor, Antigravity, etc.):
 
 ```json
 {

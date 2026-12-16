@@ -5,6 +5,12 @@
   "type": "module",
   "main": "./dist/hypercube-gpu-core.js",
   "types": "./dist/src/index.d.ts",
+  "bin": {
+    "hypercube-mcp": "./dist/mcp_bundle.min.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "files": [
     "dist",
     "agents",

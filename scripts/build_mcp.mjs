@@ -105,12 +105,14 @@ const viewerHtml = `<!DOCTYPE html>
 const oldViewer = path.join(distDir, 'viewer.html');
 if (fs.existsSync(oldViewer)) fs.unlinkSync(oldViewer);
 
+const mcpOutfile = path.join(distDir, 'mcp_bundle.min.mjs');
 await esbuild.build({
     entryPoints: [path.join(root, 'mcp', 'mcp_server.ts')],
     bundle: true,
     platform: 'node',
     format: 'esm',
-    outfile: path.join(distDir, 'mcp_bundle.min.mjs'),
+    outfile: mcpOutfile,
+    banner: { js: '#!/usr/bin/env node' },
     external: ['@webgpu/types', 'webgpu'],
     define: {
         'process.env.NODE_ENV': '"production"',
@@ -119,5 +121,6 @@ await esbuild.build({
     minifyWhitespace: true,
     minifySyntax: true
 });
+try { fs.chmodSync(mcpOutfile, 0o755); } catch { /* Windows ignores POSIX mode bits */ }
 
 console.log(`Built dist/mcp_bundle.min.mjs (embedded MCP App viewer HTML: ${(Buffer.byteLength(viewerHtml) / 1024).toFixed(1)} kB)`);
